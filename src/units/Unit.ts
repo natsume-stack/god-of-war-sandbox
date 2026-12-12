@@ -44,6 +44,12 @@ export class Unit {
   private hitT = 0;
   // 自主特殊能力计时（导弹锁定 / EMP 脉冲等，由 Combat 驱动）
   abilityCd = 0;
+  // 战术阵型：部署点横向锚点（用于同兵种散开时保留玩家部署意图）
+  spawnX = 0;
+  // 玩家手动移动指令的保护截止时间：此期间战术系统不覆盖 moveGoal
+  manualUntil = 0;
+  // 攻坚突入：为真时忽略「射程内驻足」，继续推进占领敌方 HQ
+  assaultMode = false;
   // 动画
   private t = Math.random() * 10;
   private bobBase: number;

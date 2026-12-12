@@ -5,6 +5,7 @@ import { Unit } from '../units/Unit';
 import { UnitDef, Team, DEF_BY_ID, DEPLOYABLES } from '../units/types';
 import { Effects } from '../systems/Effects';
 import { Combat } from '../systems/Combat';
+import { TacticalSystem } from '../systems/Tactical';
 import { AiCommander, Difficulty } from '../systems/AI';
 import { CameraRig } from '../world/CameraRig';
 import { PostFX } from '../world/PostFX';
@@ -34,6 +35,7 @@ export class Game {
   effects: Effects;
   postfx: PostFX;
   combat: Combat;
+  tactical: TacticalSystem;
   command: CommandSystem;
   capture: CaptureZones;
   siege: SiegeSystem;
@@ -89,6 +91,7 @@ export class Game {
     this.postfx = new PostFX(this.renderer, this.scene, this.camera, container.clientWidth, container.clientHeight);
     this.effects = new Effects(this.scene);
 
+    this.tactical = new TacticalSystem();
     this.command = new CommandSystem(this.scene, this.terrain.heightAt, FIELD_SIZE / 2);
     this.command.onOrder = (text) => this.ui.toast(text, 'good');
 
@@ -202,11 +205,21 @@ export class Game {
       this.credit.red = Math.min(5000, this.credit.red);
 
       this.ai?.update(dt, this.elapsed);
+      // 战术阵型系统：按兵种角色把全军排布到真实战场站位（步兵据壕/装甲侧后/炮兵纵深）
+      this.tactical.update(dt, this.units, {
+        doctrine: this.command.doctrine,
+        focus: this.command.focus,
+        fieldHalf: FIELD_SIZE / 2,
+        elapsed: this.elapsed,
+        enemyHqFor: (team) => this.units.find(u => u.def.id === 'hq' && u.team !== team) || null,
+        breachedFor: (team) => {
+          const s = this.siege.states.find(st => st.team !== team); // 敌方 HQ = 我要攻的
+          return !!s?.breached;
+        },
+      });
       this.combat.update(dt, this.elapsed, this.camera.quaternion);
       this.capture.update(dt, this.elapsed, this.units);
-      // 指挥系统：向全军下达战略指令（蓝方）；重点指向敌方 HQ 攻坚
-      const enemyHq = this.units.find(u => u.def.id === 'hq' && u.team === 'red') || null;
-      this.command.issueOrders(dt, this.elapsed, this.units.filter(u => u.team === 'blue'), enemyHq, 1);
+      this.command.animateFocus(this.elapsed); // 仅保留进攻区域标记的动画
 
       // 司令部攻坚判定：防线突破后派兵进驻争夺圈，占满即胜
       const siegeWinner = this.siege.update(dt, this.elapsed, this.units);
@@ -307,6 +320,8 @@ export class Game {
       if (hit) {
         this.selectedUnit.moveGoal = hit.point.clone();
         this.selectedUnit.state = 'moving';
+        this.selectedUnit.manualUntil = this.elapsed + 12; // 手动指挥保护 12 秒
+        this.selectedUnit.assaultMode = false;
         this.effects.jamPulse(hit.point, 4, 0x6fd0ff);
       }
     }
@@ -390,6 +405,7 @@ export class Game {
       groundHeight: this.terrain.heightAt,
       scene: this.scene,
     });
+    u.spawnX = x;
     (u.group as any).userData.unitId = u.id;
     this.units.push(u);
     return u;
@@ -434,6 +450,8 @@ export class Game {
         const target = this.units.find(u => u.id === uid && u.team === team);
         if (target && typeof ev.x === 'number') {
           target.moveGoal = target.position.clone().set(ev.x, 0, ev.z);
+          target.manualUntil = this.elapsed + 12;
+          target.assaultMode = false;
         }
       } else if (ev.type === 'ability') {
         this.ui.toast(`${team === 'blue' ? '蓝军' : '红军'}：${ev.text || '战术行动'}`, team === 'blue' ? 'good' : 'warn');

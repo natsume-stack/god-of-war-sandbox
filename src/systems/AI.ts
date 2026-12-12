@@ -70,23 +70,9 @@ export class AiCommander {
       const x = (this.rng() - 0.5) * (half * 1.1);
       const u = this.d.spawn(def, this.d.team, x, z);
       this.d.onDeploy(u, true);
-      // 攻坚战略：防线未突破时以争夺补给点 + 消耗敌军为主；突破后全军突击敌方 HQ 占领
-      const enemyHq = this.d.getEnemyHq?.();
-      const targets = this.d.getCaptureTargets?.() || [];
-      if (enemyHq && enemyHq.breached) {
-        // 突击占领：直插敌方 HQ 争夺圈
-        u.moveGoal = u.position.clone().set(
-          enemyHq.x + (this.rng()-0.5)*18, 0, enemyHq.z + (this.rng()-0.5)*18);
-      } else if (targets.length && this.rng() < 0.5) {
-        const t = targets[Math.floor(this.rng() * targets.length)];
-        u.moveGoal = u.position.clone().set(
-          t.x + (this.rng()-0.5)*10, 0, t.z + (this.rng()-0.5)*10);
-      } else {
-        // 推进至敌方半场，压迫防线
-        const gx = (this.rng() - 0.5) * 40;
-        const gz = half - 30 - this.rng() * 20;
-        u.moveGoal = u.position.clone().set(gx, 0, gz);
-      }
+      // 战术站位由 TacticalSystem 统一接管：红方同样遵循步兵据壕、
+      // 装甲侧后梯次、炮兵纵深、突破后突击占领的真实协同，不再各自乱跑。
+      void half;
     }
     this.waveIndex++;
   }

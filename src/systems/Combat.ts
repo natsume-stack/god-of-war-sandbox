@@ -4,7 +4,7 @@ import * as THREE from 'three';
 import { Unit } from '../units/Unit';
 import { Team } from '../units/types';
 import { Effects } from './Effects';
-import { BREACH_RATIO } from './Siege';
+import { roleOf } from './Tactical';
 
 export interface CombatDeps {
   units: Unit[];
@@ -53,6 +53,25 @@ class Grid {
       const arr = this.cells.get(this.key(cx + dx, cz + dz));
       if (arr) for (let i = 0; i < arr.length; i++) out.push(arr[i]);
     }
+  }
+  // 指定点半径内的单位数量（按队伍过滤）——用于炮兵/火箭炮评估集群溅射价值
+  countNear(pos: THREE.Vector3, r: number, team: Team | null, units: Unit[]): number {
+    const cx = Math.floor(pos.x / CELL), cz = Math.floor(pos.z / CELL);
+    const span = Math.ceil(r / CELL);
+    const r2 = r * r;
+    let n = 0;
+    for (let dx = -span; dx <= span; dx++) for (let dz = -span; dz <= span; dz++) {
+      const arr = this.cells.get(this.key(cx + dx, cz + dz));
+      if (!arr) continue;
+      for (const i of arr) {
+        const o = units[i];
+        if (!o.alive() || o.state === 'deploying') continue;
+        if (team !== null && o.team !== team) continue;
+        const ddx = o.position.x - pos.x, ddz = o.position.z - pos.z;
+        if (ddx * ddx + ddz * ddz <= r2) n++;
+      }
+    }
+    return n;
   }
 }
 
@@ -148,15 +167,17 @@ export class Combat {
       if (u.target && (!u.target.alive() || u.target.position.distanceTo(u.position) > u.def.vision * 1.6)) u.target = null;
       if (!u.target) u.target = this.findTarget(u, now);
 
-      // 移动：有射程内目标时驻足射击，优先交战
+      // 移动：默认有射程内目标时驻足射击；攻坚突入单位（assaultMode）边打边推进去占领
       const distToTarget = u.target ? u.position.distanceTo(u.target.position) : Infinity;
       const inRange = u.target && distToTarget <= u.def.range;
       const canTarget = u.target && (u.def.targets === 'both' ||
         (u.def.targets === 'air' && u.target.def.air) || (u.def.targets === 'ground' && !u.target.def.air));
+      // 驻足条件：非突入模式，且射击目标不是近在咫尺需要抢占的 HQ
+      const holdPosition = inRange && canTarget && !u.assaultMode;
 
-      if (u.def.speed > 0 && u.moveGoal && (!inRange || !canTarget)) {
+      if (u.def.speed > 0 && u.moveGoal && (!holdPosition || !canTarget)) {
         const dist = u.position.distanceTo(u.moveGoal);
-        if (dist > 1.5) this.moveTowards(u, u.moveGoal, dt, units);
+        if (dist > 2.2) this.moveTowards(u, u.moveGoal, dt, units);
         else { u.moveGoal = null; if (u.state === 'moving') u.state = 'idle'; }
       }
 
@@ -211,8 +232,9 @@ export class Combat {
 
   private findTarget(u: Unit, now: number): Unit | null {
     this.grid.query(u, u.def.vision, this.d.units, this.cand);
+    const role = roleOf(u.def);
+    const splash = u.def.splash;
     let best: Unit | null = null, bestScore = Infinity;
-    const uAir = u.def.air;
     for (const i of this.cand) {
       const t = this.d.units[i];
       if (t.team === u.team || !t.alive() || t.state === 'deploying') continue;
@@ -222,9 +244,59 @@ export class Combat {
       if (t.def.stealth && !this.isDetected(t, u.team, now)) continue;
       const d = u.position.distanceTo(t.position);
       if (d > u.def.vision) continue;
+
+      // 基础：距离越近越优先
       let score = d;
-      if (t.def.id === 'hq') score *= 0.45;   // 攻坚阶段优先攻击 HQ
-      score *= 0.6 + (t.hp / t.maxHp) * 0.4;
+      const isVehicle = t.def.category === 'vehicle';
+      const isStructure = t.def.category === 'structure';
+      const isInfantry = t.def.category === 'infantry';
+      const isAir = t.def.air;
+
+      // ===== 兵种相克：真实战场的交战优先级 =====
+      switch (role) {
+        case 'at': // 反坦克兵：专打装甲/工事，几乎无视步兵（留给步枪兵）
+          if (isVehicle) score *= 0.34;
+          else if (isStructure) score *= 0.5;
+          else if (isInfantry) score *= 2.6;
+          break;
+        case 'sniper': // 狙击手：优先高价值软目标（炮兵/导弹/电子战/敌狙）与步兵
+          if (isInfantry) score *= 0.5;
+          if (t.def.id === 'mlrs' || t.def.id === 'artillery' || t.def.id === 'missile_launcher' ||
+              t.def.id === 'ew_vehicle' || t.def.id === 'radar' || t.def.id === 'sniper') score *= 0.42;
+          if (t.def.category === 'vehicle' && !isHighValueSoft(t)) score *= 1.8;
+          break;
+        case 'trench': // 步枪兵/突击兵：反步兵为主，避免用步枪硬啃坦克
+          if (isInfantry) score *= 0.62;
+          else if (isVehicle) score *= 1.7;
+          break;
+        case 'armor': // 主战坦克：优先敌方装甲与工事，步兵次要
+          if (isVehicle) score *= 0.5;
+          else if (isStructure) score *= 0.55;
+          else if (isInfantry) score *= 1.25;
+          break;
+        case 'recon': // 侦察坦克：前出猎杀落单与炮兵，避开正面重甲
+          if (t.def.id === 'artillery' || t.def.id === 'mlrs' || t.def.id === 'ew_vehicle' || isStructure) score *= 0.5;
+          if (t.def.id === 'tank_heavy' || t.def.id === 'tank_mbt') score *= 1.7;
+          break;
+        case 'artillery': // 火炮/火箭炮：优先集群目标，一炮多杀
+          if (splash > 0) {
+            const density = this.grid.countNear(t.position, splash, u.team, this.d.units);
+            score = score * (1 / (1 + density * 0.55)); // 目标周围敌cluster越密越优先
+          }
+          if (isStructure) score *= 0.6;
+          break;
+        case 'aa': // 防空：目标类型已限定为空中，优先靠近的飞机
+          if (isAir) score *= 0.8;
+          break;
+      }
+
+      if (t.def.id === 'hq') {
+        // 攻坚阶段：防线未破时优先打崩 HQ；一旦被钳制（不可摧毁）则让位给争夺圈内守军，
+        // 否则全军会对着打不动的 HQ 空放枪，无法清场占领。
+        const clamped = t.minHpRatio > 0 && t.hp <= t.maxHp * t.minHpRatio + 1;
+        score *= clamped ? 2.4 : 0.32;
+      }
+      score *= 0.6 + (t.hp / t.maxHp) * 0.4; // 残血目标优先（补刀）
       if (score < bestScore) { bestScore = score; best = t; }
     }
     return best;
@@ -306,17 +378,16 @@ export class Combat {
     } else if (u.def.damageType === 'energy') {
       this.d.effects.jamPulse(from, 6, 0x9a7ae0);
     } else {
-      // 直射曳光弹：飞行到目标后命中结算
+      // 直射曳光弹：飞行到目标后命中结算（目标可能在飞行途中已被其他火力消灭）
       const hit = Math.random() < accuracy;
       this.d.effects.tracer(from, to, 0xffe3a0, 95, () => {
         if (!hit) { this.d.effects.impact(to, 0x9a8f7a, 0.6); return; }
-        if (u.def.splash > 0) this.applyDamageAt(to, dmg, u.team, u.def.splash, u.def.damageType);
-        else {
-          const cover = this.d.coverAt(target.position.x, target.position.z);
-          const killed = target.applyDamage(dmg * (1 - cover * 0.65), this.d.now());
-          this.d.effects.impact(to, 0xffd08a, 0.8);
-          if (killed) this.onKill(target);
-        }
+        if (u.def.splash > 0) { this.applyDamageAt(to, dmg, u.team, u.def.splash, u.def.damageType); return; }
+        if (!target.alive()) { this.d.effects.impact(to, 0x9a8f7a, 0.6); return; }
+        const cover = this.d.coverAt(target.position.x, target.position.z);
+        const killed = target.applyDamage(dmg * (1 - cover * 0.65), this.d.now());
+        this.d.effects.impact(to, 0xffd08a, 0.8);
+        if (killed) this.onKill(target);
       });
     }
   }
@@ -324,12 +395,16 @@ export class Combat {
   private applyDamageAt(pos: THREE.Vector3, dmg: number, team: Team, splash: number, type: string) {
     if (splash > 0) {
       this.d.effects.explosion(pos, Math.min(2.4, 0.7 + splash / 14));
-      this.grid.query({ position: pos } as Unit, splash, this.d.units, this.cand);
-      for (const i of this.cand) {
-        const t = this.d.units[i];
-        if (t.team === team || !t.alive()) continue;
-        const d = t.position.distanceTo(pos);
-        if (d > splash) continue;
+      // 注意：弹道/导弹命中是跨帧异步回调，此时 grid 可能已过期、units 已 splice。
+      // 爆炸为低频事件，直接遍历 units 更稳妥（避免索引错位导致的 undefined.team 崩溃）。
+      const units = this.d.units;
+      const splash2 = splash * splash;
+      for (let i = 0; i < units.length; i++) {
+        const t = units[i];
+        if (!t || !t.alive() || t.team === team) continue;
+        const dx = t.position.x - pos.x, dz = t.position.z - pos.z;
+        if (dx * dx + dz * dz > splash2) continue;
+        const d = Math.sqrt(dx * dx + dz * dz);
         const falloff = 1 - (d / splash) * 0.55;
         const cover = this.d.coverAt(t.position.x, t.position.z);
         const armor = Math.min(0.92, t.def.armor + this.d.armorBonus(t.team));
@@ -353,3 +428,8 @@ export class Combat {
 
 const _dirTo = new THREE.Vector3();
 function isStructure(u: Unit) { return u.def.category === 'structure'; }
+function isHighValueSoft(t: Unit): boolean {
+  const id = t.def.id;
+  return id === 'artillery' || id === 'mlrs' || id === 'missile_launcher' ||
+    id === 'ew_vehicle' || id === 'radar' || id === 'aa_vehicle';
+}

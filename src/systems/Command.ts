@@ -165,7 +165,7 @@ export class CommandSystem {
     return ordered;
   }
 
-  private animateFocus(now: number) {
+  animateFocus(now: number) {
     if (!this.focus) return;
     const pulse = 1 + Math.sin(now * 2) * 0.03;
     this.focus.marker.scale.set(pulse, 1, pulse);
