@@ -3,9 +3,10 @@ import * as THREE from 'three';
 import { fbm, ridgedNoise, makeRng } from './noise';
 import { getPBR, pbrMaterial } from './Textures';
 import { trenchHeightDelta, trenchMudAt, trenchCoverAt, buildTrenchVisuals } from './Trenches';
+import { buildProps } from './Props';
 
-export const FIELD_SIZE = 480;
-export const TERRAIN_SEG = 320;
+export const FIELD_SIZE = 640;
+export const TERRAIN_SEG = 384;
 
 export interface TerrainData {
   mesh: THREE.Mesh;
@@ -32,6 +33,9 @@ function makeHeightFn(seed: number) {
     if (edge > 0.8) h += Math.pow((edge - 0.8) / 0.2, 2) * 8;
     // 战壕改变地形：壕底下沉、胸墙抬升
     h += trenchHeightDelta(x, z);
+    // 外围丘陵高地（增加纵深与视野层次）
+    const edgeX = Math.abs(x) / (FIELD_SIZE / 2);
+    if (edgeX > 0.7 && Math.abs(z) < 60) h += Math.pow((edgeX - 0.7) / 0.3, 2) * 6;
     return h - 2;
   };
 }
@@ -193,13 +197,14 @@ export function createTerrain(scene: THREE.Scene, seed = 1337): TerrainData {
   addCraters(group, heightAt, seed, rng);
   addRoadMarkings(group, heightAt, seed);
   buildTrenchVisuals(group, heightAt, seed);
+  buildProps(group, heightAt, seed, FIELD_SIZE / 2);
 
   scene.add(group);
   return { mesh, heightAt, group, water };
 }
 
 function addGrass(group: THREE.Group, heightAt: (x:number,z:number)=>number, seed:number, rng:()=>number) {
-  const COUNT = 22000;
+  const COUNT = 34000;
   const bladeGeo = new THREE.BufferGeometry();
   const v = new Float32Array([
     -0.22,0,0,   0.22,0,0,   0.04,1.5,0,
@@ -251,7 +256,7 @@ function addGrass(group: THREE.Group, heightAt: (x:number,z:number)=>number, see
 }
 
 function addTrees(group: THREE.Group, heightAt:(x:number,z:number)=>number, seed:number, rng:()=>number) {
-  const COUNT = 150;
+  const COUNT = 220;
   const trunkGeo = new THREE.CylinderGeometry(0.18, 0.3, 2.4, 8);
   const leafGeo = new THREE.ConeGeometry(2.4, 6, 9);
   const trunkMat = pbrMaterial('dirt', { seed: 5, repeat: 1, color: 0x6b5138 });
@@ -264,7 +269,7 @@ function addTrees(group: THREE.Group, heightAt:(x:number,z:number)=>number, seed
     guard++;
     const x=(rng()-0.5)*(FIELD_SIZE-20), z=(rng()-0.5)*(FIELD_SIZE-20), y=heightAt(x,z);
     if (y<1 || y>8) continue;
-    if (Math.abs(z) < 175) continue; // 战场核心区无树，保留开阔射界
+    if (Math.abs(z) < 235) continue; // 战场核心区无树，保留开阔射界
     const nx=x/FIELD_SIZE+0.5, nz=z/FIELD_SIZE+0.5;
     if (fbm(nx*6, nz*6, seed+210, 3)<0.52) continue;
     const s=0.7+rng()*0.9;
@@ -280,7 +285,7 @@ function addTrees(group: THREE.Group, heightAt:(x:number,z:number)=>number, seed
 }
 
 function addRocks(group: THREE.Group, heightAt:(x:number,z:number)=>number, seed:number, rng:()=>number) {
-  const COUNT = 95;
+  const COUNT = 140;
   const geo = new THREE.DodecahedronGeometry(1, 1);
   const m = pbrMaterial('rock', { seed: seed+3, repeat: 1, roughness: 0.95 });
   const inst = new THREE.InstancedMesh(geo, m, COUNT);
@@ -300,7 +305,7 @@ function addRocks(group: THREE.Group, heightAt:(x:number,z:number)=>number, seed
 }
 
 function addCraters(group: THREE.Group, heightAt:(x:number,z:number)=>number, seed:number, rng:()=>number) {
-  const COUNT = 30;
+  const COUNT = 44;
   const geo = new THREE.CircleGeometry(1, 16);
   geo.rotateX(-Math.PI/2);
   const m = pbrMaterial('mud', { seed: seed+6, repeat: 1, transparent: true, opacity: 0.9 } as any);
@@ -382,10 +387,10 @@ export function createSky(scene: THREE.Scene): SkyBundle {
   sun.position.set(90, 140, 70);
   sun.castShadow = true;
   sun.shadow.mapSize.set(4096, 4096);
-  const s = 260;
+  const s = 350;
   sun.shadow.camera.left=-s; sun.shadow.camera.right=s;
   sun.shadow.camera.top=s; sun.shadow.camera.bottom=-s;
-  sun.shadow.camera.near=1; sun.shadow.camera.far=560;
+  sun.shadow.camera.near=1; sun.shadow.camera.far=760;
   sun.shadow.bias=-0.0003;
   sun.shadow.normalBias = 0.02;
   scene.add(sun); scene.add(sun.target);

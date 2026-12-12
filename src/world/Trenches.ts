@@ -16,18 +16,18 @@ export interface TrenchLine {
   halfWidth: number;
 }
 
-// 三道平行主壕；蓝军在 z>0，红军在 z<0，中间为无人区
+// 三道平行主壕；蓝军在 z>0，红军在 z<0，中间为无人区（战场扩大后战线纵深拉伸）
 export const TRENCH_LINES: TrenchLine[] = [
-  { team:'blue', role:'front',   baseZ:  76, amp: 5.5, freq: 0.057, phase: 0.3, halfWidth: 2.6 },
-  { team:'blue', role:'support', baseZ: 116, amp: 5.0, freq: 0.052, phase: 1.4, halfWidth: 2.3 },
-  { team:'blue', role:'reserve', baseZ: 156, amp: 4.4, freq: 0.049, phase: 2.6, halfWidth: 2.1 },
-  { team:'red',  role:'front',   baseZ: -76, amp: 5.5, freq: 0.057, phase: 1.9, halfWidth: 2.6 },
-  { team:'red',  role:'support', baseZ:-116, amp: 5.0, freq: 0.052, phase: 0.7, halfWidth: 2.3 },
-  { team:'red',  role:'reserve', baseZ:-156, amp: 4.4, freq: 0.049, phase: 3.3, halfWidth: 2.1 },
+  { team:'blue', role:'front',   baseZ: 104, amp: 6.0, freq: 0.046, phase: 0.3, halfWidth: 2.6 },
+  { team:'blue', role:'support', baseZ: 160, amp: 5.5, freq: 0.042, phase: 1.4, halfWidth: 2.3 },
+  { team:'blue', role:'reserve', baseZ: 216, amp: 4.8, freq: 0.039, phase: 2.6, halfWidth: 2.1 },
+  { team:'red',  role:'front',   baseZ:-104, amp: 6.0, freq: 0.046, phase: 1.9, halfWidth: 2.6 },
+  { team:'red',  role:'support', baseZ:-160, amp: 5.5, freq: 0.042, phase: 0.7, halfWidth: 2.3 },
+  { team:'red',  role:'reserve', baseZ:-216, amp: 4.8, freq: 0.039, phase: 3.3, halfWidth: 2.1 },
 ];
 
 // 交通壕的 x 坐标（垂直连接三道主壕）
-const COMM_X = [-168, -112, -56, 56, 112, 168];
+const COMM_X = [-224, -150, -75, 75, 150, 224];
 const COMM_HALF = 2.0;
 
 function smooth(a: number, b: number, x: number): number {
@@ -66,7 +66,7 @@ export function trenchHeightDelta(x: number, z: number): number {
   // 交通壕：垂直下沉
   for (const cx of COMM_X) {
     const dx = Math.abs(x - cx);
-    if (dx < COMM_HALF + 1.2 && Math.abs(z) < 170) {
+    if (dx < COMM_HALF + 1.2 && Math.abs(z) < 235) {
       const cut = -1.35 * (1 - smooth(COMM_HALF - 0.4, COMM_HALF + 1.2, dx));
       lowest = Math.min(lowest, cut);
     }
@@ -91,7 +91,7 @@ export function trenchCoverAt(x: number, z: number): number {
     }
   }
   for (const cx of COMM_X) {
-    if (Math.abs(x - cx) < COMM_HALF && Math.abs(z) < 170) cover = Math.max(cover, 0.5);
+    if (Math.abs(x - cx) < COMM_HALF && Math.abs(z) < 235) cover = Math.max(cover, 0.5);
   }
   return cover;
 }
@@ -118,7 +118,7 @@ export function buildTrenchVisuals(group: THREE.Group, heightAt: (x:number,z:num
 
   const step = 2.3;
   for (const line of TRENCH_LINES) {
-    for (let x = -222; x <= 222; x += step) {
+    for (let x = -296; x <= 296; x += step) {
       const lz = lineZ(line, x);
       const towardEnemySign = line.team === 'blue' ? -1 : 1;
       // 胸墙（朝敌方）：3 层交错；背墙：2 层
@@ -145,7 +145,7 @@ export function buildTrenchVisuals(group: THREE.Group, heightAt: (x:number,z:num
   }
   // 交通壕两侧沙袋
   for (const cx of COMM_X) {
-    for (let z = -158; z <= 158; z += step * 1.2) {
+    for (let z = -218; z <= 218; z += step * 1.2) {
       for (const side of [-1, 1]) {
         const bx = cx + side * (COMM_HALF + 0.5);
         if (rng() < 0.25) continue;
@@ -182,8 +182,8 @@ export function buildTrenchVisuals(group: THREE.Group, heightAt: (x:number,z:num
   const wire = new THREE.InstancedMesh(coilGeo, wireMat, COILS * 3);
   let wi = 0;
   for (let i = 0; i < COILS; i++) {
-    const x = (rng() - 0.5) * 400;
-    const z = (rng() - 0.5) * 92; // 无人区
+    const x = (rng() - 0.5) * 520;
+    const z = (rng() - 0.5) * 120; // 无人区
     const baseY = heightAt(x, z) + 0.6;
     for (let k = 0; k < 3; k++) {
       dummy.position.set(x + (rng()-0.5)*0.6, baseY + k * 0.32, z + (rng()-0.5)*0.6);
@@ -204,8 +204,8 @@ export function buildTrenchVisuals(group: THREE.Group, heightAt: (x:number,z:num
   const stakes = new THREE.InstancedMesh(stakeGeo, stakeMat, COILS * 2);
   let si = 0;
   for (let i = 0; i < COILS; i++) {
-    const x = (rng() - 0.5) * 400;
-    const z = (rng() - 0.5) * 92;
+    const x = (rng() - 0.5) * 520;
+    const z = (rng() - 0.5) * 120;
     for (const s of [-1, 1]) {
       const px = x + s * 1.4;
       dummy.position.set(px, heightAt(px, z) + 0.6, z);
@@ -227,7 +227,7 @@ export function buildTrenchVisuals(group: THREE.Group, heightAt: (x:number,z:num
   function lineWidth() { return 2.2; }
   for (const line of TRENCH_LINES) {
     if (line.role === 'reserve') continue;
-    for (let x = -210; x <= 210; x += 6.5) {
+    for (let x = -284; x <= 284; x += 6.5) {
       if (rng() < 0.35) continue;
       const lz = lineZ(line, x);
       planks.push(x, heightAt(x, lz) - 0.55, lz, (rng()-0.5)*0.3);

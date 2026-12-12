@@ -2,6 +2,7 @@ import './style.css';
 import { Game } from './core/Game';
 import { GameMode } from './core/Game';
 import { Difficulty } from './systems/AI';
+import { DEF_BY_ID } from './units/types';
 
 const app = document.getElementById('app')!;
 
@@ -24,3 +25,4 @@ game.start();
 
 // 调试/自动化接口
 (window as any).__game = game;
+(window as any).__defs = DEF_BY_ID;

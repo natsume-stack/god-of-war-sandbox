@@ -261,3 +261,12 @@ canvas{display:block}
 .lb-table .win{color:#7fd08a}.lb-table .lose{color:#d07f7f}
 .lb-empty{text-align:center;color:#7d8c78;padding:40px 0;font-size:13px}
 @media(max-width:640px){.net-row{grid-template-columns:1fr}.net-box{padding:20px 16px}}
+
+/* ===== 司令部攻坚状态 ===== */
+.siege-status{margin-top:8px;padding:6px 8px;font-size:10px;line-height:1.4;text-align:center;
+  background:rgba(226,87,76,.08);border:1px solid rgba(226,87,76,.35);color:#e9b0a8;transition:.3s}
+.siege-status.breached{background:rgba(185,209,78,.12);border-color:var(--accent);color:var(--accent);
+  animation:siegePulse 1.2s infinite}
+.siege-status.contested{background:rgba(255,210,74,.14);border-color:#ffd24a;color:#ffd24a;
+  animation:siegePulse .7s infinite}
+@keyframes siegePulse{0%,100%{box-shadow:0 0 0 rgba(255,210,74,0)}50%{box-shadow:inset 0 0 14px rgba(255,210,74,.25)}}

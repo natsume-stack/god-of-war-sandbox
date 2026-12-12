@@ -15,8 +15,10 @@ export interface AiDeps {
   addCreditRate: (team: Team, amount: number) => void;
   getUnits: (team: Team) => Unit[];
   onDeploy: (u: Unit, free?: boolean) => void;
-  // 战略据点：AI 会分兵争夺（返回对方/中立据点坐标）
+  // 战略据点：AI 早期分兵争夺（返回对方/中立据点坐标）
   getCaptureTargets?: () => { x:number; z:number }[];
+  // 敌方 HQ 坐标与是否已突破防线：突破后全军突击占领
+  getEnemyHq?: () => { x:number; z:number; breached:boolean } | null;
 }
 
 const DIFF = {
@@ -68,15 +70,21 @@ export class AiCommander {
       const x = (this.rng() - 0.5) * (half * 1.1);
       const u = this.d.spawn(def, this.d.team, x, z);
       this.d.onDeploy(u, true);
-      // 进攻目标：约 45% 兵力争夺战略据点，其余推进玩家 HQ
+      // 攻坚战略：防线未突破时以争夺补给点 + 消耗敌军为主；突破后全军突击敌方 HQ 占领
+      const enemyHq = this.d.getEnemyHq?.();
       const targets = this.d.getCaptureTargets?.() || [];
-      if (targets.length && this.rng() < 0.45) {
+      if (enemyHq && enemyHq.breached) {
+        // 突击占领：直插敌方 HQ 争夺圈
+        u.moveGoal = u.position.clone().set(
+          enemyHq.x + (this.rng()-0.5)*18, 0, enemyHq.z + (this.rng()-0.5)*18);
+      } else if (targets.length && this.rng() < 0.5) {
         const t = targets[Math.floor(this.rng() * targets.length)];
         u.moveGoal = u.position.clone().set(
           t.x + (this.rng()-0.5)*10, 0, t.z + (this.rng()-0.5)*10);
       } else {
-        const gx = (this.rng() - 0.5) * 30;
-        const gz = half - 12 - this.rng() * 10;
+        // 推进至敌方半场，压迫防线
+        const gx = (this.rng() - 0.5) * 40;
+        const gz = half - 30 - this.rng() * 20;
         u.moveGoal = u.position.clone().set(gx, 0, gz);
       }
     }

@@ -27,13 +27,13 @@ export interface CaptureZone {
 
 interface ZoneDef { id:string; name:string; code:string; x:number; z:number; radius:number; }
 
-// 5 个战略控制点，分布于两大战线与无人区
+// 5 个战略补给点，分布于两大战线与无人区（扩大战场后重新布局）
 const ZONE_DEFS: ZoneDef[] = [
-  { id:'A', name:'祭坛山脊', code:'ALPHA',   x:-118, z:  62, radius: 26 },
-  { id:'B', name:'河谷渡口', code:'BRAVO',   x:  96, z:  58, radius: 26 },
-  { id:'C', name:'中央无人区', code:'CHARLIE', x:  0, z:   0, radius: 32 },
-  { id:'D', name:'西侧高地', code:'DELTA',   x:-132, z: -58, radius: 26 },
-  { id:'E', name:'东侧哨站', code:'ECHO',    x: 124, z: -62, radius: 26 },
+  { id:'A', name:'祭坛山脊', code:'ALPHA',   x:-158, z:  84, radius: 30 },
+  { id:'B', name:'河谷渡口', code:'BRAVO',   x:  128, z:  80, radius: 30 },
+  { id:'C', name:'中央无人区', code:'CHARLIE', x:  0, z:   0, radius: 36 },
+  { id:'D', name:'西侧高地', code:'DELTA',   x:-176, z: -80, radius: 30 },
+  { id:'E', name:'东侧哨站', code:'ECHO',    x: 166, z: -84, radius: 30 },
 ];
 
 const NEUTRAL = 0x8a8f86;
@@ -86,11 +86,12 @@ export class CaptureZones {
       new THREE.MeshBasicMaterial({ color: NEUTRAL, transparent: true, opacity: 0.5, side: THREE.DoubleSide, depthWrite: false }));
     groundRing.rotation.x = -Math.PI/2; groundRing.position.y = 0.12; group.add(groundRing);
 
-    // 进度弧（环形扇区，随进度增长）
+    // 进度弧（环形扇区，用 setDrawRange 控制长度，避免每帧重建几何体）
     const progressArc = new THREE.Mesh(
-      new THREE.RingGeometry(def.radius - 3.2, def.radius - 1.8, 64, 1, Math.PI/2, 0.001),
+      new THREE.RingGeometry(def.radius - 3.2, def.radius - 1.8, 64, 1, Math.PI/2, Math.PI*2),
       new THREE.MeshBasicMaterial({ color: 0x6fd0ff, transparent: true, opacity: 0.85, side: THREE.DoubleSide, depthWrite: false }));
     progressArc.rotation.x = -Math.PI/2; progressArc.position.y = 0.14; group.add(progressArc);
+    (progressArc.geometry as THREE.BufferGeometry).setDrawRange(0, 0);
 
     // 占领光柱
     const beam = new THREE.Mesh(
@@ -160,11 +161,10 @@ export class CaptureZones {
     rm.color.setHex(z.contested ? 0xffd24a : color);
     rm.opacity = z.contested ? 0.55 + Math.sin(now*8)*0.25 : (z.owner ? 0.6 : 0.32);
 
-    // 进度弧：长度对应 |progress|
+    // 进度弧：用 drawRange 控制长度（零分配）
     const p = Math.abs(z.progress);
     const arcColor = z.progress >= 0 ? TEAM_COLOR.blue : TEAM_COLOR.red;
-    z.progressArc.geometry.dispose();
-    z.progressArc.geometry = new THREE.RingGeometry(z.radius - 3.2, z.radius - 1.8, 48, 1, Math.PI/2, Math.max(0.001, p * Math.PI*2));
+    (z.progressArc.geometry as THREE.BufferGeometry).setDrawRange(0, Math.floor(p * 64) * 6);
     (z.progressArc.material as THREE.MeshBasicMaterial).color.setHex(arcColor);
     (z.progressArc.material as THREE.MeshBasicMaterial).opacity = z.contested ? 0.95 : 0.7;
 

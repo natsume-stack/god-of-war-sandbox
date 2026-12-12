@@ -38,6 +38,10 @@ export class Unit {
   // 状态效果
   jammedUntil = 0;
   slowUntil = 0;
+  // HQ 结构完整度下限（攻坚阈值）：降到该比例后被钳制，必须靠占领而非摧毁
+  minHpRatio = 0;
+  // 受击反馈计时
+  private hitT = 0;
   // 自主特殊能力计时（导弹锁定 / EMP 脉冲等，由 Combat 驱动）
   abilityCd = 0;
   // 动画
@@ -157,8 +161,11 @@ export class Unit {
   applyDamage(amount: number, now: number): boolean {
     if (this.state === 'dead') return false;
     this.hp -= amount;
-    this.flashT = 0.08;
-    if (this.hp <= 0) {
+    this.hitT = 0.12;
+    // HQ 钳制在攻坚阈值，先打仗（打崩防线）后占领，不允许直接摧毁
+    const floor = this.maxHp * this.minHpRatio;
+    if (this.hp <= floor) {
+      if (this.minHpRatio > 0) { this.hp = floor; return false; }
       this.hp = 0;
       this.state = 'dead';
       this.deadAt = now;
@@ -213,9 +220,17 @@ export class Unit {
     this.iconSprite.quaternion.copy(camQuat);
     const hpK = this.hp / this.maxHp;
     this.healthFill.scale.x = Math.max(0.001, hpK);
-    (this.healthFill.material as THREE.MeshBasicMaterial).color.setHex(
-      hpK > 0.5 ? TEAM_COLOR[this.team] : hpK > 0.25 ? 0xe0a83c : 0xd6453f
-    );
+    // 受击瞬间血条闪白
+    if (this.hitT > 0) {
+      this.hitT -= dt;
+      (this.healthFill.material as THREE.MeshBasicMaterial).color.setHex(0xffffff);
+      this.healthBg.scale.set(1.12, 1.4, 1);
+    } else {
+      (this.healthFill.material as THREE.MeshBasicMaterial).color.setHex(
+        hpK > 0.5 ? TEAM_COLOR[this.team] : hpK > 0.25 ? 0xe0a83c : 0xd6453f
+      );
+      this.healthBg.scale.set(1, 1, 1);
+    }
     this.healthGroup.visible = hpK < 0.999 || this.selecting;
     this.iconSprite.visible = this.selecting || hpK < 0.999;
 
@@ -262,6 +277,13 @@ export class Unit {
     // 步兵行进摆动
     if (this.def.category === 'infantry' && this.state === 'moving') {
       this.group.position.y += Math.sin(this.t * 12) * 0.002;
+    }
+
+    // 受击后仰：模型轻微后仰抖动（不影响位移）
+    if (this.hitT > 0) {
+      this.group.rotation.x = Math.sin(this.hitT * 50) * 0.03;
+    } else {
+      this.group.rotation.x *= 0.8;
     }
 
     // 选中环脉冲

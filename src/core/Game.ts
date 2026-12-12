@@ -12,7 +12,9 @@ import { GameUI } from '../ui/GameUI';
 import { Platform, PlatformMode } from '../platform/Platform';
 import { CommandSystem, Doctrine } from '../systems/Command';
 import { CaptureZones, CaptureZone } from '../systems/CaptureZones';
+import { SiegeSystem } from '../systems/Siege';
 import { trenchCoverAt } from '../world/Trenches';
+import { BREACH_RATIO } from '../systems/Siege';
 
 export type GameMode = 'pve' | 'pvp' | 'sandbox';
 
@@ -34,6 +36,7 @@ export class Game {
   combat: Combat;
   command: CommandSystem;
   capture: CaptureZones;
+  siege: SiegeSystem;
   ai: AiCommander | null = null;
   ui: GameUI;
   platform: Platform;
@@ -69,7 +72,7 @@ export class Game {
     const container = cfg.container;
 
     this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.75));
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
     this.renderer.setSize(container.clientWidth, container.clientHeight);
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -91,13 +94,19 @@ export class Game {
 
     this.capture = new CaptureZones(this.scene, this.terrain.heightAt);
     this.capture.onCapture = (z, team) => this.ui.toast(
-      `${team === 'blue' ? '蓝军' : '红军'}占领了 ${z.name}（${z.code}）`, team === 'blue' ? 'good' : 'warn');
+      `${team === 'blue' ? '蓝军' : '红军'}控制了补给点 ${z.name}（${z.code}），收入提升`, team === 'blue' ? 'good' : 'warn');
     this.capture.onContested = (z) => {
-      if (this.elapsed - (this.lastContestToast || 0) > 8) {
+      if (this.elapsed - (this.lastContestToast || 0) > 12) {
         this.lastContestToast = this.elapsed;
-        this.ui.toast(`${z.name} 争夺中！双方交火`, 'warn');
+        this.ui.toast(`${z.name} 补给点争夺中！`, 'warn');
       }
     };
+
+    // 司令部攻坚系统：先打崩敌方防线，再派部队占领敌方 HQ
+    this.siege = new SiegeSystem(this.scene, this.terrain.heightAt, FIELD_SIZE / 2);
+    this.siege.onBreach = (team) => this.ui.toast(
+      `${team === 'blue' ? '蓝军' : '红军'}司令部防线被突破！进攻方立即进驻争夺圈占领`, team === 'blue' ? 'warn' : 'good');
+    this.siege.onCapture = (team) => this.endGame(team);
 
     this.combat = new Combat({
       units: this.units,
@@ -110,16 +119,20 @@ export class Game {
       damageMult: (team) => team === 'blue' ? this.command.damageMultiplier() : 1,
       armorBonus: (team) => team === 'blue' ? this.command.armorBonus() : 0,
       onUnitKilled: (u) => this.onUnitKilled(u),
-      onHqDestroyed: (team) => this.endGame(team === 'blue' ? 'red' : 'blue'),
+      onHqBreached: (team) => {
+        // 通知攻坚系统（其自身按 hp 判定，这里仅触发提示；钳制由 Unit.minHpRatio 完成）
+        void team;
+      },
       onAbility: (text, team) => this.ui.toast(`${team === 'blue' ? '蓝军' : '红军'}：${text}`, team === 'blue' ? 'good' : 'warn'),
     });
 
     this.platform = new Platform();
     this.ui = new GameUI(this);
 
-    // HQ
-    this.spawn(DEF_BY_ID['hq'], 'blue', 0, FIELD_SIZE / 2 - 22);
-    this.spawn(DEF_BY_ID['hq'], 'red', 0, -(FIELD_SIZE / 2 - 22));
+    // HQ（设置结构完整度下限：攻坚阈值，不能一键摧毁）
+    this.spawn(DEF_BY_ID['hq'], 'blue', 0, FIELD_SIZE / 2 - 26).minHpRatio = BREACH_RATIO;
+    this.spawn(DEF_BY_ID['hq'], 'red', 0, -(FIELD_SIZE / 2 - 26)).minHpRatio = BREACH_RATIO;
+    this.siege.bindHqs(this.units);
 
     if (this.mode === 'pve') {
       this.ai = new AiCommander({
@@ -136,6 +149,12 @@ export class Game {
         getCaptureTargets: () => this.capture.zones
           .filter(z => z.owner !== 'red')
           .map(z => ({ x: z.x, z: z.z })),
+        getEnemyHq: () => {
+          const hq = this.units.find(u => u.def.id === 'hq' && u.team === 'blue');
+          if (!hq || !hq.alive()) return null;
+          const st = this.siege.states.find(s => s.team === 'blue');
+          return { x: hq.position.x, z: hq.position.z, breached: !!st?.breached };
+        },
       }, cfg.difficulty, cfg.seed + 7);
     }
 
@@ -185,18 +204,13 @@ export class Game {
       this.ai?.update(dt, this.elapsed);
       this.combat.update(dt, this.elapsed, this.camera.quaternion);
       this.capture.update(dt, this.elapsed, this.units);
-      // 指挥系统：向全军下达战略指令（蓝方）；PVE 红方 AI 自主推进
+      // 指挥系统：向全军下达战略指令（蓝方）；重点指向敌方 HQ 攻坚
       const enemyHq = this.units.find(u => u.def.id === 'hq' && u.team === 'red') || null;
       this.command.issueOrders(dt, this.elapsed, this.units.filter(u => u.team === 'blue'), enemyHq, 1);
 
-      // 战略胜利判定（控制多数占领区持续 45 秒）
-      const strategicWinner = this.capture.updateVictory(dt);
-      if (strategicWinner) this.endGame(strategicWinner);
-      const sp = this.capture.strategicProgress;
-      if (sp.team === 'blue' && sp.ratio > 0.5 && !this.strategicWarned) {
-        this.strategicWarned = true;
-        this.ui.toast('战略优势：持续控制多数据点可赢取胜利', 'good');
-      }
+      // 司令部攻坚判定：防线突破后派兵进驻争夺圈，占满即胜
+      const siegeWinner = this.siege.update(dt, this.elapsed, this.units);
+      if (siegeWinner) this.endGame(siegeWinner);
 
       this.effects.update(dt);
       this.rig.update(dt);
@@ -460,6 +474,7 @@ export class Game {
     this.effects.clear();
     this.command.reset();
     this.capture.reset();
+    this.siege.reset();
     this.strategicWarned = false;
     this.lastContestToast = 0;
     this.clearDeployPreview();
@@ -469,8 +484,9 @@ export class Game {
     this.kills = { blue: 0, red: 0 };
     this.stats = { deployed: 0 };
     this.clearSelection();
-    this.spawn(DEF_BY_ID['hq'], 'blue', 0, FIELD_SIZE / 2 - 22);
-    this.spawn(DEF_BY_ID['hq'], 'red', 0, -(FIELD_SIZE / 2 - 22));
+    this.spawn(DEF_BY_ID['hq'], 'blue', 0, FIELD_SIZE / 2 - 26).minHpRatio = BREACH_RATIO;
+    this.spawn(DEF_BY_ID['hq'], 'red', 0, -(FIELD_SIZE / 2 - 26)).minHpRatio = BREACH_RATIO;
+    this.siege.bindHqs(this.units);
     if (this.mode === 'pve') this.ai?.start();
   }
 

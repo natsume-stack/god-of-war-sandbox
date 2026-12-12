@@ -28,7 +28,7 @@ export class CameraRig {
     this.heightAt = heightAt;
     this.bound = bound;
 
-    this.goalSph.set(250, THREE.MathUtils.degToRad(48), THREE.MathUtils.degToRad(0));
+    this.goalSph.set(330, THREE.MathUtils.degToRad(48), THREE.MathUtils.degToRad(0));
     this.sph.copy(this.goalSph);
     this.applyImmediate();
 
@@ -61,7 +61,7 @@ export class CameraRig {
       const d = Math.hypot(a.x - b.x, a.y - b.y);
       if (this.pinchDist > 0) this.goalSph.radius *= this.pinchDist / d;
       this.pinchDist = d;
-      this.goalSph.radius = THREE.MathUtils.clamp(this.goalSph.radius, 28, 480);
+      this.goalSph.radius = THREE.MathUtils.clamp(this.goalSph.radius, 28, 620);
       return;
     }
     const dx = e.clientX - this.lastX;
@@ -91,7 +91,7 @@ export class CameraRig {
   private onWheel = (e: WheelEvent) => {
     e.preventDefault();
     this.goalSph.radius *= 1 + Math.sign(e.deltaY) * 0.1;
-    this.goalSph.radius = THREE.MathUtils.clamp(this.goalSph.radius, 28, 480);
+    this.goalSph.radius = THREE.MathUtils.clamp(this.goalSph.radius, 28, 620);
   };
 
   private onKey = (e: KeyboardEvent) => {
@@ -116,16 +116,16 @@ export class CameraRig {
   preset(p: CameraPreset) {
     switch (p) {
       case 'overview':
-        this.goalSph.set(300, THREE.MathUtils.degToRad(52), 0);
+        this.goalSph.set(400, THREE.MathUtils.degToRad(52), 0);
         this.goalTarget.set(0, 6, 0); break;
       case 'blue':
-        this.goalSph.set(165, THREE.MathUtils.degToRad(38), 0);
+        this.goalSph.set(220, THREE.MathUtils.degToRad(38), 0);
         this.goalTarget.set(0, 4, this.bound * 0.55); break;
       case 'red':
-        this.goalSph.set(165, THREE.MathUtils.degToRad(38), Math.PI);
+        this.goalSph.set(220, THREE.MathUtils.degToRad(38), Math.PI);
         this.goalTarget.set(0, 4, -this.bound * 0.55); break;
       case 'tactical':
-        this.goalSph.set(95, THREE.MathUtils.degToRad(28), Math.PI * 0.25);
+        this.goalSph.set(125, THREE.MathUtils.degToRad(28), Math.PI * 0.25);
         this.goalTarget.set(0, 2, 0); break;
     }
     this.clampTarget();

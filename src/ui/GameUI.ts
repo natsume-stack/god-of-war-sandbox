@@ -66,12 +66,13 @@ export class GameUI {
           <div class="bar red"><i id="hp-red" style="width:100%"></i></div>
         </div>
         <div class="pnl corner panel">
-          <div class="pnl-title"><span>作战目标</span></div>
+          <div class="pnl-title"><span>作战目标 · 攻坚战</span></div>
           <ul class="obj-list">
-            <li id="obj1">部署兵力，争夺战略要点</li>
-            <li id="obj2">摧毁敌方指挥中心</li>
-            <li id="obj3">控制多数占领区赢取战略胜利</li>
+            <li id="obj1">部署兵力，争夺补给点获取收入</li>
+            <li id="obj2">集中火力打崩敌方司令部防线</li>
+            <li id="obj3">派部队进驻敌方 HQ 争夺圈完成占领</li>
           </ul>
+          <div class="siege-status" id="siege-status">敌军司令部：防线完好 100%</div>
         </div>
       </div>
 
@@ -113,7 +114,7 @@ export class GameUI {
           <div class="alloc-eff" id="alloc-eff"></div>
         </div>
         <div class="cmd-sec">
-          <div class="cmd-sec-t"><span>战区控制点</span><b id="cap-count">0 / 5</b></div>
+          <div class="cmd-sec-t"><span>战区补给点</span><b id="cap-count">0 / 5</b></div>
           <div class="cap-list" id="cap-list"></div>
           <div class="strat-row">
             <div class="strat-bar"><i id="strat-fill" style="width:0%"></i></div>
@@ -196,9 +197,9 @@ export class GameUI {
           <h1>GOD OF WAR</h1>
           <div class="sub">战争沙盘 · 全景战场模拟器</div>
           <div class="desc">
-            你是战场之神。在扩大的高精度 3D 沙盘上<b>部署兵种</b>、<b>调配资源</b>、<b>下达战略指令</b>，
-            从步枪班到主战坦克、从武装直升机到战术导弹与电磁干扰部队——各兵种会<b>自主执行</b>导弹锁定、电子干扰与空地打击。
-            在蜿蜒河谷与交错战壕间<b>争夺五处战略要点</b>，用指挥面板指定进攻区域、调整工业/军费/科技，打响一场真正的全面战争。
+            你是战场之神。在大幅扩展的高精度 3D 沙盘上<b>部署兵种</b>、<b>调配资源</b>、<b>下达战略指令</b>，
+            从步枪班到主战坦克、从武装直升机到战术导弹与电磁干扰部队——各兵种会<b>自主交火</b>，曳光弹道、曲射炮火、导弹尾迹与爆炸硝烟清晰可见。
+            采用真实<b>攻坚战</b>：先在交错战壕与无人区间争夺补给点，再集中火力<b>打崩敌方司令部防线</b>，最后<b>派部队进驻争夺圈完成占领</b>——先打仗，后占领。
           </div>
           <div class="tips">
             <kbd>左键</kbd> 选卡部署 · <kbd>右键</kbd> 移动指令 · <kbd>1-9</kbd> 快速选卡 ·
@@ -386,7 +387,7 @@ export class GameUI {
     this.hud.style.display = 'block';
     const badge = this.hud.querySelector('#mode-badge')!;
     badge.innerHTML = mode === 'pve' ? `模式 <b>PVE</b> · ${this.difficulty === 'recruit' ? '新兵' : this.difficulty === 'veteran' ? '老兵' : '精英'}` : `模式 <b>PVP</b> · 实时对战`;
-    this.toast(mode === 'pve' ? '作战开始：部署部队，摧毁敌方 HQ' : '作战开始：等待房间玩家', 'good');
+    this.toast(mode === 'pve' ? '攻坚战：打崩敌方 HQ 防线，再派兵占领！' : '攻坚战：等待房间玩家', 'good');
   }
 
   private buildCommandPanel() {
@@ -614,13 +615,30 @@ export class GameUI {
     this.capT = (this.capT || 0) + _dt;
     if (this.capT > 0.25) { this.capT = 0; this.updateCapturePanel(); }
 
-    // 目标进度
+    // 攻坚目标进度
     const obj1 = this.hud.querySelector('#obj1')!;
     const obj2 = this.hud.querySelector('#obj2')!;
     const obj3 = this.hud.querySelector('#obj3')!;
-    obj1.classList.toggle('done', game.getStats().deployed > 0);
-    obj2.classList.toggle('done', !!redHq && redHq.hp <= 0);
-    obj3.classList.toggle('done', game.capture.ownedCount('blue') >= 3);
+    obj1.classList.toggle('done', game.capture.ownedCount('blue') > 0);
+    // 敌方（红方）司令部攻坚状态
+    const enemySiege = game.siege.states.find(s => s.team === 'red');
+    const breached = !!enemySiege?.breached;
+    obj2.classList.toggle('done', breached);
+    obj3.classList.toggle('done', !!enemySiege && enemySiege.progress >= 0.99);
+    const siegeEl = this.hud.querySelector('#siege-status');
+    if (siegeEl && enemySiege) {
+      const ratio = redHq ? Math.ceil(redHq.hp / redHq.maxHp * 100) : 100;
+      if (!breached) {
+        siegeEl.textContent = `敌军司令部：防线 ${ratio}% · 需集中火力打崩`;
+        siegeEl.className = 'siege-status';
+      } else if (enemySiege.contested) {
+        siegeEl.textContent = `⚠ 争夺中！敌军司令部占领 ${Math.round(enemySiege.progress*100)}% · 清除守军`;
+        siegeEl.className = 'siege-status contested';
+      } else {
+        siegeEl.textContent = `★ 防线突破 · 占领推进 ${Math.round(enemySiege.progress*100)}%`;
+        siegeEl.className = 'siege-status breached';
+      }
+    }
 
     this.mapT += _dt;
     if (this.mapT > 0.08) { this.mapT = 0; this.drawMinimap(); }
@@ -660,13 +678,13 @@ export class GameUI {
     const txt = this.hud.querySelector('#strat-txt') as HTMLElement;
     fill.style.width = `${sp.ratio*100}%`;
     if (sp.team === 'blue' && sp.ratio > 0.02) {
-      txt.textContent = `蓝军战略胜利推进 ${Math.round(sp.ratio*100)}% · 保持多数占领区`;
+      txt.textContent = `控制 ${game.capture.ownedCount('blue')} 处补给点 · 收入 +${game.capture.incomeBonus('blue').toFixed(0)}/秒`;
       txt.style.color = '#b9d86a';
     } else if (sp.team === 'red' && sp.ratio > 0.02) {
-      txt.textContent = `⚠ 红军战略胜利推进 ${Math.round(sp.ratio*100)}% · 需夺回控制点`;
+      txt.textContent = `红军控制 ${game.capture.ownedCount('red')} 处补给点 · 收入占优`;
       txt.style.color = '#ff9a7a';
     } else {
-      txt.textContent = '控制多数据点赢取战略胜利';
+      txt.textContent = '控制补给点提升指挥点收入（不直接决胜）';
       txt.style.color = '';
     }
   }
@@ -674,7 +692,7 @@ export class GameUI {
   private drawMinimap() {
     const ctx = this.mapCtx;
     const W = this.mapCanvas.width, H = this.mapCanvas.height;
-    const half = 240; // FIELD_SIZE / 2
+    const half = 320; // FIELD_SIZE / 2
     ctx.fillStyle = '#1b231b'; ctx.fillRect(0, 0, W, H);
     // 网格
     ctx.strokeStyle = 'rgba(150,180,140,.08)'; ctx.lineWidth = 1;
@@ -686,7 +704,7 @@ export class GameUI {
     const toY = (z:number) => (z+half)/(half*2)*H;
     // 战壕带（前沿壕大致位置）
     ctx.strokeStyle = 'rgba(150,130,90,.28)'; ctx.lineWidth = 3; ctx.setLineDash([4,4]);
-    for (const bz of [76,116,156,-76,-116,-156]) {
+    for (const bz of [104,160,216,-104,-160,-216]) {
       ctx.beginPath(); ctx.moveTo(0, toY(bz)); ctx.lineTo(W, toY(bz)); ctx.stroke();
     }
     ctx.setLineDash([]);
@@ -700,6 +718,25 @@ export class GameUI {
       ctx.fillStyle = col; ctx.font = 'bold 13px ui-monospace, monospace';
       ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
       ctx.fillText(z.id, cx, cy);
+    }
+    // 司令部攻坚圈（争夺圈 + 占领进度）
+    for (const s of this.game.siege.states) {
+      const hz = s.group.position.z;
+      const cx = toX(s.group.position.x), cy = toY(hz);
+      const rr = 40 / (half*2) * W;
+      const stCol = s.contested ? '#ffd24a' : s.breached ? '#ff9a6a' : TEAM_COLOR_CSS[s.team];
+      ctx.beginPath(); ctx.arc(cx, cy, rr, 0, Math.PI*2);
+      ctx.strokeStyle = stCol; ctx.lineWidth = s.breached ? 2.5 : 1.5;
+      ctx.setLineDash(s.breached ? [] : [4,3]); ctx.stroke(); ctx.setLineDash([]);
+      // 占领进度环
+      if (s.progress > 0.01) {
+        ctx.beginPath();
+        ctx.arc(cx, cy, rr, -Math.PI/2, -Math.PI/2 + s.progress * Math.PI*2);
+        ctx.strokeStyle = '#ffd24a'; ctx.lineWidth = 4; ctx.stroke();
+      }
+      ctx.fillStyle = stCol; ctx.font = 'bold 10px ui-monospace, monospace';
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText('HQ', cx, cy - rr - 8);
     }
     // 进攻区域标记
     const focus = this.game.command.focus;

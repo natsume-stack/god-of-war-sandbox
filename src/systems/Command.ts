@@ -150,9 +150,11 @@ export class CommandSystem {
           this.focus.z + Math.sin(a) * this.focus.radius * 0.55
         );
       } else if (enemyHq) {
-        // 全线进攻：向敌方 HQ 推进
+        // 全线进攻：向敌方 HQ 推进；攻坚阶段突入争夺圈
         const a = u.id * 1.7;
-        goal = new THREE.Vector3(enemyHq.position.x + Math.cos(a)*22, 0, enemyHq.position.z + Math.sin(a)*22);
+        const hpK = enemyHq.hp / enemyHq.maxHp;
+        const ring = hpK <= 0.46 ? 12 : 30; // 防线被突破后收拢突入
+        goal = new THREE.Vector3(enemyHq.position.x + Math.cos(a)*ring, 0, enemyHq.position.z + Math.sin(a)*ring);
       }
       if (goal) {
         u.moveGoal = goal;
