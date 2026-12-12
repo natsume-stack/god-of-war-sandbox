@@ -16,9 +16,11 @@ export interface CombatDeps {
   now: () => number;
   damageMult: (team: Team) => number;
   armorBonus: (team: Team) => number;
-  onUnitKilled: (u: Unit) => void;
+  onUnitKilled: (u: Unit, by: Unit | null) => void;
   onHqBreached: (team: Team) => void;
   onAbility: (text: string, team: Team) => void;
+  // 战场音效/震屏回调（Game 注入，按距离衰减）
+  sound?: (kind: 'rifle' | 'mg' | 'cannon' | 'artillery' | 'explosion' | 'missile', pos: THREE.Vector3, power: number) => void;
 }
 
 const _v1 = new THREE.Vector3();
@@ -124,7 +126,7 @@ export class Combat {
           u.abilityCd = Math.max(u.def.attackInterval, 6.5);
           u.cooldown = u.abilityCd;
           u.faceTowards(target.position, dt);
-          u.flashMuzzle();
+                u.flashMuzzle();
           const dest = target.position.clone();
           effects.missile(u.muzzleWorld(_v3.clone()), dest, () => {
             this.applyDamageAt(dest, u.def.damage * 1.3 * this.d.damageMult(u.team), u.team, u.def.splash, 'missile');
@@ -368,6 +370,16 @@ export class Combat {
     const from = u.muzzleWorld(_v3.clone());
     const to = target.position.clone().add(new THREE.Vector3(0, target.def.air ? 0 : 1.2, 0));
     u.flashMuzzle();
+    // 武器声：按兵种与伤害类型选择音色
+    {
+      const cat = u.def.category;
+      const kind = u.def.damageType === 'missile' || u.def.id === 'missile_launcher' ? 'missile'
+        : cat === 'infantry' ? (u.def.damage > 30 ? 'cannon' : (u.def.attackInterval < 0.5 ? 'mg' : 'rifle'))
+        : cat === 'structure' ? 'mg'
+        : u.def.id === 'artillery' || u.def.id === 'mlrs' ? 'artillery'
+        : (u.def.splash > 0 ? 'cannon' : 'mg');
+      this.d.sound?.(kind, u.position, Math.min(1, 0.35 + u.def.damage / 180));
+    }
     const jam = now < u.jammedUntil;
     const accuracy = jam ? 0.4 : 0.92;
     const dmg = u.def.damage * this.d.damageMult(u.team);
@@ -404,7 +416,7 @@ export class Combat {
         const cover = this.d.coverAt(target.position.x, target.position.z);
         const killed = target.applyDamage(dmg * (1 - cover * 0.65), this.d.now());
         this.d.effects.impact(to, 0xffd08a, 0.8);
-        if (killed) this.onKill(target);
+        if (killed) this.onKill(target, u);
       });
     }
   }
@@ -412,6 +424,7 @@ export class Combat {
   private applyDamageAt(pos: THREE.Vector3, dmg: number, team: Team, splash: number, type: string) {
     if (splash > 0) {
       this.d.effects.explosion(pos, Math.min(2.4, 0.7 + splash / 14));
+      this.d.sound?.('explosion', pos, Math.min(1.4, 0.4 + splash / 22));
       // 注意：弹道/导弹命中是跨帧异步回调，此时 grid 可能已过期、units 已 splice。
       // 爆炸为低频事件，直接遍历 units 更稳妥（避免索引错位导致的 undefined.team 崩溃）。
       const units = this.d.units;
@@ -427,15 +440,16 @@ export class Combat {
         const armor = Math.min(0.92, t.def.armor + this.d.armorBonus(t.team));
         const final = dmg * falloff * (1 - armor) * (1 - cover * 0.6);
         const killed = t.applyDamage(final, this.d.now());
-        if (killed) this.onKill(t);
+        if (killed) this.onKill(t, null);
       }
     } else {
       this.d.effects.impact(pos);
     }
   }
 
-  private onKill(u: Unit) {
-    this.d.onUnitKilled(u);
+  private onKill(u: Unit, by: Unit | null = null) {
+    this.d.onUnitKilled(u, by);
+    this.d.sound?.('explosion', u.position, 0.9);
     const isHq = u.def.id === 'hq';
     this.d.effects.explosion(u.position, isStructure(u) ? 2.6 : u.def.air ? 1.9 : 1.3);
     this.d.effects.wreck(u.position, isStructure(u) ? 1.8 : 1);

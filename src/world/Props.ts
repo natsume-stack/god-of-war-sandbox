@@ -193,5 +193,72 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
     x:s.x,y:s.y,z:s.z,ry:s.ry,sx:s.s,sy:s.s,sz:s.s
   })));
 
+  // ---------- 9. 后方城镇废墟街区（楼体 + 窗洞 + 屋顶 + 碎石） ----------
+  const townWalls: { x:number;y:number;z:number;ry:number;sx:number;sy:number;sz:number }[] = [];
+  const townRoofs: { x:number;y:number;z:number;ry:number;sx:number;sy:number;sz:number }[] = [];
+  const townWins: { x:number;y:number;z:number;ry:number;sx:number;sy:number;sz:number }[] = [];
+  const townRubble: { x:number;y:number;z:number;rx:number;ry:number;s:number }[] = [];
+  for (const side of [1, -1]) {
+    for (let bx = -160; bx <= 160; bx += 46) {
+      for (let bz = 204; bz <= 286; bz += 42) {
+        const cx = bx + (rng()-.5)*6, cz = side*bz + (rng()-.5)*6;
+        if (Math.abs(cx) < 48 && Math.abs(cz) > 244) continue;   // 给司令部留出场地
+        if (trenchMudAt(cx, cz) > 0.4) continue;
+        const n = 2 + Math.floor(rng()*3);
+        for (let b = 0; b < n; b++) {
+          const w = 8 + rng()*7, d = 8 + rng()*7, h = 6 + rng()*12;
+          const ox = (b%2)*17 - 8 + (rng()-.5)*3, oz = Math.floor(b/2)*15 - 7 + (rng()-.5)*3;
+          const x = cx + ox, z = cz + oz, gy = heightAt(x, z);
+          const hh = h * (0.5 + rng()*0.5);                       // 残破：高度随机削减
+          const ry = (rng()-.5)*0.12;
+          townWalls.push({ x, y: gy + hh/2, z, ry, sx: w, sy: hh, sz: d });
+          // 屋顶：完好的楼有檐口，残破的没有
+          if (rng() < 0.55) townRoofs.push({ x, y: gy + hh + 0.25, z, ry, sx: w + 0.7, sy: 0.5, sz: d + 0.7 });
+          // 窗洞：按层按列排在四面墙上
+          const floors = Math.max(1, Math.floor(hh / 3.2));
+          for (let f = 0; f < floors; f++) {
+            const wy = gy + 1.9 + f * 3.2;
+            if (wy > gy + hh - 1) break;
+            const colsX = Math.max(2, Math.floor(w / 3.2));
+            for (let c = 0; c < colsX; c++) {
+              const lx = (c - (colsX-1)/2) * (w / colsX);
+              for (const face of [1, -1]) {
+                if (rng() < 0.22) continue;
+                townWins.push({
+                  x: x + lx*Math.cos(ry) - face*(d/2+0.02)*Math.sin(ry),
+                  y: wy,
+                  z: z + lx*Math.sin(ry) + face*(d/2+0.02)*Math.cos(ry),
+                  ry, sx: 1.3, sy: 1.5, sz: 0.24,
+                });
+              }
+            }
+            const colsZ = Math.max(2, Math.floor(d / 3.2));
+            for (let c = 0; c < colsZ; c++) {
+              const lz = (c - (colsZ-1)/2) * (d / colsZ);
+              for (const face of [1, -1]) {
+                if (rng() < 0.22) continue;
+                townWins.push({
+                  x: x + face*(w/2+0.02)*Math.cos(ry) - lz*Math.sin(ry),
+                  y: wy,
+                  z: z + face*(w/2+0.02)*Math.sin(ry) + lz*Math.cos(ry),
+                  ry: ry + Math.PI/2, sx: 1.3, sy: 1.5, sz: 0.24,
+                });
+              }
+            }
+          }
+          for (let k = 0; k < 4; k++) {
+            townRubble.push({ x: x+(rng()-.5)*w, y: gy+0.3, z: z+(rng()-.5)*d, rx: rng()*3, ry: rng()*3, s: 0.6+rng()*1.6 });
+          }
+        }
+      }
+    }
+  }
+  instanced(p, wallGeo, mat('concrete', seed+12, 0x8c877d), townWalls);
+  instanced(p, wallGeo, mat('concrete', seed+14, 0x5d574d), townRoofs);
+  instanced(p, new THREE.BoxGeometry(1,1,1), new THREE.MeshStandardMaterial({ color: 0x14171a, roughness: 0.6, metalness: 0.2 }), townWins, false);
+  instanced(p, new THREE.DodecahedronGeometry(1,0), mat('concrete', seed+13, 0x6e695f), townRubble.map(r => ({
+    x:r.x,y:r.y,z:r.z,rx:r.rx,ry:r.ry,sx:r.s,sy:r.s*0.6,sz:r.s
+  })), false);
+
   group.add(p);
 }

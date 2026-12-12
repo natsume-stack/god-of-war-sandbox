@@ -15,6 +15,41 @@ export interface TerrainData {
   water: THREE.Mesh;
 }
 
+
+// ===== 地貌分区（Biome）=====
+// 战场不是一整块草地：中央焦土无人区、两侧农田、沿河沼泽、后方城镇废墟、最外侧山地与森林。
+export interface BiomeWeights {
+  field: number; forest: number; marsh: number;
+  scorched: number; urban: number; highland: number;
+}
+
+function sstep(a: number, b: number, x: number): number {
+  const t = THREE.MathUtils.clamp((x - a) / (b - a), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+export function biomeAt(x: number, z: number, seed: number): BiomeWeights {
+  const ax = Math.abs(x), az = Math.abs(z);
+  const n1 = fbm(x / 260 + 5, z / 260 + 9, seed + 71, 3);
+  const n2 = fbm(x / 90 + 3, z / 90 + 7, seed + 83, 3);
+  const riverX = Math.sin((z / FIELD_SIZE + 0.5) * 6) * 16 - 4;
+  const dRiver = Math.abs(x - riverX);
+
+  // 中央焦土无人区
+  const scorched = 1 - sstep(38, 70, az + (n2 - 0.5) * 24);
+  // 后方城镇废墟
+  const urban = sstep(196, 232, az + (n1 - 0.5) * 34) * (1 - sstep(165, 210, ax));
+  // 最外侧山地
+  const highland = sstep(212, 258, ax + (n1 - 0.5) * 42);
+  // 两侧农田（麦田）
+  const field = sstep(118, 158, ax) * (1 - sstep(200, 236, az)) * sstep(50, 80, az) * (1 - highland);
+  // 沿河沼泽
+  const marsh = (1 - sstep(24, 58, dRiver)) * (1 - scorched * 0.65);
+  // 其余为森林
+  const forest = THREE.MathUtils.clamp(1 - scorched - urban - highland - field - marsh, 0, 1);
+  return { field, forest, marsh, scorched, urban, highland };
+}
+
 function makeHeightFn(seed: number) {
   return (x: number, z: number): number => {
     const nx = x / FIELD_SIZE + 0.5;
@@ -31,6 +66,12 @@ function makeHeightFn(seed: number) {
     }
     const edge = Math.max(Math.abs(x), Math.abs(z)) / (FIELD_SIZE / 2);
     if (edge > 0.8) h += Math.pow((edge - 0.8) / 0.2, 2) * 8;
+    // 地貌对地形的影响：农田/城镇压平，山地抬升，沼泽下洼
+    const b = biomeAt(x, z, seed);
+    const flat = Math.max(b.field, b.urban);
+    h *= 1 - flat * 0.72;
+    h += b.highland * (9 + Math.pow(ridgedNoise(nx * 5.5 + 3, nz * 5.5, seed + 404, 4), 1.5) * 22);
+    h -= b.marsh * 1.8;
     // 战壕改变地形：壕底下沉、胸墙抬升
     h += trenchHeightDelta(x, z);
     // 外围丘陵高地（增加纵深与视野层次）
@@ -76,6 +117,7 @@ export function createTerrain(scene: THREE.Scene, seed = 1337): TerrainData {
   const pos = geo.attributes.position as THREE.BufferAttribute;
   const uv = geo.attributes.uv as THREE.BufferAttribute;
   const splat = new Float32Array(pos.count * 4);
+  const tint = new Float32Array(pos.count * 3);
 
   for (let i = 0; i < pos.count; i++) {
     const x = pos.getX(i), z = pos.getZ(i), y = heightAt(x, z);
@@ -83,8 +125,20 @@ export function createTerrain(scene: THREE.Scene, seed = 1337): TerrainData {
     uv.setXY(i, (x + FIELD_SIZE/2) / 8, (z + FIELD_SIZE/2) / 8); // 8m 平铺
     const w = splatAt(x, z, y, heightAt, seed);
     splat[i*4] = w[0]; splat[i*4+1] = w[1]; splat[i*4+2] = w[2]; splat[i*4+3] = w[3];
+    // 地貌色调：麦田金黄 / 森林深绿 / 沼泽暗绿 / 焦土褐 / 城镇灰 / 山地冷色
+    const b = biomeAt(x, z, seed);
+    let r = 1, g = 1, bl = 1;
+    const mix = (wt: number, tr: number, tg: number, tb: number) => { r += (tr - 1) * wt; g += (tg - 1) * wt; bl += (tb - 1) * wt; };
+    mix(b.field, 1.42, 1.16, 0.52);
+    mix(b.forest, 0.74, 0.94, 0.68);
+    mix(b.marsh, 0.58, 0.74, 0.58);
+    mix(b.scorched, 1.08, 0.80, 0.62);
+    mix(b.urban, 0.90, 0.91, 0.95);
+    mix(b.highland, 0.86, 0.90, 0.96);
+    tint[i*3] = r; tint[i*3+1] = g; tint[i*3+2] = bl;
   }
   geo.setAttribute('splat', new THREE.BufferAttribute(splat, 4));
+  geo.setAttribute('tint', new THREE.BufferAttribute(tint, 3));
   geo.computeVertexNormals();
 
   // 获取四种 PBR 纹理集
@@ -123,16 +177,20 @@ export function createTerrain(scene: THREE.Scene, seed = 1337): TerrainData {
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', `#include <common>
         attribute vec4 splat;
+        attribute vec3 tint;
         varying vec4 vSplat;
+        varying vec3 vTint;
         varying vec2 vWorldUv;
       `)
       .replace('#include <uv_vertex>', `#include <uv_vertex>
         vSplat = splat;
+        vTint = tint;
         vWorldUv = uv;
       `);
     shader.fragmentShader = shader.fragmentShader
       .replace('#include <common>', `#include <common>
         varying vec4 vSplat;
+        varying vec3 vTint;
         varying vec2 vWorldUv;
         uniform sampler2D tGrass, tGrassN, tDirt, tDirtN, tRock, tRockN, tSand, tSandN, tDetail;
         vec3 blend4(vec4 w){
@@ -148,7 +206,7 @@ export function createTerrain(scene: THREE.Scene, seed = 1337): TerrainData {
         vec4 detail = texture2D(tDetail, vWorldUv*7.0);
         vec3 col = blend4(s);
         col *= 0.82 + detail.rgb*0.42; // 高频细节叠加
-        diffuseColor.rgb *= col;
+        diffuseColor.rgb *= col * vTint; // 地貌色调
       `)
       .replace('#include <normal_fragment_maps>', `
         // 混合法线
@@ -192,6 +250,8 @@ export function createTerrain(scene: THREE.Scene, seed = 1337): TerrainData {
   group.add(water);
 
   addGrass(group, heightAt, seed, rng);
+  addFields(group, heightAt, seed, rng);
+  addReeds(group, heightAt, seed, rng);
   addTrees(group, heightAt, seed, rng);
   addRocks(group, heightAt, seed, rng);
   addCraters(group, heightAt, seed, rng);
@@ -204,7 +264,7 @@ export function createTerrain(scene: THREE.Scene, seed = 1337): TerrainData {
 }
 
 function addGrass(group: THREE.Group, heightAt: (x:number,z:number)=>number, seed:number, rng:()=>number) {
-  const COUNT = 34000;
+  const COUNT = 52000;
   const bladeGeo = new THREE.BufferGeometry();
   const v = new Float32Array([
     -0.22,0,0,   0.22,0,0,   0.04,1.5,0,
@@ -238,14 +298,23 @@ function addGrass(group: THREE.Group, heightAt: (x:number,z:number)=>number, see
     if (trenchCoverAt(x, z) > 0.1 || trenchMudAt(x, z) > 0.4) continue;
     const p = fbm((x/FIELD_SIZE+0.5)*9, nz*9, seed+55, 4);
     if (p > 0.58 && rng() < 0.75) continue;
+    // 地貌决定植被：麦田区让位给麦秆，焦土/城镇/沼泽植被稀疏
+    const bm = biomeAt(x, z, seed);
+    if (bm.field > 0.5) continue;
+    if (bm.scorched > 0.55 && rng() < 0.82) continue;
+    if (bm.urban > 0.5 && rng() < 0.85) continue;
+    if (bm.marsh > 0.45 && rng() < 0.7) continue;
     dummy.position.set(x, y, z);
-    const s = 0.45+rng()*0.85;
+    const s = 0.32+rng()*0.62;
     dummy.scale.set(s, s*(0.75+rng()*0.45), s);
     dummy.rotation.y = rng()*Math.PI*2;
     dummy.updateMatrix();
     inst.setMatrixAt(placed, dummy.matrix);
     const r = rng();
-    color.copy(r>0.85?dry:greenA).lerp(greenB, rng()*0.6).multiplyScalar(1.05);
+    if (bm.scorched > 0.35) color.copy(dry).lerp(greenB, rng()*0.25);
+    else if (bm.marsh > 0.35) color.setHex(0x4a6038).lerp(greenB, rng()*0.3);
+    else if (bm.forest > 0.5) color.copy(greenA).lerp(greenB, rng()*0.35).multiplyScalar(0.88);
+    else color.copy(r>0.85?dry:greenA).lerp(greenB, rng()*0.6).multiplyScalar(1.05);
     inst.setColorAt(placed, color);
     placed++;
   }
@@ -255,8 +324,93 @@ function addGrass(group: THREE.Group, heightAt: (x:number,z:number)=>number, see
   group.add(inst);
 }
 
+
+// 麦田：金黄色高密麦浪（按田垄成行排列）
+function addFields(group: THREE.Group, heightAt: (x:number,z:number)=>number, seed:number, rng:()=>number) {
+  const geo = new THREE.PlaneGeometry(0.44, 1.3);
+  geo.translate(0, 0.65, 0);
+  const mat = new THREE.MeshStandardMaterial({ color: 0xc4a046, roughness: 0.95, side: THREE.DoubleSide });
+  const COUNT = 42000;
+  const mesh = new THREE.InstancedMesh(geo, mat, COUNT);
+  const m = new THREE.Matrix4(), q = new THREE.Quaternion(), sc = new THREE.Vector3(), p = new THREE.Vector3();
+  const up = new THREE.Vector3(0, 1, 0);
+  let n = 0, guard = 0;
+  while (n < COUNT && guard++ < COUNT * 24) {
+    const x = (rng() - 0.5) * FIELD_SIZE, z = (rng() - 0.5) * FIELD_SIZE;
+    const b = biomeAt(x, z, seed);
+    if (b.field < 0.5 || rng() > b.field * 1.1) continue;
+    const row = Math.round(z / 1.5) * 1.5;           // 田垄（细密）
+    const pz = row + (rng() - 0.5) * 0.5;
+    p.set(x, heightAt(x, pz) - 0.05, pz);
+    q.setFromAxisAngle(up, rng() * Math.PI);
+    const s = 0.8 + rng() * 0.6;
+    sc.set(s, s * (0.85 + rng() * 0.5), s);
+    m.compose(p, q, sc);
+    mesh.setMatrixAt(n++, m);
+  }
+  mesh.count = n;
+  mesh.instanceMatrix.needsUpdate = true;
+  mesh.receiveShadow = true;
+  mesh.name = 'fields';
+  group.add(mesh);
+}
+
+// 沼泽芦苇与水洼
+function addReeds(group: THREE.Group, heightAt: (x:number,z:number)=>number, seed:number, rng:()=>number) {
+  const geo = new THREE.PlaneGeometry(0.3, 1.5);
+  geo.translate(0, 0.75, 0);
+  const mat = new THREE.MeshStandardMaterial({ color: 0x5c7042, roughness: 0.9, side: THREE.DoubleSide });
+  const COUNT = 3600;
+  const mesh = new THREE.InstancedMesh(geo, mat, COUNT);
+  const m = new THREE.Matrix4(), q = new THREE.Quaternion(), sc = new THREE.Vector3(), p = new THREE.Vector3();
+  const up = new THREE.Vector3(0, 1, 0);
+  let n = 0, guard = 0;
+  while (n < COUNT && guard++ < COUNT * 30) {
+    const x = (rng() - 0.5) * FIELD_SIZE, z = (rng() - 0.5) * FIELD_SIZE;
+    const b = biomeAt(x, z, seed);
+    if (b.marsh < 0.35 || rng() > b.marsh * 1.2) continue;
+    // 成簇生长
+    const cx = x + (rng() - 0.5) * 5, cz = z + (rng() - 0.5) * 5;
+    p.set(cx, heightAt(cx, cz) - 0.1, cz);
+    q.setFromAxisAngle(up, rng() * Math.PI);
+    const s = 0.55 + rng() * 0.6;
+    sc.set(s, s * (0.8 + rng() * 0.6), s);
+    m.compose(p, q, sc);
+    mesh.setMatrixAt(n++, m);
+  }
+  mesh.count = n;
+  mesh.instanceMatrix.needsUpdate = true;
+  mesh.name = 'reeds';
+  group.add(mesh);
+
+  // 沼泽水洼：暗色反光水面
+  const poolGeo = new THREE.CircleGeometry(1, 20);
+  poolGeo.rotateX(-Math.PI / 2);
+  const poolMat = new THREE.MeshStandardMaterial({
+    color: 0x4d6a70, roughness: 0.06, metalness: 0.45, transparent: true, opacity: 0.78,
+  });
+  const POOLS = 48;
+  const pools = new THREE.InstancedMesh(poolGeo, poolMat, POOLS);
+  let k = 0; guard = 0;
+  while (k < POOLS && guard++ < 4000) {
+    const x = (rng() - 0.5) * FIELD_SIZE, z = (rng() - 0.5) * FIELD_SIZE;
+    const b = biomeAt(x, z, seed);
+    if (b.marsh < 0.55) continue;
+    p.set(x, heightAt(x, z) + 0.12, z);
+    q.identity();
+    const r = 3 + rng() * 7;
+    sc.set(r, 1, r * (0.6 + rng() * 0.6));
+    m.compose(p, q, sc);
+    pools.setMatrixAt(k++, m);
+  }
+  pools.count = k;
+  pools.instanceMatrix.needsUpdate = true;
+  pools.name = 'marsh-pools';
+  group.add(pools);
+}
+
 function addTrees(group: THREE.Group, heightAt:(x:number,z:number)=>number, seed:number, rng:()=>number) {
-  const COUNT = 220;
+  const COUNT = 560;
   const trunkGeo = new THREE.CylinderGeometry(0.18, 0.3, 2.4, 8);
   const leafGeo = new THREE.ConeGeometry(2.4, 6, 9);
   const trunkMat = pbrMaterial('dirt', { seed: 5, repeat: 1, color: 0x6b5138 });
@@ -268,10 +422,13 @@ function addTrees(group: THREE.Group, heightAt:(x:number,z:number)=>number, seed
   while (placed<COUNT && guard<COUNT*12) {
     guard++;
     const x=(rng()-0.5)*(FIELD_SIZE-20), z=(rng()-0.5)*(FIELD_SIZE-20), y=heightAt(x,z);
-    if (y<1 || y>8) continue;
-    if (Math.abs(z) < 235) continue; // 战场核心区无树，保留开阔射界
+    if (y<1 || y>16) continue;
+    if (Math.abs(z) < 72) continue; // 中央无人区保持开阔射界
     const nx=x/FIELD_SIZE+0.5, nz=z/FIELD_SIZE+0.5;
-    if (fbm(nx*6, nz*6, seed+210, 3)<0.52) continue;
+    if (fbm(nx*6, nz*6, seed+210, 3)<0.48) continue;
+    // 只在森林地貌成林；农田/焦土/城镇/沼泽不种树
+    const bm = biomeAt(x, z, seed);
+    if (bm.forest < 0.42 || bm.scorched > 0.3 || bm.field > 0.3 || bm.marsh > 0.4 || bm.urban > 0.3) continue;
     const s=0.7+rng()*0.9;
     dummy.position.set(x, y+1.2*s, z); dummy.scale.setScalar(s); dummy.rotation.set(0, rng()*6.28, 0);
     dummy.updateMatrix(); trunks.setMatrixAt(placed, dummy.matrix);
@@ -282,6 +439,31 @@ function addTrees(group: THREE.Group, heightAt:(x:number,z:number)=>number, seed
   trunks.instanceMatrix.needsUpdate=leaves.instanceMatrix.needsUpdate=true;
   trunks.castShadow=leaves.castShadow=true;
   group.add(trunks, leaves);
+
+  // 焦土区的枯树残干：战争留下的痕迹
+  const DEAD = 90;
+  const deadGeo = new THREE.CylinderGeometry(0.1, 0.34, 5.2, 6);
+  deadGeo.translate(0, 2.6, 0);
+  const deadMat = new THREE.MeshStandardMaterial({ color: 0x3a3028, roughness: 1 });
+  const dead = new THREE.InstancedMesh(deadGeo, deadMat, DEAD);
+  let dp = 0, dg = 0;
+  while (dp < DEAD && dg < DEAD * 60) {
+    dg++;
+    const x=(rng()-0.5)*(FIELD_SIZE-30), z=(rng()-0.5)*(FIELD_SIZE-30);
+    const bm = biomeAt(x, z, seed);
+    if (bm.scorched < 0.5 && bm.urban < 0.5) continue;
+    if (trenchCoverAt(x, z) > 0.1) continue;
+    const y = heightAt(x, z);
+    dummy.position.set(x, y - 0.2, z);
+    dummy.scale.set(0.7+rng()*0.8, 0.5+rng()*0.9, 0.7+rng()*0.8);
+    dummy.rotation.set((rng()-0.5)*0.35, rng()*6.28, (rng()-0.5)*0.35);
+    dummy.updateMatrix();
+    dead.setMatrixAt(dp++, dummy.matrix);
+  }
+  dead.count = dp;
+  dead.instanceMatrix.needsUpdate = true;
+  dead.castShadow = true;
+  group.add(dead);
 }
 
 function addRocks(group: THREE.Group, heightAt:(x:number,z:number)=>number, seed:number, rng:()=>number) {

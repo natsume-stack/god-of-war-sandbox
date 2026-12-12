@@ -1,4 +1,6 @@
 // UI 系统：菜单、HUD、兵种卡片、小地图、选中面板、提示、结算
+import { roleMeta, statBar } from '../units/roles';
+import { PHASE_LABEL } from '../systems/Tactical';
 import { Game } from '../core/Game';
 import { DEPLOYABLES, CATEGORY_LABEL, Category, UnitDef, DEF_BY_ID, TEAM_COLOR_CSS } from '../units/types';
 import { Difficulty } from '../systems/AI';
@@ -57,6 +59,8 @@ export class GameUI {
         </div>
       </div>
 
+      <div id="killfeed"></div>
+
       <div id="leftpanel">
         <div class="pnl corner panel">
           <div class="pnl-title"><span>基地完整度</span><b id="count">0 单位</b></div>
@@ -66,7 +70,16 @@ export class GameUI {
           <div class="bar red"><i id="hp-red" style="width:100%"></i></div>
         </div>
         <div class="pnl corner panel">
-          <div class="pnl-title"><span>作战目标 · 攻坚战</span></div>
+          <div class="pnl-title"><span>战役态势</span></div>
+          <div class="cmp">
+            <div class="cmp-row">
+              <span class="cmp-t blue">蓝</span>
+              <div class="cmp-bar"><i id="cmp-b" class="b"></i><i id="cmp-r" class="r"></i></div>
+              <span class="cmp-t red">红</span>
+            </div>
+            <div class="cmp-phase"><b id="cmp-pb" class="blue">—</b><span>阶段</span><b id="cmp-pr" class="red">—</b></div>
+          </div>
+          <div class="pnl-title" style="margin-top:10px"><span>作战目标 · 攻坚战</span></div>
           <ul class="obj-list">
             <li id="obj1">部署兵力，争夺补给点获取收入</li>
             <li id="obj2">集中火力打崩敌方司令部防线</li>
@@ -471,11 +484,13 @@ export class GameUI {
       card.className = 'card';
       card.dataset.id = def.id;
       const canvas = makeUnitIcon(def.icon, def.iconColor);
+      const meta = roleMeta(def);
       card.innerHTML = `
         <span class="code">${def.code}</span>
         ${i < 9 ? `<span class="key">${i + 1}</span>` : ''}
         <div class="ico"></div>
         <div class="nm">${def.name}</div>
+        <div class="role-chip" style="--hue:${meta.hue}">${meta.role}</div>
         <div class="cost">${def.cost}</div>
         <div class="tip">点击部署</div>`;
       card.querySelector('.ico')!.appendChild(canvas);
@@ -492,7 +507,31 @@ export class GameUI {
   }
 
   private showCardInfo(def: UnitDef) {
-    this.cardInfo.innerHTML = `<b>${def.name}</b> · ${def.desc} ｜ 生命 <b>${def.hp}</b> · 伤害 <b>${def.damage || '—'}</b> · 射程 <b>${def.range || '—'}</b>${def.jam ? ` · <b>电磁干扰 ${def.jam}m</b>` : ''}${def.heal ? ` · <b>维修光环</b>` : ''}`;
+    const m = roleMeta(def);
+    const bar = (label: string, v: number, max: number, text: string) =>
+      `<div class="ci-bar"><span>${label}</span><div class="b"><i style="width:${Math.round(statBar(v, max) * 100)}%"></i></div><em>${text}</em></div>`;
+    const rate = def.attackInterval > 0 ? (1 / def.attackInterval).toFixed(1) + '/秒' : '—';
+    this.cardInfo.innerHTML = `
+      <div class="ci-head"><b>${def.name}</b><span class="ci-code">${def.code}</span><span class="ci-cost">${def.cost}</span></div>
+      <div class="role-chip big" style="--hue:${m.hue}">${m.role}</div>
+      <div class="ci-rows">
+        <div><span>站位</span><b>${m.where}</b></div>
+        <div><span>擅长</span><b>${m.good}</b></div>
+        <div><span>弱点</span><b>${m.bad}</b></div>
+      </div>
+      <div class="ci-bars">
+        ${bar('生命', def.hp, 1600, String(def.hp))}
+        ${bar('伤害', def.damage, 220, def.damage ? String(def.damage) : '—')}
+        ${bar('射程', def.range, 320, def.range ? def.range + 'm' : '—')}
+        ${bar('射速', def.attackInterval > 0 ? 1 / def.attackInterval : 0, 3, rate)}
+        ${bar('机动', def.speed, 22, def.speed ? String(def.speed) : '固定')}
+        ${bar('护甲', def.armor, 0.9, Math.round(def.armor * 100) + '%')}
+      </div>
+      ${def.jam ? `<div class="ci-extra">电磁干扰半径 ${def.jam}m</div>` : ''}
+      ${def.heal ? `<div class="ci-extra">维修光环：持续修复附近友军</div>` : ''}
+      ${def.splash ? `<div class="ci-extra">爆炸半径 ${def.splash}m</div>` : ''}
+      ${def.stealth ? `<div class="ci-extra">隐形：未被雷达/侦察发现前不可被攻击</div>` : ''}
+      <div class="ci-desc">${def.desc}</div>`;
     this.cardInfo.style.opacity = '1';
   }
   private hideCardInfo() { this.cardInfo.style.opacity = '0'; }
@@ -506,18 +545,41 @@ export class GameUI {
     if (!u) { p.style.display = 'none'; return; }
     p.style.display = 'block';
     const hp = Math.round(u.hp / u.maxHp * 100);
+    const m = roleMeta(u.def);
+    const task = u.assaultMode ? '突入占领'
+      : u.siegeTarget ? '攻坚司令部'
+      : u.state === 'attacking' ? '交战中'
+      : u.state === 'moving' ? '行进中' : '待命';
     p.innerHTML = `
       <div class="code">${u.def.code} · ${u.team === 'blue' ? '蓝军' : '红军'}</div>
       <div class="nm">${u.def.name}</div>
-      <div class="hp-row"><span>装甲完整度</span><b>${hp}%</b></div>
+      <div class="role-chip" style="--hue:${m.hue}">${m.role}</div>
+      <div class="hp-row"><span>完整度</span><b>${hp}%</b></div>
       <div class="bar"><i style="width:${hp}%"></i></div>
       <div class="stats">
         <div><span>伤害</span><b>${u.def.damage || '—'}</b></div>
         <div><span>射程</span><b>${u.def.range || '—'}</b></div>
         <div><span>速度</span><b>${u.def.speed}</b></div>
-        <div><span>状态</span><b style="font-size:11px">${u.state === 'attacking' ? '交战中' : u.state === 'moving' ? '行进中' : '待命'}</b></div>
+        <div><span>任务</span><b style="font-size:11px">${task}</b></div>
       </div>
-      <div class="hint" style="margin-top:8px">右键点击地形下达移动指令</div>`;
+      <div class="sel-meta"><span>站位</span>${m.where}</div>
+      <div class="hint" style="margin-top:8px">右键点击地形下达移动指令（12 秒内不被阵型覆盖）</div>`;
+  }
+
+  // 击杀播报：谁击毁了谁
+  killFeed(killer: import('../units/Unit').Unit | null, victim: import('../units/Unit').Unit) {
+    const el = this.hud.querySelector('#killfeed');
+    if (!el) return;
+    const item = document.createElement('div');
+    item.className = `kf ${victim.team === 'blue' ? 'blue' : 'red'}`;
+    const k = killer
+      ? `<b class="${killer.team}">${killer.team === 'blue' ? '蓝' : '红'}·${killer.def.name}</b>`
+      : '<b>战场</b>';
+    const v = `<b class="${victim.team}">${victim.team === 'blue' ? '蓝' : '红'}·${victim.def.name}</b>`;
+    item.innerHTML = `${k}<span>击毁</span>${v}`;
+    el.appendChild(item);
+    window.setTimeout(() => { item.style.opacity = '0'; item.style.transition = 'opacity .4s'; setTimeout(() => item.remove(), 420); }, 4200);
+    while (el.children.length > 5) el.firstElementChild?.remove();
   }
 
   toast(msg: string, kind: 'good' | 'warn' | 'bad' = 'good') {
@@ -539,7 +601,7 @@ export class GameUI {
     const ss = Math.floor(stats.time % 60).toString().padStart(2, '0');
     box.innerHTML = `
       <div class="verdict ${win ? 'win' : 'lose'}">${win ? 'VICTORY' : 'DEFEAT'}</div>
-      <div class="vsub">${win ? '战场控制权确立 · 全面胜利' : '控制点失守或指挥中心被摧毁 · 作战失败'}</div>
+      <div class="vsub">${win ? '敌方司令部已被占领 · 全面胜利' : '己方司令部失守 · 作战失败'}</div>
       <div class="result-grid">
         <div class="s"><div class="l">作战时长</div><div class="v">${mm}:${ss}</div></div>
         <div class="s"><div class="l">击毁</div><div class="v">${stats.killed}</div></div>
@@ -618,6 +680,14 @@ export class GameUI {
     if (this.capT > 0.25) { this.capT = 0; this.updateCapturePanel(); }
 
     // 攻坚目标进度
+    // 战役态势：兵力对比 + 双方阶段
+    const tac = game.tactical;
+    const sb = tac.strength.blue, sr = tac.strength.red, sum = Math.max(1, sb + sr);
+    (this.hud.querySelector('#cmp-b') as HTMLElement).style.width = (sb / sum * 100).toFixed(1) + '%';
+    (this.hud.querySelector('#cmp-r') as HTMLElement).style.width = (sr / sum * 100).toFixed(1) + '%';
+    (this.hud.querySelector('#cmp-pb') as HTMLElement).textContent = PHASE_LABEL[tac.phase.blue];
+    (this.hud.querySelector('#cmp-pr') as HTMLElement).textContent = PHASE_LABEL[tac.phase.red];
+
     const obj1 = this.hud.querySelector('#obj1')!;
     const obj2 = this.hud.querySelector('#obj2')!;
     const obj3 = this.hud.querySelector('#obj3')!;

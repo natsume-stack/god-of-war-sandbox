@@ -5,6 +5,7 @@ import { Unit } from '../units/Unit';
 import { UnitDef, Team, DEF_BY_ID, DEPLOYABLES } from '../units/types';
 import { Effects } from '../systems/Effects';
 import { Combat } from '../systems/Combat';
+import { AudioEngine } from './Audio';
 import { TacticalSystem, PHASE_LABEL, CampaignPhase } from '../systems/Tactical';
 import { AiCommander, Difficulty } from '../systems/AI';
 import { CameraRig } from '../world/CameraRig';
@@ -35,6 +36,7 @@ export class Game {
   effects: Effects;
   postfx: PostFX;
   combat: Combat;
+  audio = new AudioEngine();
   tactical: TacticalSystem;
   // 战役阶段变化回调（供 UI 展示阶段面板）
   onCampaignPhase?: (team: Team, phase: CampaignPhase) => void;
@@ -129,12 +131,21 @@ export class Game {
       now: () => this.elapsed,
       damageMult: (team) => team === 'blue' ? this.command.damageMultiplier() : 1,
       armorBonus: (team) => team === 'blue' ? this.command.armorBonus() : 0,
-      onUnitKilled: (u) => this.onUnitKilled(u),
+      onUnitKilled: (u, by) => this.onUnitKilled(u, by),
       onHqBreached: (team) => {
         // 通知攻坚系统（其自身按 hp 判定，这里仅触发提示；钳制由 Unit.minHpRatio 完成）
         void team;
       },
       onAbility: (text, team) => this.ui.toast(`${team === 'blue' ? '蓝军' : '红军'}：${text}`, team === 'blue' ? 'good' : 'warn'),
+      sound: (kind, pos, power) => {
+        const dist = this.camera.position.distanceTo(pos);
+        this.audio.play(kind, dist);
+        // 近处重火器与爆炸触发镜头震动
+        if (kind === 'explosion' || kind === 'artillery' || kind === 'cannon') {
+          const att = Math.max(0, 1 - dist / 420);
+          if (att > 0.05) this.rig.shake(att * power * (kind === 'explosion' ? 1.5 : 0.7));
+        }
+      },
     });
 
     this.platform = new Platform();
@@ -179,6 +190,10 @@ export class Game {
 
     this.sandboxMode = this.mode === 'sandbox';
     this.bindEvents();
+    // 浏览器要求用户手势后才能发声：首次点击/按键时解锁音频
+    const unlock = () => { this.audio.init(); window.removeEventListener('pointerdown', unlock); window.removeEventListener('keydown', unlock); };
+    window.addEventListener('pointerdown', unlock);
+    window.addEventListener('keydown', unlock);
     this.onResize = this.onResize.bind(this);
     window.addEventListener('resize', this.onResize);
   }
@@ -508,8 +523,9 @@ export class Game {
   getStats() { return { ...this.stats, killed: this.kills.blue, lost: this.kills.red }; }
   getUnitCount(team: Team): number { return this.units.filter(u => u.team === team && u.alive() && u.def.id !== 'hq').length; }
 
-  private onUnitKilled(u: Unit) {
+  private onUnitKilled(u: Unit, by: Unit | null = null) {
     if (u.team === 'red') this.kills.blue++; else this.kills.red++;
+    this.ui.killFeed(by, u);
   }
 
   // ===== 模式 =====
