@@ -50,6 +50,10 @@ export class Unit {
   manualUntil = 0;
   // 攻坚突入：为真时忽略「射程内驻足」，继续推进占领敌方 HQ
   assaultMode = false;
+  // 战役系统指定的战略目标（通常是敌方司令部）：视野内无敌人时优先攻击它
+  siegeTarget: Unit | null = null;
+  // 寻敌节流计时
+  searchCd = 0;
   // 动画
   private t = Math.random() * 10;
   private bobBase: number;

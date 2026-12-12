@@ -5,7 +5,7 @@ import { Unit } from '../units/Unit';
 import { UnitDef, Team, DEF_BY_ID, DEPLOYABLES } from '../units/types';
 import { Effects } from '../systems/Effects';
 import { Combat } from '../systems/Combat';
-import { TacticalSystem } from '../systems/Tactical';
+import { TacticalSystem, PHASE_LABEL, CampaignPhase } from '../systems/Tactical';
 import { AiCommander, Difficulty } from '../systems/AI';
 import { CameraRig } from '../world/CameraRig';
 import { PostFX } from '../world/PostFX';
@@ -36,6 +36,8 @@ export class Game {
   postfx: PostFX;
   combat: Combat;
   tactical: TacticalSystem;
+  // 战役阶段变化回调（供 UI 展示阶段面板）
+  onCampaignPhase?: (team: Team, phase: CampaignPhase) => void;
   command: CommandSystem;
   capture: CaptureZones;
   siege: SiegeSystem;
@@ -92,6 +94,12 @@ export class Game {
     this.effects = new Effects(this.scene);
 
     this.tactical = new TacticalSystem();
+    this.tactical.onPhase = (team, phase, prev) => {
+      const who = team === 'blue' ? '蓝军' : '红军';
+      const tone = team === 'blue' ? 'good' : 'warn';
+      this.ui.toast(`${who}战役推进：${PHASE_LABEL[prev]} → ${PHASE_LABEL[phase]}`, tone);
+      this.onCampaignPhase?.(team, phase);
+    };
     this.command = new CommandSystem(this.scene, this.terrain.heightAt, FIELD_SIZE / 2);
     this.command.onOrder = (text) => this.ui.toast(text, 'good');
 
@@ -136,6 +144,7 @@ export class Game {
     this.spawn(DEF_BY_ID['hq'], 'blue', 0, FIELD_SIZE / 2 - 26).minHpRatio = BREACH_RATIO;
     this.spawn(DEF_BY_ID['hq'], 'red', 0, -(FIELD_SIZE / 2 - 26)).minHpRatio = BREACH_RATIO;
     this.siege.bindHqs(this.units);
+    this.spawnInitialForces();
 
     if (this.mode === 'pve') {
       this.ai = new AiCommander({
@@ -152,6 +161,13 @@ export class Game {
         getCaptureTargets: () => this.capture.zones
           .filter(z => z.owner !== 'red')
           .map(z => ({ x: z.x, z: z.z })),
+        getOwnHq: () => {
+          const hq = this.units.find(u => u.def.id === 'hq' && u.team === 'red');
+          return hq && hq.alive() ? { x: hq.position.x, z: hq.position.z } : null;
+        },
+        getEnemyUnits: () => this.units
+          .filter(u => u.team === 'blue' && u.alive() && u.def.id !== 'hq' && !u.def.air)
+          .map(u => ({ x: u.position.x, z: u.position.z })),
         getEnemyHq: () => {
           const hq = this.units.find(u => u.def.id === 'hq' && u.team === 'blue');
           if (!hq || !hq.alive()) return null;
@@ -198,8 +214,13 @@ export class Game {
       this.elapsed += dt;
       // 资源收入
       // 经济：工业调配 + 占领区加成
-      this.credit.blue += (12 * this.command.incomeMultiplier() + this.income.blue + this.capture.incomeBonus('blue')) * dt;
-      this.credit.red += (this.mode === 'pve' ? this.capture.incomeBonus('red') : 10 + this.income.red + this.capture.incomeBonus('red')) * dt;
+      // 动员补偿：兵力落后的一方获得额外收入（最多 +80%），避免滚雪球式崩盘
+      const sb = this.tactical.strength.blue, sr = this.tactical.strength.red;
+      const blueBoost = 1 + Math.min(0.8, Math.max(0, sr / Math.max(1, sb) - 1) * 0.45);
+      const redBoost = 1 + Math.min(0.8, Math.max(0, sb / Math.max(1, sr) - 1) * 0.45);
+      this.credit.blue += (12 * this.command.incomeMultiplier() + this.income.blue + this.capture.incomeBonus('blue')) * dt * blueBoost;
+      // PVE：红方收入 = AI 指挥官基础拨款 + 补给点加成（income.red 由 AI 写入速率）
+      this.credit.red += ((this.mode === 'pve' ? 0 : 10) + this.income.red + this.capture.incomeBonus('red')) * dt * redBoost;
       this.income.blue = 0; this.income.red = 0;
       this.credit.blue = Math.min(5000, this.credit.blue);
       this.credit.red = Math.min(5000, this.credit.red);
@@ -215,6 +236,18 @@ export class Game {
         breachedFor: (team) => {
           const s = this.siege.states.find(st => st.team !== team); // 敌方 HQ = 我要攻的
           return !!s?.breached;
+        },
+        ownHqFor: (team) => this.units.find(u => u.def.id === 'hq' && u.team === team) || null,
+        enemyPhaseFor: (team) => this.tactical.phase[team === 'blue' ? 'red' : 'blue'],
+        threatFor: (team) => {
+          const hq = this.units.find(u => u.def.id === 'hq' && u.team === team);
+          if (!hq || !hq.alive()) return 0;
+          let n = 0;
+          for (const u of this.units) {
+            if (u.team === team || !u.alive() || u.def.air || u.def.id === 'hq') continue;
+            if (u.position.distanceTo(hq.position) < 150) n++;
+          }
+          return n;
         },
       });
       this.combat.update(dt, this.elapsed, this.camera.quaternion);
@@ -385,13 +418,45 @@ export class Game {
     return Math.round(def.cost * (team === 'blue' ? this.command.costMultiplier() : 1));
   }
 
+  // 每方人口上限（防止无限爆兵拖垮帧率）
+  unitCap = 40;
+
+  unitCount(team: Team): number {
+    let n = 0;
+    for (const u of this.units) if (u.team === team && u.alive() && u.def.id !== 'hq') n++;
+    return n;
+  }
+
   canDeploy(def: UnitDef, team: Team = 'blue'): boolean {
-    return this.credit[team] >= this.unitCost(def, team) && !this.gameOver;
+    if (this.gameOver) return false;
+    if (this.credit[team] < this.unitCost(def, team)) return false;
+    return this.unitCount(team) < this.unitCap;
+  }
+
+  // 部署区域限制：只能投放在己方半场，或己方已控制的补给点范围内
+  canDeployAt(team: Team, x: number, z: number): boolean {
+    const half = FIELD_SIZE / 2;
+    if (Math.abs(x) > half - 8 || Math.abs(z) > half - 8) return false;
+    const sign = team === 'blue' ? 1 : -1;
+    if (z * sign >= 34) return true;                    // 己方半场
+    for (const zone of this.capture.zones) {
+      if (zone.owner !== team) continue;
+      if (Math.hypot(zone.x - x, zone.z - z) <= zone.radius + 6) return true;
+    }
+    return false;
   }
 
   deploy(def: UnitDef, x: number, z: number, team: Team = 'blue', y?: number, remote = false): Unit | null {
     const cost = this.unitCost(def, team);
-    if (!this.canDeploy(def, team)) { this.ui.toast(`指挥点不足（需要 ${cost}）`, 'warn'); return null; }
+    if (!this.canDeploy(def, team)) {
+      this.ui.toast(this.unitCount(team) >= this.unitCap
+        ? `部队已达上限（${this.unitCap}）` : `指挥点不足（需要 ${cost}）`, 'warn');
+      return null;
+    }
+    if (!remote && !this.canDeployAt(team, x, z)) {
+      this.ui.toast('只能部署在己方半场或己方控制的补给点内', 'warn');
+      return null;
+    }
     this.spend(team, cost);
     const u = this.spawn(def, team, x, z, y);
     this.onDeploy(u);
@@ -409,6 +474,21 @@ export class Game {
     (u.group as any).userData.unitId = u.id;
     this.units.push(u);
     return u;
+  }
+
+  // 开局双方各带一支初始特遣队：前沿壕步兵 + 反坦克 + 狙击 + 侦察装甲 + 步战车
+  private spawnInitialForces() {
+    const kit: [string, number, number][] = [
+      ['rifle', -60, 106], ['rifle', 20, 106], ['at', 70, 104], ['sniper', -100, 100],
+      ['tank_light', -30, 122], ['apc', 40, 120],
+    ];
+    for (const team of ['blue', 'red'] as Team[]) {
+      const sign = team === 'blue' ? 1 : -1;
+      for (const [id, x, z] of kit) {
+        const def = DEF_BY_ID[id];
+        if (def) this.spawn(def, team, x, sign * z);
+      }
+    }
   }
 
   private onDeploy(u: Unit, free = false) {
@@ -491,6 +571,7 @@ export class Game {
     this.units.length = 0;
     this.effects.clear();
     this.command.reset();
+    this.tactical.reset();
     this.capture.reset();
     this.siege.reset();
     this.strategicWarned = false;
@@ -505,6 +586,7 @@ export class Game {
     this.spawn(DEF_BY_ID['hq'], 'blue', 0, FIELD_SIZE / 2 - 26).minHpRatio = BREACH_RATIO;
     this.spawn(DEF_BY_ID['hq'], 'red', 0, -(FIELD_SIZE / 2 - 26)).minHpRatio = BREACH_RATIO;
     this.siege.bindHqs(this.units);
+    this.spawnInitialForces();
     if (this.mode === 'pve') this.ai?.start();
   }
 

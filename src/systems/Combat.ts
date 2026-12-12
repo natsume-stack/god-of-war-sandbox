@@ -164,8 +164,15 @@ export class Combat {
       if (u.state === 'dead' || u.state === 'deploying') { u.update(dt, now, camQuat); continue; }
 
       // 目标校验（视野外或死亡则清除）
-      if (u.target && (!u.target.alive() || u.target.position.distanceTo(u.position) > u.def.vision * 1.6)) u.target = null;
-      if (!u.target) u.target = this.findTarget(u, now);
+      const reach = Math.max(u.def.vision, u.def.range) * 1.25;
+      if (u.target && (!u.target.alive() ||
+          (u.target !== u.siegeTarget && u.target.position.distanceTo(u.position) > reach))) u.target = null;
+      // 寻敌节流：每 0.3~0.45 秒重新搜索一次（射程放大后网格查询变重）
+      u.searchCd -= dt;
+      if (!u.target || u.searchCd <= 0) {
+        u.target = this.findTarget(u, now) || u.target;
+        u.searchCd = 0.3 + Math.random() * 0.15;
+      }
 
       // 移动：默认有射程内目标时驻足射击；攻坚突入单位（assaultMode）边打边推进去占领
       const distToTarget = u.target ? u.position.distanceTo(u.target.position) : Infinity;
@@ -231,7 +238,9 @@ export class Combat {
   }
 
   private findTarget(u: Unit, now: number): Unit | null {
-    this.grid.query(u, u.def.vision, this.d.units, this.cand);
+    // 搜索半径取视野与射程的较大者：炮兵等曲射武器可打击观察距离外的目标
+    const searchR = Math.max(u.def.vision, u.def.range);
+    this.grid.query(u, searchR, this.d.units, this.cand);
     const role = roleOf(u.def);
     const splash = u.def.splash;
     let best: Unit | null = null, bestScore = Infinity;
@@ -243,7 +252,7 @@ export class Combat {
       if (!canTarget) continue;
       if (t.def.stealth && !this.isDetected(t, u.team, now)) continue;
       const d = u.position.distanceTo(t.position);
-      if (d > u.def.vision) continue;
+      if (d > searchR) continue;
 
       // 基础：距离越近越优先
       let score = d;
@@ -298,6 +307,14 @@ export class Combat {
       }
       score *= 0.6 + (t.hp / t.maxHp) * 0.4; // 残血目标优先（补刀）
       if (score < bestScore) { bestScore = score; best = t; }
+    }
+
+    // 战役系统指定的战略目标（敌方司令部）：视野内没有敌人时转而攻坚。
+    // 只有进入有效射程才锁定——单位会先按战役系统排布推进到位，再开火。
+    if (!best && u.siegeTarget && u.siegeTarget.alive() && u.def.damage > 0) {
+      const st = u.siegeTarget;
+      const can = u.def.targets === 'both' || (u.def.targets === 'ground' && !st.def.air);
+      if (can && u.position.distanceTo(st.position) <= u.def.range * 1.1) return st;
     }
     return best;
   }
