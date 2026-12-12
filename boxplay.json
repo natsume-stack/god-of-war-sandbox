@@ -1,0 +1,22 @@
+{
+  "$schema": "./node_modules/@boxplay/sdk/schema.json",
+  "schemaVersion": 1,
+  "entry": "index.html",
+  "capabilities": {
+    "leaderboards": [
+      { "id": "warscore", "order": "desc" }
+    ],
+    "user": true,
+    "analytics": true,
+    "multiplayer": {
+      "lobbyMode": "rooms",
+      "minPlayers": 2,
+      "maxPlayers": 4,
+      "allowLateJoin": true
+    }
+  },
+  "metadata": {
+    "category": "strategy",
+    "tags": ["战争", "策略", "3D", "沙盘", "PVP", "PVE"]
+  }
+}

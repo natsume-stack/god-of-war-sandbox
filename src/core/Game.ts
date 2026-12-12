@@ -1,0 +1,496 @@
+// 游戏核心：场景装配、相机控制、部署交互、资源、模式、胜负、SDK 对接
+import * as THREE from 'three';
+import { createTerrain, createSky, FIELD_SIZE, TerrainData } from '../world/Terrain';
+import { Unit } from '../units/Unit';
+import { UnitDef, Team, DEF_BY_ID, DEPLOYABLES } from '../units/types';
+import { Effects } from '../systems/Effects';
+import { Combat } from '../systems/Combat';
+import { AiCommander, Difficulty } from '../systems/AI';
+import { CameraRig } from '../world/CameraRig';
+import { PostFX } from '../world/PostFX';
+import { GameUI } from '../ui/GameUI';
+import { Platform, PlatformMode } from '../platform/Platform';
+import { CommandSystem, Doctrine } from '../systems/Command';
+import { CaptureZones, CaptureZone } from '../systems/CaptureZones';
+import { trenchCoverAt } from '../world/Trenches';
+
+export type GameMode = 'pve' | 'pvp' | 'sandbox';
+
+export interface GameConfig {
+  container: HTMLElement;
+  mode: GameMode;
+  difficulty: Difficulty;
+  seed: number;
+}
+
+export class Game {
+  renderer: THREE.WebGLRenderer;
+  scene: THREE.Scene;
+  camera: THREE.PerspectiveCamera;
+  rig: CameraRig;
+  terrain: TerrainData;
+  effects: Effects;
+  postfx: PostFX;
+  combat: Combat;
+  command: CommandSystem;
+  capture: CaptureZones;
+  ai: AiCommander | null = null;
+  ui: GameUI;
+  platform: Platform;
+
+  units: Unit[] = [];
+  mode: GameMode;
+  difficulty: Difficulty;
+  running = false;
+  paused = false;
+  gameOver: Team | null = null;
+  elapsed = 0;
+  private clock = new THREE.Clock();
+  private raycaster = new THREE.Raycaster();
+  private pointer = new THREE.Vector2();
+  private selectedCard: UnitDef | null = null;
+  private selectedUnit: Unit | null = null;
+  private deployPreview: THREE.Group | null = null;
+  private credit: Record<Team, number> = { blue: 600, red: 400 };
+  private income: Record<Team, number> = { blue: 0, red: 0 };
+  private lastTime = 0;
+  private kills: Record<Team, number> = { blue: 0, red: 0 };
+  private stats = { deployed: 0 };
+  private hostIsBlue = true;
+  private sandboxMode = false;
+  private disposed = false;
+  private camQuat = new THREE.Quaternion();
+  private lastContestToast = 0;
+  private strategicWarned = false;
+
+  constructor(cfg: GameConfig) {
+    this.mode = cfg.mode;
+    this.difficulty = cfg.difficulty;
+    const container = cfg.container;
+
+    this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.75));
+    this.renderer.setSize(container.clientWidth, container.clientHeight);
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.1;
+    container.appendChild(this.renderer.domElement);
+
+    this.scene = new THREE.Scene();
+    this.camera = new THREE.PerspectiveCamera(52, container.clientWidth / container.clientHeight, 0.5, 2000);
+    this.terrain = createTerrain(this.scene, cfg.seed);
+    const sky = createSky(this.scene);
+    this.rig = new CameraRig(this.camera, this.renderer.domElement, this.terrain.heightAt, FIELD_SIZE / 2);
+    this.postfx = new PostFX(this.renderer, this.scene, this.camera, container.clientWidth, container.clientHeight);
+    this.effects = new Effects(this.scene);
+
+    this.command = new CommandSystem(this.scene, this.terrain.heightAt, FIELD_SIZE / 2);
+    this.command.onOrder = (text) => this.ui.toast(text, 'good');
+
+    this.capture = new CaptureZones(this.scene, this.terrain.heightAt);
+    this.capture.onCapture = (z, team) => this.ui.toast(
+      `${team === 'blue' ? '蓝军' : '红军'}占领了 ${z.name}（${z.code}）`, team === 'blue' ? 'good' : 'warn');
+    this.capture.onContested = (z) => {
+      if (this.elapsed - (this.lastContestToast || 0) > 8) {
+        this.lastContestToast = this.elapsed;
+        this.ui.toast(`${z.name} 争夺中！双方交火`, 'warn');
+      }
+    };
+
+    this.combat = new Combat({
+      units: this.units,
+      effects: this.effects,
+      scene: this.scene,
+      heightAt: this.terrain.heightAt,
+      coverAt: trenchCoverAt,
+      fieldHalf: FIELD_SIZE / 2,
+      now: () => this.elapsed,
+      damageMult: (team) => team === 'blue' ? this.command.damageMultiplier() : 1,
+      armorBonus: (team) => team === 'blue' ? this.command.armorBonus() : 0,
+      onUnitKilled: (u) => this.onUnitKilled(u),
+      onHqDestroyed: (team) => this.endGame(team === 'blue' ? 'red' : 'blue'),
+      onAbility: (text, team) => this.ui.toast(`${team === 'blue' ? '蓝军' : '红军'}：${text}`, team === 'blue' ? 'good' : 'warn'),
+    });
+
+    this.platform = new Platform();
+    this.ui = new GameUI(this);
+
+    // HQ
+    this.spawn(DEF_BY_ID['hq'], 'blue', 0, FIELD_SIZE / 2 - 22);
+    this.spawn(DEF_BY_ID['hq'], 'red', 0, -(FIELD_SIZE / 2 - 22));
+
+    if (this.mode === 'pve') {
+      this.ai = new AiCommander({
+        team: 'red',
+        spawn: (def, team, x, z, y) => this.spawn(def, team, x, z, y),
+        heightAt: this.terrain.heightAt,
+        fieldHalf: FIELD_SIZE / 2,
+        now: () => this.elapsed,
+        getCredit: (t) => this.credit[t],
+        spendCredit: (t, a) => this.spend(t, a),
+        addCreditRate: (t, a) => { this.income[t] += a; },
+        getUnits: (t) => this.units.filter(u => u.team === t && u.alive()),
+        onDeploy: (u, free) => this.onDeploy(u, free),
+        getCaptureTargets: () => this.capture.zones
+          .filter(z => z.owner !== 'red')
+          .map(z => ({ x: z.x, z: z.z })),
+      }, cfg.difficulty, cfg.seed + 7);
+    }
+
+    this.sandboxMode = this.mode === 'sandbox';
+    this.bindEvents();
+    this.onResize = this.onResize.bind(this);
+    window.addEventListener('resize', this.onResize);
+  }
+
+  private bindEvents() {
+    const el = this.renderer.domElement;
+    el.addEventListener('pointermove', (e) => this.onPointerMove(e));
+    el.addEventListener('pointerdown', (e) => this.onPointerDown(e));
+    el.addEventListener('contextmenu', (e) => { e.preventDefault(); this.clearSelection(); });
+  }
+
+  start() {
+    this.running = true;
+    this.clock.start();
+    this.lastTime = performance.now();
+    if (this.mode === 'pve') this.ai?.start();
+    this.loop();
+  }
+
+  pause(v: boolean) { this.paused = v; }
+
+  private loop = () => {
+    if (this.disposed) return;
+    requestAnimationFrame(this.loop);
+    if (!this.running) return;
+    const nowMs = performance.now();
+    // 允许更大的单帧步长，避免低帧率设备上游戏时间严重滞后；上限 0.1 秒防止物理爆炸
+    let dt = Math.min((nowMs - this.lastTime) / 1000, 0.1);
+    this.lastTime = nowMs;
+    if (this.paused || this.gameOver) dt = 0;
+
+    if (dt > 0) {
+      this.elapsed += dt;
+      // 资源收入
+      // 经济：工业调配 + 占领区加成
+      this.credit.blue += (12 * this.command.incomeMultiplier() + this.income.blue + this.capture.incomeBonus('blue')) * dt;
+      this.credit.red += (this.mode === 'pve' ? this.capture.incomeBonus('red') : 10 + this.income.red + this.capture.incomeBonus('red')) * dt;
+      this.income.blue = 0; this.income.red = 0;
+      this.credit.blue = Math.min(5000, this.credit.blue);
+      this.credit.red = Math.min(5000, this.credit.red);
+
+      this.ai?.update(dt, this.elapsed);
+      this.combat.update(dt, this.elapsed, this.camera.quaternion);
+      this.capture.update(dt, this.elapsed, this.units);
+      // 指挥系统：向全军下达战略指令（蓝方）；PVE 红方 AI 自主推进
+      const enemyHq = this.units.find(u => u.def.id === 'hq' && u.team === 'red') || null;
+      this.command.issueOrders(dt, this.elapsed, this.units.filter(u => u.team === 'blue'), enemyHq, 1);
+
+      // 战略胜利判定（控制多数占领区持续 45 秒）
+      const strategicWinner = this.capture.updateVictory(dt);
+      if (strategicWinner) this.endGame(strategicWinner);
+      const sp = this.capture.strategicProgress;
+      if (sp.team === 'blue' && sp.ratio > 0.5 && !this.strategicWarned) {
+        this.strategicWarned = true;
+        this.ui.toast('战略优势：持续控制多数据点可赢取胜利', 'good');
+      }
+
+      this.effects.update(dt);
+      this.rig.update(dt);
+      this.updateDeployPreview();
+    }
+    this.camera.getWorldQuaternion(this.camQuat);
+    this.ui.update(dt);
+    this.postfx.render(dt);
+  };
+
+  // ===== 部署交互 =====
+  selectCard(def: UnitDef | null) {
+    this.clearDeployPreview();
+    this.selectedCard = def;
+    if (def) this.clearSelection(true);
+    this.ui.setActiveCard(def?.id || null);
+  }
+
+  getActiveCard(): UnitDef | null { return this.selectedCard; }
+
+  // ===== 军事指挥 =====
+  setDoctrine(d: Doctrine) {
+    this.command.setDoctrine(d);
+    this.ui.setActiveDoctrine(d);
+  }
+
+  beginFocusPlacement() {
+    this.command.beginFocusPlacement();
+    this.selectCard(null);
+    this.clearSelection(true);
+  }
+
+  setAllocation(key: 'industry'|'finance'|'tech', value: number) {
+    this.command.setAllocation(key, value);
+  }
+
+  getCaptureProgress() { return this.capture.strategicProgress; }
+
+  isPlacingFocus() { return this.command.placingFocus; }
+
+  private onPointerMove(e: PointerEvent) {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    this.pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+    this.pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+    if (this.selectedCard) this.updateDeployPreview();
+  }
+
+  private onPointerDown(e: PointerEvent) {
+    if (e.button !== 0 || this.gameOver || this.paused) return;
+    this.raycaster.setFromCamera(this.pointer, this.camera);
+
+    // 点选单位
+    const hits = this.raycaster.intersectObjects(this.units.filter(u => u.alive()).map(u => u.group), true);
+    if (hits.length) {
+      let obj: THREE.Object3D | null = hits[0].object;
+      while (obj && !(obj as any).userData.unitId) obj = obj.parent;
+      if (!obj) {
+        // 向上查找匹配的 unit group
+        for (const u of this.units) {
+          if (hits[0].object.parent === u.group || u.group.getObjectById(hits[0].object.id)) { obj = u.group; (obj as any).userData.unitId = u.id; break; }
+        }
+      }
+      if (obj && (obj as any).userData.unitId) {
+        const u = this.units.find(x => x.id === (obj as any).userData.unitId);
+        if (u && u.team === 'blue') {
+          this.selectUnit(u);
+          if (this.selectedCard) this.selectCard(null);
+          return;
+        }
+      }
+    }
+
+    // 指定进攻区域
+    if (this.command.placingFocus) {
+      const hit = this.raycaster.intersectObject(this.terrain.mesh, false)[0];
+      if (hit) {
+        this.command.setFocus(hit.point.x, hit.point.z);
+        this.effects.jamPulse(hit.point, 34, 0xff8a5a);
+        this.ui.setActiveDoctrine('breakthrough');
+      }
+      return;
+    }
+
+    // 部署
+    if (this.selectedCard) {
+      const hit = this.raycaster.intersectObject(this.terrain.mesh, false)[0];
+      if (hit) this.deploy(this.selectedCard, hit.point.x, hit.point.z, 'blue');
+      return;
+    }
+
+    // 移动指令
+    if (this.selectedUnit) {
+      const hit = this.raycaster.intersectObject(this.terrain.mesh, false)[0];
+      if (hit) {
+        this.selectedUnit.moveGoal = hit.point.clone();
+        this.selectedUnit.state = 'moving';
+        this.effects.jamPulse(hit.point, 4, 0x6fd0ff);
+      }
+    }
+  }
+
+  private selectUnit(u: Unit) {
+    if (this.selectedUnit) this.selectedUnit.setSelected(false);
+    this.selectedUnit = u;
+    u.setSelected(true);
+    this.ui.setSelectedUnit(u);
+  }
+
+  clearSelection(keepCard = false) {
+    if (this.selectedUnit) this.selectedUnit.setSelected(false);
+    this.selectedUnit = null;
+    this.ui.setSelectedUnit(null);
+    if (!keepCard) { this.selectedCard = null; this.ui.setActiveCard(null); this.clearDeployPreview(); }
+  }
+
+  private updateDeployPreview() {
+    if (!this.selectedCard) return;
+    this.raycaster.setFromCamera(this.pointer, this.camera);
+    const hit = this.raycaster.intersectObject(this.terrain.mesh, false)[0];
+    if (!hit) { if (this.deployPreview) this.deployPreview.visible = false; return; }
+    const x = hit.point.x, z = hit.point.z;
+    if (!this.deployPreview || (this.deployPreview as any).defId !== this.selectedCard.id) {
+      this.clearDeployPreview();
+      const g = new THREE.Group();
+      const ring = new THREE.Mesh(new THREE.RingGeometry(2.2, 2.5, 32),
+        new THREE.MeshBasicMaterial({ color: 0x6fd0ff, transparent: true, opacity: 0.8, side: THREE.DoubleSide, depthWrite: false }));
+      ring.rotation.x = -Math.PI / 2; ring.position.y = 0.08; g.add(ring);
+      const ghost = new THREE.Mesh(new THREE.CylinderGeometry(0.9, 0.9, 2.4, 8),
+        new THREE.MeshBasicMaterial({ color: 0x6fd0ff, transparent: true, opacity: 0.22, depthWrite: false }));
+      ghost.position.y = 1.2; g.add(ghost);
+      (g as any).defId = this.selectedCard.id;
+      this.deployPreview = g;
+      this.scene.add(g);
+    }
+    this.deployPreview.visible = true;
+    this.deployPreview.position.set(x, this.terrain.heightAt(x, z), z);
+    const ok = this.credit.blue >= this.unitCost(this.selectedCard);
+    const mat = (this.deployPreview.children[0] as THREE.Mesh).material as THREE.MeshBasicMaterial;
+    mat.color.setHex(ok ? 0x6fd0ff : 0xff5a5a);
+  }
+
+  private clearDeployPreview() {
+    if (this.deployPreview) {
+      this.scene.remove(this.deployPreview);
+      this.deployPreview.traverse(o => {
+        const m = o as THREE.Mesh;
+        if (m.geometry) m.geometry.dispose();
+        if (m.material) (m.material as THREE.Material).dispose();
+      });
+      this.deployPreview = null;
+    }
+  }
+
+  // ===== 部署/资源 =====
+  // 部署成本（受军费调配影响）
+  unitCost(def: UnitDef, team: Team = 'blue'): number {
+    return Math.round(def.cost * (team === 'blue' ? this.command.costMultiplier() : 1));
+  }
+
+  canDeploy(def: UnitDef, team: Team = 'blue'): boolean {
+    return this.credit[team] >= this.unitCost(def, team) && !this.gameOver;
+  }
+
+  deploy(def: UnitDef, x: number, z: number, team: Team = 'blue', y?: number, remote = false): Unit | null {
+    const cost = this.unitCost(def, team);
+    if (!this.canDeploy(def, team)) { this.ui.toast(`指挥点不足（需要 ${cost}）`, 'warn'); return null; }
+    this.spend(team, cost);
+    const u = this.spawn(def, team, x, z, y);
+    this.onDeploy(u);
+    if (!remote && this.mode === 'pvp') this.platform.broadcastDeploy(def.id, x, z, y ?? 0);
+    return u;
+  }
+
+  spawn(def: UnitDef, team: Team, x: number, z: number, y?: number): Unit {
+    const u = new Unit({
+      def, team, x, z, y,
+      groundHeight: this.terrain.heightAt,
+      scene: this.scene,
+    });
+    (u.group as any).userData.unitId = u.id;
+    this.units.push(u);
+    return u;
+  }
+
+  private onDeploy(u: Unit, free = false) {
+    if (u.team === 'blue' && !free) this.stats.deployed++;
+    if (!free) this.effects.jamPulse(u.position, 6, u.team === 'blue' ? 0x6fd0ff : 0xff6f6f);
+  }
+
+  private spend(team: Team, amount: number): boolean {
+    if (this.credit[team] < amount) return false;
+    this.credit[team] -= amount;
+    return true;
+  }
+
+  getCredit(team: Team = 'blue'): number { return Math.floor(this.credit[team]); }
+  getKills(team: Team): number { return this.kills[team]; }
+  getElapsed(): number { return this.elapsed; }
+  getStats() { return { ...this.stats, killed: this.kills.blue, lost: this.kills.red }; }
+  getUnitCount(team: Team): number { return this.units.filter(u => u.team === team && u.alive() && u.def.id !== 'hq').length; }
+
+  private onUnitKilled(u: Unit) {
+    if (u.team === 'red') this.kills.blue++; else this.kills.red++;
+  }
+
+  // ===== 模式 =====
+  private myTeam: 'blue' | 'red' = 'blue';
+  setupPvp(myTeam: 'blue' | 'red' = 'blue') {
+    this.myTeam = myTeam;
+    this.hostIsBlue = myTeam === 'blue';
+    this.platform.onPvpEvent = (ev) => {
+      // 自己发出的事件不回放（本地已经执行）
+      if ((ev as any)._session && (ev as any)._session === this.platform.session) return;
+      // 以事件来源队伍为准：对手部署的单位归到敌方
+      const team: Team = ev._team ? ev._team : (myTeam === 'blue' ? 'red' : 'blue');
+      if (ev.type === 'deploy') {
+        const def = DEF_BY_ID[ev.defId];
+        if (def) this.spawn(def, team, ev.x, ev.z, ev.y);
+      } else if (ev.type === 'command') {
+        const uid = ev.uid;
+        const target = this.units.find(u => u.id === uid && u.team === team);
+        if (target && typeof ev.x === 'number') {
+          target.moveGoal = target.position.clone().set(ev.x, 0, ev.z);
+        }
+      } else if (ev.type === 'ability') {
+        this.ui.toast(`${team === 'blue' ? '蓝军' : '红军'}：${ev.text || '战术行动'}`, team === 'blue' ? 'good' : 'warn');
+      }
+    };
+  }
+
+  // ===== 胜负 =====
+  endGame(winner: Team) {
+    if (this.gameOver) return;
+    this.gameOver = winner;
+    const win = winner === 'blue';
+    this.ui.showResult(win, {
+      time: this.elapsed,
+      killed: this.kills.blue,
+      lost: this.kills.red,
+      deployed: this.stats.deployed,
+    });
+    // 提交战绩到在线排行榜（PVE 胜利 / PVP 结束均提交）
+    if (this.platform.isOnline()) {
+      const score = Math.max(0, Math.round(this.kills.blue * 120 + this.capture.ownedCount('blue') * 800 + (win ? 3000 : 0) - this.elapsed * 0.5));
+      this.platform.submitScore(score, {
+        result: win ? 'win' : 'lose',
+        mode: this.mode,
+        difficulty: this.mode === 'pve' ? undefined : 'pvp',
+        kills: this.kills.blue,
+        lost: this.kills.red,
+        deployed: this.stats.deployed,
+        duration: Math.round(this.elapsed),
+        captured: this.capture.ownedCount('blue'),
+      }).catch(() => {});
+    }
+  }
+
+  reset() {
+    for (const u of this.units) u.dispose(this.scene);
+    this.units.length = 0;
+    this.effects.clear();
+    this.command.reset();
+    this.capture.reset();
+    this.strategicWarned = false;
+    this.lastContestToast = 0;
+    this.clearDeployPreview();
+    this.elapsed = 0;
+    this.gameOver = null;
+    this.credit = { blue: 700, red: 500 };
+    this.kills = { blue: 0, red: 0 };
+    this.stats = { deployed: 0 };
+    this.clearSelection();
+    this.spawn(DEF_BY_ID['hq'], 'blue', 0, FIELD_SIZE / 2 - 22);
+    this.spawn(DEF_BY_ID['hq'], 'red', 0, -(FIELD_SIZE / 2 - 22));
+    if (this.mode === 'pve') this.ai?.start();
+  }
+
+  private onResize() {
+    const el = this.renderer.domElement.parentElement!;
+    this.camera.aspect = el.clientWidth / el.clientHeight;
+    this.camera.updateProjectionMatrix();
+    this.renderer.setSize(el.clientWidth, el.clientHeight);
+    this.postfx.setSize(el.clientWidth, el.clientHeight);
+  }
+
+  dispose() {
+    this.disposed = true;
+    this.running = false;
+    window.removeEventListener('resize', this.onResize);
+    this.capture.dispose();
+    this.platform.dispose();
+    this.ui.dispose();
+    this.postfx.dispose();
+  }
+}
+
+export { DEPLOYABLES };
