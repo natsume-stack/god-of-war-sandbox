@@ -15,19 +15,19 @@ type TexKind = 'grass' | 'dirt' | 'mud' | 'concrete' | 'asphalt' | 'metal' | 'ca
 interface Palette { base: [number,number,number]; dark: [number,number,number]; light: [number,number,number]; accent?: [number,number,number]; }
 
 const PALETTES: Record<TexKind, Palette> = {
-  // 真实战场色调：整体降饱和、偏冷灰，靠暖阳与冷阴影拉对比，避免卡通鲜艳色
-  grass:      { base:[70,84,48],  dark:[44,56,34],  light:[98,112,66], accent:[118,122,78] },
-  dirt:       { base:[96,82,62],  dark:[64,54,40],  light:[128,112,86], accent:[142,128,100] },
-  mud:        { base:[72,62,50],  dark:[46,40,32],  light:[100,90,72],  accent:[60,68,56] },
-  concrete:   { base:[128,128,124], dark:[92,92,90], light:[162,162,156], accent:[112,110,104] },
-  asphalt:    { base:[58,60,62],  dark:[40,42,44],  light:[82,84,86],   accent:[100,98,92] },
-  metal:      { base:[90,96,100], dark:[56,62,66],  light:[130,136,140], accent:[68,74,78] },
-  camoGreen:  { base:[68,80,56],  dark:[46,56,40],  light:[96,102,70], accent:[112,98,70] },
-  camoDesert: { base:[150,132,98], dark:[112,98,68], light:[182,164,128], accent:[92,84,64] },
-  rust:       { base:[116,74,50], dark:[78,50,36],  light:[156,104,66], accent:[142,128,104] },
-  sand:       { base:[162,146,110], dark:[128,112,82], light:[194,178,140], accent:[140,128,100] },
-  rock:       { base:[104,104,100], dark:[72,72,70], light:[140,140,134], accent:[90,94,90] },
-  fabric:     { base:[62,70,56],  dark:[42,48,40],  light:[88,96,78],  accent:[102,106,86] },
+  // 自然低饱和色系：橄榄草/灰褐土，靠光影与宏观斑块拉层次，不靠荧光饱和
+  grass:      { base:[66,82,46],  dark:[44,58,34],  light:[94,108,62], accent:[118,112,66] },
+  dirt:       { base:[112,96,74],  dark:[76,64,50],  light:[142,126,98], accent:[154,138,108] },
+  mud:        { base:[86,76,62],  dark:[58,50,42],  light:[116,104,86],  accent:[74,84,68] },
+  concrete:   { base:[154,154,148], dark:[114,114,110], light:[190,190,182], accent:[136,134,126] },
+  asphalt:    { base:[74,76,78],  dark:[52,54,56],  light:[102,104,106],   accent:[120,118,110] },
+  metal:      { base:[110,116,120], dark:[72,78,82],  light:[154,160,164], accent:[88,94,98] },
+  camoGreen:  { base:[84,100,68],  dark:[58,72,50],  light:[118,126,88], accent:[134,118,86] },
+  camoDesert: { base:[170,150,112], dark:[130,112,80], light:[202,184,146], accent:[110,100,78] },
+  rust:       { base:[136,88,60], dark:[94,60,44],  light:[178,122,80], accent:[162,146,120] },
+  sand:       { base:[174,158,122], dark:[138,122,94], light:[200,186,152], accent:[154,140,112] },
+  rock:       { base:[120,120,114], dark:[88,88,84], light:[154,154,146], accent:[106,110,104] },
+  fabric:     { base:[78,88,70],  dark:[54,62,50],  light:[108,118,96],  accent:[124,128,104] },
 };
 
 // 256px 足够战术视角平铺，相比 512px 减少 4 倍像素计算与显存
@@ -48,10 +48,10 @@ function heightField(kind: TexKind, x: number, y: number, seed: number): number 
   const ridged = ridgedNoise(nx*10, ny*10, seed+97, 2);
   switch (kind) {
     case 'grass':
-      // 草叶簇：高频细碎 + 低频起伏
-      return f1*0.35 + f2*0.45 + Math.abs(Math.sin(nx*120 + f1*8))*0.2;
+      // 草叶簇：低频起伏为主，高频只作轻微点缀（避免斑驳噪点）
+      return 0.14 + f1*0.42 + f2*0.26 + Math.abs(Math.sin(nx*72 + f1*8))*0.1;
     case 'dirt':
-      return f1*0.5 + f2*0.35 + ridged*0.15;
+      return 0.1 + f1*0.48 + f2*0.22 + ridged*0.12;
     case 'mud':
       return f1*0.55 + Math.pow(Math.abs(Math.sin(nx*40+f1*6)),6)*0.25 + f2*0.2;
     case 'concrete':
@@ -67,7 +67,7 @@ function heightField(kind: TexKind, x: number, y: number, seed: number): number 
     case 'rust':
       return f1*0.45 + ridged*0.3 + f2*0.25;
     case 'sand':
-      return 0.5 + Math.sin(nx*60+f1*4)*0.05 + (f1-0.5)*0.25 + (f2-0.5)*0.2;
+      return 0.5 + Math.sin(nx*44+f1*4)*0.04 + (f1-0.5)*0.2 + (f2-0.5)*0.13;
     case 'rock':
       return 0.5 + (ridged-0.5)*0.5 + (f1-0.5)*0.2 - crackField(nx,ny,seed+8)*0.2;
     case 'fabric':
@@ -119,7 +119,7 @@ export function getPBR(kind: TexKind, seed = 1, repeat = 1): PBRSet {
   }
 
   // 法线强度
-  const normalStrength = kind === 'rock' || kind === 'concrete' ? 3.2 : kind === 'metal' ? 1.2 : 2.2;
+  const normalStrength = kind === 'rock' || kind === 'concrete' ? 2.6 : kind === 'metal' ? 1.2 : kind === 'grass' || kind === 'dirt' || kind === 'sand' ? 1.35 : 2.0;
 
   for (let y = 0; y < SIZE; y++) {
     for (let x = 0; x < SIZE; x++) {
@@ -147,12 +147,14 @@ export function getPBR(kind: TexKind, seed = 1, repeat = 1): PBRSet {
         col = mix3(pal.base, pal.light, h);
         col = mix3(col, pal.dark, (1-noise)*0.2);
       } else {
-        // 通用：高度映射到暗-基-亮
-        const t = clamp(h*255)/255;
+        // 通用：高度映射到暗-基-亮；地面类压缩对比，避免高频斑驳
+        const ground = kind === 'grass' || kind === 'dirt' || kind === 'mud' || kind === 'sand' || kind === 'rock';
+        let t = clamp(h*255)/255;
+        if (ground) t = 0.5 + (t - 0.5) * 0.68;
         col = t < 0.5 ? mix3(pal.dark, pal.base, t*2) : mix3(pal.base, pal.light, (t-0.5)*2);
-        // 草叶/砂砾的细节点缀
-        if (kind === 'grass' && noise > 0.72) col = mix3(col, pal.accent!, (noise-0.72)*2);
-        if (kind === 'sand' && noise > 0.78) col = mix3(col, pal.accent!, 0.3);
+        // 草叶/砂砾的细节点缀（柔和过渡）
+        if (kind === 'grass' && noise > 0.68) col = mix3(col, pal.accent!, Math.min(0.42, (noise-0.68)*1.3));
+        if (kind === 'sand' && noise > 0.74) col = mix3(col, pal.accent!, 0.2);
       }
       // 结构细节：混凝土板缝 / 沥青修补块 / 金属铆钉行
       if (kind === 'concrete') {
@@ -166,12 +168,13 @@ export function getPBR(kind: TexKind, seed = 1, repeat = 1): PBRSet {
         const rivet = Math.hypot(((nx*8)%1)-0.5, ((ny*8)%1)-0.5);
         if (rivet < 0.09) col = mix3(col, pal.light, 0.5);
       } else if (kind === 'grass') {
-        // 枯草斑块（黄昏草原的干黄底色）
-        const dry = fbm(nx*4.4, ny*4.4, seed+401, 3);
-        if (dry > 0.58) col = mix3(col, [112,102,64], (dry-0.58)*1.6);
+        // 枯草斑块（低饱和干草黄，柔和混入）
+        const dry = fbm(nx*3.4, ny*3.4, seed+401, 3);
+        if (dry > 0.52) col = mix3(col, [124,112,64], Math.min(0.58, (dry-0.52)*1.45));
       }
       // 细微颗粒
-      const grain = (rng()-0.5) * (kind === 'fabric' ? 8 : 14);
+      const grainAmp = kind === 'fabric' ? 8 : (kind === 'grass' || kind === 'dirt' || kind === 'sand' || kind === 'mud' ? 6 : 12);
+      const grain = (rng()-0.5) * grainAmp;
       aImg.data[i*4]   = clamp(col[0] + grain);
       aImg.data[i*4+1] = clamp(col[1] + grain);
       aImg.data[i*4+2] = clamp(col[2] + grain);

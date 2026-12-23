@@ -8,24 +8,55 @@ import { trenchCoverAt, trenchMudAt } from './Trenches';
 
 type H = (x: number, z: number) => number;
 
-function mat(kind: Parameters<typeof pbrMaterial>[0], seed: number, color: number, metalness = 0.1): THREE.MeshStandardMaterial {
-  return pbrMaterial(kind, { seed, repeat: 1, color, metalness, roughness: 0.9 });
+// 材质分级（上午阳光+蓝天环境）：涂装金属 env≈1.05 / 裸金属 1.35 /
+// 混凝土 0.5 / 织物木材 0.4；roughness 按材质真实化，不再全场 0.9 发闷
+const KIND_PROFILE: Record<string, [number, number]> = {
+  metal: [0.42, 1.35], rust: [0.7, 0.8], concrete: [0.8, 0.5],
+  fabric: [0.92, 0.4], asphalt: [0.6, 0.85], dirt: [0.95, 0.35],
+  camoGreen: [0.52, 1.05], camoDesert: [0.52, 1.05], sand: [0.95, 0.35],
+};
+function mat(kind: Parameters<typeof pbrMaterial>[0], seed: number, color: number,
+  metalness = 0.1, roughOverride?: number, envOverride?: number): THREE.MeshStandardMaterial {
+  const [rough, env] = KIND_PROFILE[kind as string] ?? [0.85, 0.55];
+  const metal = kind === 'metal' && roughOverride === undefined ? Math.max(metalness, 0.65) : metalness;
+  const m = pbrMaterial(kind, { seed, repeat: 1, color, metalness: metal, roughness: roughOverride ?? rough });
+  m.envMapIntensity = envOverride ?? env;
+  m.aoMapIntensity = 0.75;
+  return m;
+}
+// 接触 AO 径向渐变纹理（建筑/油罐/残骸落地感，共享一份）
+let _aoTex: THREE.Texture | null = null;
+function aoTexture(): THREE.Texture {
+  if (!_aoTex) {
+    const cv = document.createElement('canvas'); cv.width = cv.height = 128;
+    const ctx = cv.getContext('2d')!;
+    const grad = ctx.createRadialGradient(64, 64, 8, 64, 64, 62);
+    grad.addColorStop(0, 'rgba(20,22,18,0.8)');
+    grad.addColorStop(0.65, 'rgba(20,22,18,0.38)');
+    grad.addColorStop(1, 'rgba(20,22,18,0)');
+    ctx.fillStyle = grad; ctx.fillRect(0, 0, 128, 128);
+    _aoTex = new THREE.CanvasTexture(cv);
+  }
+  return _aoTex;
 }
 
 // 通用：把位置数组批量塞进一个 InstancedMesh
 function instanced(group: THREE.Group, geo: THREE.BufferGeometry, material: THREE.Material,
-  items: { x:number;y:number;z:number;rx?:number;ry?:number;rz?:number;sx?:number;sy?:number;sz?:number }[], cast = false) {
-  const inst = new THREE.InstancedMesh(geo, material, items.length);
+  items: { x:number;y:number;z:number;rx?:number;ry?:number;rz?:number;sx?:number;sy?:number;sz?:number;color?:number }[], cast = false) {
+  const inst = new THREE.InstancedMesh(geo, material, Math.max(1, items.length));
   const dummy = new THREE.Object3D();
+  const tint = new THREE.Color();
   items.forEach((it, i) => {
     dummy.position.set(it.x, it.y, it.z);
     dummy.rotation.set(it.rx || 0, it.ry || 0, it.rz || 0);
     dummy.scale.set(it.sx ?? 1, it.sy ?? 1, it.sz ?? 1);
     dummy.updateMatrix();
     inst.setMatrixAt(i, dummy.matrix);
+    if (it.color !== undefined) inst.setColorAt(i, tint.setHex(it.color));
   });
   inst.count = items.length;
   inst.instanceMatrix.needsUpdate = true;
+  if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
   inst.castShadow = cast; inst.receiveShadow = true;
   group.add(inst);
   return inst;
@@ -47,13 +78,16 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
         const z = baseZ + Math.sin(x * 0.05) * 6;
         if (trenchMudAt(x, z) > 0.3) continue;
         if (Math.abs(x-36)<9||Math.abs(x-152)<9||Math.abs(x+128)<9) continue; // 道路缺口
-        dragon.push({ x: x + (rng()-.5), y: heightAt(x, z) + 0.7, z, ry: rng() * 0.4, s: 0.85 + rng()*0.3 });
+        dragon.push({ x: x + (rng()-.5), y: heightAt(x, z) + 0.58 + rng()*0.16, z, ry: rng() * 0.4, s: 0.82 + rng()*0.32 });
       }
     }
   }
-  instanced(p, new THREE.ConeGeometry(1.0, 1.5, 4), mat('concrete', seed+1, 0x7d7b71), dragon.map(d => ({
-    x:d.x,y:d.y,z:d.z,ry:d.ry+Math.PI/4,sx:d.s,sy:d.s,sz:d.s
-  })));
+  const dragonPalette = [0xb8b4a8, 0xa9a294, 0x98917f, 0x8d8676, 0xb2aa98];
+  instanced(p, new THREE.ConeGeometry(1.0, 1.5, 4), mat('concrete', seed+1, 0xffffff), dragon.map((d, i) => ({
+    x:d.x,y:d.y,z:d.z,rx:(rng()-.5)*0.07,ry:d.ry+Math.PI/4,rz:(rng()-.5)*0.09,
+    sx:d.s,sy:d.s*(i%11===0?0.68:0.9+rng()*0.18),sz:d.s,
+    color:dragonPalette[Math.floor(rng()*dragonPalette.length)],
+  })), true);
 
   // ---------- 2. 雷区（低矮土堆 + 警示杆） ----------
   const mines: { x:number;y:number;z:number;s:number }[] = [];
@@ -72,19 +106,19 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
       markers.push({ x: cx + 11, y: heightAt(cx+11, cz) + 0.9, z: cz, rz: -0.15 });
     }
   }
-  instanced(p, new THREE.SphereGeometry(0.5, 8, 5), mat('dirt', seed+2, 0x5c5142), mines.map(m => ({
+  instanced(p, new THREE.SphereGeometry(0.5, 8, 5), mat('dirt', seed+2, 0x7d6f58), mines.map(m => ({
     x:m.x,y:m.y,z:m.z,sx:m.s,sy:m.s*0.4,sz:m.s
   })), false);
-  instanced(p, new THREE.CylinderGeometry(0.08,0.1,1.9,6), mat('rust', seed+3, 0x7c4e36), markers.map(m => ({
+  instanced(p, new THREE.CylinderGeometry(0.08,0.1,1.9,6), mat('rust', seed+3, 0xa06a44), markers.map(m => ({
     x:m.x,y:m.y,z:m.z,rz:m.rz
   })));
 
   // ---------- 3. 废弃村落（残破墙体 + 屋顶碎片） ----------
   const wallGeo = new RoundedBoxGeometry(1,1,1,1,0.03);
-  const wallMat = mat('concrete', seed+4, 0x888276);
-  const rubbleMat = mat('concrete', seed+5, 0x6c665c);
-  const walls: { x:number;y:number;z:number;ry:number;sx:number;sy:number;sz:number }[] = [];
-  const rubble: { x:number;y:number;z:number;rx:number;ry:number;s:number }[] = [];
+  const wallMat = mat('concrete', seed+4, 0xffffff);
+  const rubbleMat = mat('concrete', seed+5, 0xffffff);
+  const walls: { x:number;y:number;z:number;ry:number;sx:number;sy:number;sz:number;color:number }[] = [];
+  const rubble: { x:number;y:number;z:number;rx:number;ry:number;s:number;color:number }[] = [];
   const villages = [
     { cx: -half*0.55, cz: 30 }, { cx: half*0.5, cz: -25 },
     { cx: -half*0.35, cz: -48 }, { cx: half*0.62, cz: 52 },
@@ -108,17 +142,17 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
         const wx = bx + s.ox*Math.cos(ry) - s.oz*Math.sin(ry);
         const wz = bz + s.ox*Math.sin(ry) + s.oz*Math.cos(ry);
         const wh = h * (0.5 + rng()*0.5);
-        walls.push({ x: wx, y: gy + wh/2, z: wz, ry, sx: s.sx, sy: wh, sz: s.sz });
+        walls.push({ x: wx, y: gy + wh/2, z: wz, ry, sx: s.sx, sy: wh, sz: s.sz, color:[0xd6cdb8,0xc9b891,0xaaa99f,0x9c705c,0x6b6056][Math.floor(rng()*5)] });
       }
       // 碎石
       for (let k = 0; k < 5; k++) {
-        rubble.push({ x: bx+(rng()-.5)*w, y: gy+0.2, z: bz+(rng()-.5)*d, rx: rng()*3, ry: rng()*3, s: 0.5+rng()*1.2 });
+        rubble.push({ x: bx+(rng()-.5)*w, y: gy+0.2, z: bz+(rng()-.5)*d, rx: rng()*3, ry: rng()*3, s: 0.5+rng()*1.2, color:[0xb7b0a0,0x9a9182,0x8a6d5b,0x5f574e][Math.floor(rng()*4)] });
       }
     }
   }
-  instanced(p, wallGeo, wallMat, walls);
+  instanced(p, wallGeo, wallMat, walls, true);
   instanced(p, new THREE.DodecahedronGeometry(1,0), rubbleMat, rubble.map(r => ({
-    x:r.x,y:r.y,z:r.z,rx:r.rx,ry:r.ry,sx:r.s,sy:r.s*0.6,sz:r.s
+    x:r.x,y:r.y,z:r.z,rx:r.rx,ry:r.ry,sx:r.s,sy:r.s*0.6,sz:r.s,color:r.color
   })), false);
 
   // ---------- 4. 油罐（圆柱形储油设施） ----------
@@ -129,11 +163,11 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
       tanks.push({ x, y: heightAt(x,z)+2.1, z, s: 0.9+rng()*0.25 });
     }
   }
-  instanced(p, new THREE.CylinderGeometry(3.4,3.4,4.2,16), mat('metal', seed+6, 0x73776f, 0.6), tanks.map(t => ({
+  instanced(p, new THREE.CylinderGeometry(3.4,3.4,4.2,16), mat('metal', seed+6, 0xb2b8ae, 0.8), tanks.map(t => ({
     x:t.x,y:t.y,z:t.z,sx:t.s,sy:t.s,sz:t.s
   })));
   // 罐顶
-  instanced(p, new THREE.CylinderGeometry(3.5,3.5,0.3,16), mat('rust', seed+7, 0x5b544a, 0.45), tanks.map(t => ({
+  instanced(p, new THREE.CylinderGeometry(3.5,3.5,0.3,16), mat('rust', seed+7, 0x8a7d68, 0.4), tanks.map(t => ({
     x:t.x,y:t.y+2.2*t.s,z:t.z,sx:t.s,sy:1,sz:t.s
   })));
 
@@ -144,13 +178,27 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
     if (trenchMudAt(x,z) > 0.5) continue;
     wrecks.push({ x, y: heightAt(x,z)+0.6, z, ry: rng()*6.28, rz: (rng()-.5)*0.35, s: 0.9+rng()*0.3 });
   }
-  instanced(p, new RoundedBoxGeometry(3.6,1.2,5.2,2,0.15), mat('rust', seed+8, 0x453829, 0.55), wrecks.map(w => ({
-    x:w.x,y:w.y,z:w.z,ry:w.ry,rz:w.rz,sx:w.s,sy:w.s,sz:w.s
+  const wreckPalette = [0x77705f, 0x686453, 0x59564b, 0x4d4a42, 0x6d5d4d];
+  instanced(p, new RoundedBoxGeometry(3.6,1.2,5.2,2,0.15), mat('rust', seed+8, 0xb9b3a8, 0.45, 0.82, 0.45), wrecks.map(w => ({
+    x:w.x,y:w.y,z:w.z,ry:w.ry,rz:w.rz,sx:w.s,sy:w.s,sz:w.s,
+    color:wreckPalette[Math.floor(rng()*wreckPalette.length)],
+  })), true);
+  // 两侧履带（深灰，非橙锈色）让残骸在远处也能读出坦克轮廓
+  const trackItems = wrecks.flatMap(w => [-1.55, 1.55].map(off => ({
+    x:w.x + Math.cos(w.ry)*off*w.s, y:w.y-0.28*w.s, z:w.z - Math.sin(w.ry)*off*w.s,
+    ry:w.ry, rz:w.rz, sx:0.72*w.s, sy:0.72*w.s, sz:5.5*w.s, color:0x3f3d38,
   })));
-  // 残骸炮塔（部分掀翻在旁）
-  instanced(p, new RoundedBoxGeometry(2.0,0.9,2.6,2,0.12), mat('rust', seed+15, 0x3d3226, 0.5), wrecks.map((w,i) => ({
-    x:w.x+(i%3===0?3.2:0),y:w.y+0.85,z:w.z,ry:w.ry+0.7,rz:w.rz+(i%3===0?2.6:0),sx:w.s,sy:w.s,sz:w.s
-  })));
+  instanced(p, new RoundedBoxGeometry(1,1,1,1,0.12), mat('metal', seed+16, 0x8f8b82, 0.35, 0.78, 0.4), trackItems, true);
+  // 残骸炮塔（部分掀翻在旁）+ 垂落炮管
+  instanced(p, new RoundedBoxGeometry(2.0,0.9,2.6,2,0.12), mat('rust', seed+15, 0xaaa398, 0.4, 0.84, 0.42), wrecks.map((w,i) => ({
+    x:w.x+(i%3===0?3.2:0),y:w.y+0.85,z:w.z,ry:w.ry+0.7,rz:w.rz+(i%3===0?2.6:0),sx:w.s,sy:w.s,sz:w.s,
+    color:wreckPalette[Math.floor(rng()*wreckPalette.length)],
+  })), true);
+  const barrelGeo = new THREE.CylinderGeometry(0.11, 0.15, 4.6, 8); barrelGeo.rotateX(Math.PI/2);
+  instanced(p, barrelGeo, mat('metal', seed+17, 0x77736a, 0.55, 0.62, 0.55), wrecks.filter((_,i)=>i%3!==0).map(w => ({
+    x:w.x - Math.sin(w.ry+0.7)*2.6*w.s, y:w.y+0.72*w.s, z:w.z - Math.cos(w.ry+0.7)*2.6*w.s,
+    rx:0.10+rng()*0.12, ry:w.ry+0.7, rz:w.rz, sx:w.s, sy:w.s, sz:w.s, color:0x55534c,
+  })), true);
 
   // ---------- 6. 路障（混凝土块 + 木栅栏） ----------
   const barricades: { x:number;y:number;z:number;ry:number;s:number }[] = [];
@@ -160,12 +208,13 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
     if (trenchCoverAt(x,z) > 0.1) continue;
     barricades.push({ x, y: heightAt(x,z)+0.55, z, ry: rng()*6.28, s: 0.8+rng()*0.5 });
   }
-  instanced(p, new RoundedBoxGeometry(1.8,1.1,1.0,1,0.08), mat('concrete', seed+9, 0x7e796b), barricades.map(b => ({
-    x:b.x,y:b.y,z:b.z,ry:b.ry,sx:b.s,sy:b.s,sz:b.s
-  })));
+  instanced(p, new RoundedBoxGeometry(1.8,1.1,1.0,1,0.08), mat('concrete', seed+9, 0xffffff), barricades.map(b => ({
+    x:b.x,y:b.y,z:b.z,ry:b.ry,rz:(rng()-.5)*0.08,sx:b.s,sy:b.s,sz:b.s,
+    color:[0xb5b0a2,0xa49d8d,0x918a7a][Math.floor(rng()*3)],
+  })), true);
 
   // ---------- 7. 高压电线塔（远景纵深感） ----------
-  const towerMat = mat('metal', seed+10, 0x4d534f, 0.65);
+  const towerMat = mat('metal', seed+10, 0x7d8a84, 0.8);
   for (const side of [1,-1]) {
     const zLine = side * (half*0.72);
     for (let x = -half+60; x < half-60; x += 62) {
@@ -194,15 +243,46 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
       }
     }
   }
-  instanced(p, new RoundedBoxGeometry(1.3,0.5,0.8,2,0.2), mat('fabric', seed+11, 0x93855f), sandbags.map(s => ({
+  instanced(p, new RoundedBoxGeometry(1.3,0.5,0.8,2,0.2), mat('fabric', seed+11, 0xbcae7f), sandbags.map(s => ({
     x:s.x,y:s.y,z:s.z,ry:s.ry,sx:s.s,sy:s.s,sz:s.s
   })));
 
-  // ---------- 9. 后方城镇废墟街区（楼体 + 窗洞 + 屋顶 + 碎石） ----------
-  const townWalls: { x:number;y:number;z:number;ry:number;sx:number;sy:number;sz:number }[] = [];
-  const townRoofs: { x:number;y:number;z:number;ry:number;sx:number;sy:number;sz:number }[] = [];
-  const townWins: { x:number;y:number;z:number;ry:number;sx:number;sy:number;sz:number }[] = [];
-  const townRubble: { x:number;y:number;z:number;rx:number;ry:number;s:number }[] = [];
+  // ---------- 9. 后方城镇废墟街区（多色楼体 + 破损轮廓 + 压实街道地面） ----------
+  type TownBox = { x:number;y:number;z:number;rx?:number;ry:number;rz?:number;sx:number;sy:number;sz:number;color:number };
+  const townWalls: TownBox[] = [];
+  const townRoofs: TownBox[] = [];
+  const townPitchedRoofs: TownBox[] = [];
+  const townWins: TownBox[] = [];
+  const townSlabs: TownBox[] = [];
+  const townScorch: TownBox[] = [];
+  const townRubble: { x:number;y:number;z:number;rx:number;ry:number;s:number;color:number }[] = [];
+  const wallPalette = [0xd8d0bd, 0xcdbb92, 0xb8b3a4, 0xa9aaa2, 0x9a6a58, 0xb7a58e, 0x8f8d84];
+  const roofPalette = [0x4c4f52, 0x5d5550, 0x6e4a3e, 0x3f4448, 0x756052];
+  const rubblePalette = [0xb7b0a0, 0x9a9182, 0x8a6d5b, 0x6d6257, 0x4f4a44];
+  const pick = (arr:number[]) => arr[Math.floor(rng()*arr.length)];
+
+  // 城镇地面：分块压实灰土/破损沥青垫层贴合地形，楼间与街道不再露草地
+  const townGround: TownBox[] = [];
+  for (const side of [1,-1]) {
+    for (let gx=-171; gx<=171; gx+=9) {
+      for (let gz=201; gz<=300; gz+=9) {
+        const x=gx+(rng()-.5)*1.2, z=side*(gz+(rng()-.5)*1.2);
+        const gy=heightAt(x,z);
+        const slopeX=(heightAt(x+4,z)-heightAt(x-4,z))/8;
+        const slopeZ=(heightAt(x,z+4)-heightAt(x,z-4))/8;
+        townGround.push({
+          x, y:gy+0.03, z,
+          rx:Math.atan(slopeZ)*0.82, ry:(rng()-.5)*0.025, rz:-Math.atan(slopeX)*0.82,
+          sx:9.7, sy:0.14, sz:9.7,
+          color:pick([0x9b968b,0x8d887d,0xa39c8e,0x7f7b72,0x948b7a]),
+        });
+      }
+    }
+  }
+  const townGroundMat = mat('asphalt', seed+18, 0xffffff, 0, 0.97, 0.22);
+  townGroundMat.polygonOffset = true; townGroundMat.polygonOffsetFactor = -1;
+  instanced(p, new THREE.BoxGeometry(1,1,1), townGroundMat, townGround, false);
+
   for (const side of [1, -1]) {
     for (let bx = -160; bx <= 160; bx += 46) {
       for (let bz = 204; bz <= 286; bz += 42) {
@@ -214,55 +294,124 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
           const w = 8 + rng()*7, d = 8 + rng()*7, h = 6 + rng()*12;
           const ox = (b%2)*17 - 8 + (rng()-.5)*3, oz = Math.floor(b/2)*15 - 7 + (rng()-.5)*3;
           const x = cx + ox, z = cz + oz, gy = heightAt(x, z);
-          const hh = h * (0.5 + rng()*0.5);                       // 残破：高度随机削减
+          const damage = rng();
+          const hh = h * (damage > 0.72 ? 0.42 + rng()*0.28 : 0.62 + rng()*0.38);
           const ry = (rng()-.5)*0.12;
-          townWalls.push({ x, y: gy + hh/2, z, ry, sx: w, sy: hh, sz: d });
-          // 屋顶：完好的楼有檐口，残破的没有
-          if (rng() < 0.55) townRoofs.push({ x, y: gy + hh + 0.25, z, ry, sx: w + 0.7, sy: 0.5, sz: d + 0.7 });
-          // 窗洞：按层按列排在四面墙上
+          const cos = Math.cos(ry), sin = Math.sin(ry);
+          const local = (lx:number, lz:number) => ({ x:x + lx*cos - lz*sin, z:z + lx*sin + lz*cos });
+          const wallColor = damage > 0.86 && rng() < 0.45 ? 0x665c52 : pick(wallPalette);
+          const tiltX = damage > 0.62 ? (rng()-.5)*0.028 : 0;
+          const tiltZ = damage > 0.62 ? (rng()-.5)*0.034 : 0;
+          const stepped = damage > 0.46 && rng() < 0.72;
+          const annexH = hh * (0.42 + rng()*0.28);
+          if (stepped) {
+            // 主体 + 低矮残翼形成缺角/阶梯轮廓，而不是一整块灰盒子
+            const main = local(-w*0.16, 0), annex = local(w*0.33, (rng()-.5)*d*0.12);
+            townWalls.push({ x:main.x, y:gy+hh/2, z:main.z, rx:tiltX, ry, rz:tiltZ, sx:w*0.68, sy:hh, sz:d, color:wallColor });
+            townWalls.push({ x:annex.x, y:gy+annexH/2, z:annex.z, rx:tiltX*0.6, ry, rz:tiltZ+(rng()-.5)*0.025, sx:w*0.37, sy:annexH, sz:d*0.86, color:pick(wallPalette) });
+          } else {
+            townWalls.push({ x, y:gy+hh/2, z, rx:tiltX, ry, rz:tiltZ, sx:w, sy:hh, sz:d, color:wallColor });
+          }
+          // 屋顶：低楼坡屋顶、高楼平屋顶；破损楼只剩局部/倾斜屋面板
+          if (hh < 8.5 && damage < 0.62 && rng() < 0.62) {
+            townPitchedRoofs.push({ x, y:gy+hh+0.95, z, ry, rz:Math.PI/2, sx:2.15, sy:w+0.9, sz:d*0.58, color:pick(roofPalette) });
+          } else if (rng() < 0.78) {
+            const partial = damage > 0.5;
+            const rp = local(partial ? (rng()-.5)*w*0.34 : 0, partial ? (rng()-.5)*d*0.25 : 0);
+            townRoofs.push({
+              x:rp.x, y:gy+hh+0.24, z:rp.z, rx:partial?(rng()-.5)*0.07:0, ry, rz:partial?(rng()-.5)*0.09:0,
+              sx:(w+0.7)*(partial?0.48+rng()*0.34:1), sy:0.48, sz:(d+0.7)*(partial?0.58+rng()*0.3:1),
+              color:pick(roofPalette),
+            });
+          }
+          // 焦黑立面：两块错落薄板叠出不规则烧痕，不做整面纯黑
+          if (damage > 0.48 && rng() < 0.58) {
+            const face = rng() < 0.5 ? 1 : -1;
+            for (let k=0;k<2;k++) {
+              const fp = local((rng()-.5)*w*0.42, face*(d/2+0.07+k*0.025));
+              townScorch.push({
+                x:fp.x, y:gy+hh*(0.34+rng()*0.3), z:fp.z, ry, rz:(rng()-.5)*0.035,
+                sx:w*(0.30+rng()*0.38), sy:hh*(0.34+rng()*0.42), sz:0.13,
+                color:k===0?0x403a34:0x55483c,
+              });
+            }
+          }
+          // 外露楼板与倾斜残墙
+          if (damage > 0.55) {
+            const slabN = 2 + Math.floor(rng()*3);
+            for (let k=0;k<slabN;k++) {
+              const sp = local((rng()-.5)*w*0.55, (rng()<0.5?1:-1)*(d/2+0.55));
+              townSlabs.push({
+                x:sp.x, y:gy+1.6+k*2.7+rng(), z:sp.z, rx:(rng()-.5)*0.13, ry, rz:(rng()-.5)*0.16,
+                sx:w*(0.34+rng()*0.4), sy:0.28, sz:1.5+rng()*1.5, color:pick(rubblePalette),
+              });
+            }
+            if (rng() < 0.55) {
+              const lp = local((rng()<0.5?-1:1)*(w/2+1.1), (rng()-.5)*d*0.5);
+              townSlabs.push({
+                x:lp.x, y:gy+hh*0.24, z:lp.z, ry:ry+(rng()-.5)*0.5, rz:(rng()<0.5?-1:1)*(0.16+rng()*0.2),
+                sx:0.42, sy:hh*0.52, sz:d*0.48, color:wallColor,
+              });
+            }
+          }
+          // 窗洞：深色低反射，少量残存玻璃/木板封窗/破洞浅灰
           const floors = Math.max(1, Math.floor(hh / 3.2));
+          const winColor = () => {
+            const r = rng();
+            return r < 0.68 ? 0x171c1e : r < 0.82 ? 0x293134 : r < 0.93 ? 0x6d5a43 : 0x777d7a;
+          };
           for (let f = 0; f < floors; f++) {
             const wy = gy + 1.9 + f * 3.2;
             if (wy > gy + hh - 1) break;
             const colsX = Math.max(2, Math.floor(w / 3.2));
             for (let c = 0; c < colsX; c++) {
               const lx = (c - (colsX-1)/2) * (w / colsX);
+              if (stepped && lx > w*0.13 && wy > gy + annexH - 0.7) continue;
               for (const face of [1, -1]) {
-                if (rng() < 0.22) continue;
-                townWins.push({
-                  x: x + lx*Math.cos(ry) - face*(d/2+0.02)*Math.sin(ry),
-                  y: wy,
-                  z: z + lx*Math.sin(ry) + face*(d/2+0.02)*Math.cos(ry),
-                  ry, sx: 1.3, sy: 1.5, sz: 0.24,
-                });
+                if (rng() < 0.22 + damage*0.18) continue;
+                const faceD = stepped && lx > w*0.13 ? d*0.43 : d/2;
+                const wp = local(lx, face*(faceD+0.03));
+                townWins.push({ x:wp.x, y:wy, z:wp.z, ry, sx:1.25, sy:1.48, sz:0.22, color:winColor() });
               }
             }
             const colsZ = Math.max(2, Math.floor(d / 3.2));
             for (let c = 0; c < colsZ; c++) {
               const lz = (c - (colsZ-1)/2) * (d / colsZ);
               for (const face of [1, -1]) {
-                if (rng() < 0.22) continue;
-                townWins.push({
-                  x: x + face*(w/2+0.02)*Math.cos(ry) - lz*Math.sin(ry),
-                  y: wy,
-                  z: z + face*(w/2+0.02)*Math.sin(ry) + lz*Math.cos(ry),
-                  ry: ry + Math.PI/2, sx: 1.3, sy: 1.5, sz: 0.24,
-                });
+                if (rng() < 0.22 + damage*0.18) continue;
+                if (stepped && face > 0 && Math.abs(lz) > d*0.43 && wy < gy + annexH) continue;
+                const wp = local(face*(w/2+0.03), lz);
+                townWins.push({ x:wp.x, y:wy, z:wp.z, ry:ry+Math.PI/2, sx:1.25, sy:1.48, sz:0.22, color:winColor() });
               }
             }
           }
-          for (let k = 0; k < 4; k++) {
-            townRubble.push({ x: x+(rng()-.5)*w, y: gy+0.3, z: z+(rng()-.5)*d, rx: rng()*3, ry: rng()*3, s: 0.6+rng()*1.6 });
+          // 楼周与街道瓦砾：沿墙根和外围散布，颜色混杂
+          const rubbleN = 8 + Math.floor(rng()*7);
+          for (let k = 0; k < rubbleN; k++) {
+            const edge = rng();
+            const lx = edge < 0.62 ? (rng()<0.5?-1:1)*(w/2+rng()*2.6) : (rng()-.5)*(w+7);
+            const lz = edge < 0.62 ? (rng()-.5)*(d+4) : (rng()<0.5?-1:1)*(d/2+rng()*3.2);
+            const rp = local(lx, lz);
+            townRubble.push({
+              x:rp.x, y:heightAt(rp.x,rp.z)+0.22, z:rp.z, rx:rng()*3, ry:rng()*3,
+              s:0.35+rng()*1.45, color:pick(rubblePalette),
+            });
           }
         }
       }
     }
   }
-  instanced(p, wallGeo, mat('concrete', seed+12, 0x7c776b), townWalls);
-  instanced(p, wallGeo, mat('concrete', seed+14, 0x514b42), townRoofs);
-  instanced(p, new THREE.BoxGeometry(1,1,1), new THREE.MeshStandardMaterial({ color: 0x10151a, roughness: 0.32, metalness: 0.35, envMapIntensity: 1.25 }), townWins, false);
-  instanced(p, new THREE.DodecahedronGeometry(1,0), mat('concrete', seed+13, 0x5f5a50), townRubble.map(r => ({
-    x:r.x,y:r.y,z:r.z,rx:r.rx,ry:r.ry,sx:r.s,sy:r.s*0.6,sz:r.s
+  instanced(p, wallGeo, mat('concrete', seed+12, 0xffffff), townWalls, true);
+  instanced(p, wallGeo, mat('concrete', seed+14, 0xffffff, 0.05, 0.88, 0.38), townRoofs, true);
+  const pitchedRoofGeo = new THREE.CylinderGeometry(1,1,1,3,1);
+  instanced(p, pitchedRoofGeo, mat('concrete', seed+19, 0xffffff, 0.05, 0.9, 0.34), townPitchedRoofs, true);
+  instanced(p, new THREE.BoxGeometry(1,1,1), new THREE.MeshStandardMaterial({
+    color:0xffffff, roughness:0.18, metalness:0.05, envMapIntensity:0.65,
+  }), townWins, false);
+  instanced(p, wallGeo, mat('concrete', seed+13, 0xffffff), townSlabs, true);
+  instanced(p, new THREE.BoxGeometry(1,1,1), mat('dirt', seed+15, 0xffffff, 0, 1, 0.14), townScorch, false);
+  instanced(p, new THREE.DodecahedronGeometry(1,0), mat('concrete', seed+16, 0xffffff), townRubble.map(r => ({
+    x:r.x,y:r.y,z:r.z,rx:r.rx,ry:r.ry,sx:r.s,sy:r.s*0.55,sz:r.s,color:r.color
   })), false);
 
   // ---------- 10. 西河桥梁（东西桥路 z=0 跨河地标） ----------
@@ -272,12 +421,12 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
     const cx = riverX(0);
     const bankY = Math.max(heightAt(cx-40,0), heightAt(cx+40,0));
     const deckY = bankY + 0.45;
-    const deckMat = mat('concrete', seed+20, 0x6f6d64);
-    const steelMat = mat('metal', seed+21, 0x4c554e, 0.7);
+    const deckMat = mat('concrete', seed+20, 0x9d9b8f);
+    const steelMat = mat('metal', seed+21, 0x74848c, 0.85);
     const bridge = new THREE.Group();
     const deck = new THREE.Mesh(new THREE.BoxGeometry(76, 1.1, 11), deckMat);
     deck.position.set(cx, deckY, 0); deck.receiveShadow = true; bridge.add(deck);
-    const asphalt = new THREE.Mesh(new THREE.BoxGeometry(76, 0.18, 8.6), mat('asphalt', seed+22, 0x3c3f42));
+    const asphalt = new THREE.Mesh(new THREE.BoxGeometry(76, 0.18, 8.6), mat('asphalt', seed+22, 0x5a5e63));
     asphalt.position.set(cx, deckY+0.62, 0); asphalt.receiveShadow = true; bridge.add(asphalt);
     // 桥墩（双柱+横梁）与桥台
     for (const px of [cx-20, cx, cx+20]) {
@@ -304,13 +453,13 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
       rail.position.set(cx, ry, side); bridge.add(rail);
     }
     // 桥面中线虚线 + 一辆烧毁卡车残骸堵在桥东头
-    const dashMat = new THREE.MeshStandardMaterial({ color:0x9c8f68, roughness:0.95 });
+    const dashMat = new THREE.MeshStandardMaterial({ color:0xe8dcae, roughness:0.8, envMapIntensity:0.5 });
     const dashes:{x:number;y:number;z:number;sx:number;sy:number;sz:number}[]=[];
     for (let dx=-34; dx<=34; dx+=7) dashes.push({x:cx+dx,y:deckY+0.74,z:0,sx:2.6,sy:0.05,sz:0.32});
     instanced(bridge, new THREE.BoxGeometry(1,1,1), dashMat, dashes, false);
     // 两端引道斜坡：桥面与路面平顺衔接
     for (const dir of [-1,1]) {
-      const ramp = new THREE.Mesh(new THREE.BoxGeometry(20, 0.5, 9.4), mat('asphalt', seed+41, 0x43464a));
+      const ramp = new THREE.Mesh(new THREE.BoxGeometry(20, 0.5, 9.4), mat('asphalt', seed+41, 0x60646a));
       ramp.position.set(cx + dir*47, bankY + 0.55, 0);
       ramp.rotation.z = -dir * 0.045;
       ramp.receiveShadow = true;
@@ -321,23 +470,23 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
 
   // ---------- 11. 东部农舍 + 干草垛 + 谷仓 ----------
   {
-    const farmWall = mat('concrete', seed+23, 0x8a7f6c);
-    const roofMat = mat('rust', seed+24, 0x5d4632, 0.3);
-    const houses:{x:number;y:number;z:number;ry:number;sx:number;sy:number;sz:number}[]=[];
-    const roofs:{x:number;y:number;z:number;ry:number;rz:number;sx:number;sy:number;sz:number}[]=[];
+    const farmWall = mat('concrete', seed+23, 0xffffff);
+    const roofMat = mat('concrete', seed+24, 0xffffff, 0.05, 0.9, 0.34);
+    const houses:{x:number;y:number;z:number;ry:number;sx:number;sy:number;sz:number;color:number}[]=[];
+    const roofs:{x:number;y:number;z:number;ry:number;rz:number;sx:number;sy:number;sz:number;color:number}[]=[];
     const spots:[number,number][]=[[196,120],[228,-96],[176,-168],[238,168],[206,52],[244,-170],[168,196]];
     for (const [hx,hz] of spots) {
       const gy=heightAt(hx,hz), ry=(rng()-0.5)*0.5;
       const w=9+rng()*4,d=7+rng()*3,h=4.2+rng()*1.4;
-      houses.push({x:hx,y:gy+h/2,z:hz,ry,sx:w,sy:h,sz:d});
+      houses.push({x:hx,y:gy+h/2,z:hz,ry,sx:w,sy:h,sz:d,color:[0xd8d0bd,0xcdbb92,0xb7a58e,0x9a6a58][Math.floor(rng()*4)]});
       // 三棱柱屋顶（圆柱 3 段旋转）
-      roofs.push({x:hx,y:gy+h+1.15,z:hz,ry,rz:Math.PI/2,sx:2.6,sy:w+1.2,sz:d*0.62});
+      roofs.push({x:hx,y:gy+h+1.15,z:hz,ry,rz:Math.PI/2,sx:2.6,sy:w+1.2,sz:d*0.62,color:[0x5d5550,0x6e4a3e,0x4c4f52,0x756052][Math.floor(rng()*4)]});
       // 附属小棚
-      houses.push({x:hx+w*0.75,y:gy+1.4,z:hz+d*0.4,ry,sx:4.5,sy:2.8,sz:4});
+      houses.push({x:hx+w*0.75,y:gy+1.4,z:hz+d*0.4,ry,sx:4.5,sy:2.8,sz:4,color:[0xb8b3a4,0xa9aaa2,0xc9b891][Math.floor(rng()*3)]});
     }
-    instanced(p, wallGeo, farmWall, houses);
+    instanced(p, wallGeo, farmWall, houses, true);
     const roofGeo=new THREE.CylinderGeometry(1,1,1,3,1);
-    instanced(p, roofGeo, roofMat, roofs.map(r=>({x:r.x,y:r.y,z:r.z,ry:r.ry,rz:r.rz,sx:r.sx,sy:r.sy,sz:r.sz})));
+    instanced(p, roofGeo, roofMat, roofs.map(r=>({x:r.x,y:r.y,z:r.z,ry:r.ry,rz:r.rz,sx:r.sx,sy:r.sy,sz:r.sz,color:r.color})), true);
     // 干草垛（圆柱横卧）散布麦田
     const bales:{x:number;y:number;z:number;ry:number;s:number}[]=[];
     for (let i=0;i<70;i++){
@@ -345,17 +494,17 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
       bales.push({x,y:heightAt(x,z)+0.95,z,ry:rng()*6.28,s:0.85+rng()*0.5});
     }
     const baleGeo=new THREE.CylinderGeometry(1.05,1.05,1.5,12); baleGeo.rotateZ(Math.PI/2);
-    instanced(p, baleGeo, mat('fabric', seed+25, 0xa68d54), bales.map(b=>({x:b.x,y:b.y,z:b.z,ry:b.ry,sx:b.s,sy:b.s,sz:b.s})));
+    instanced(p, baleGeo, mat('fabric', seed+25, 0xd0b26c), bales.map(b=>({x:b.x,y:b.y,z:b.z,ry:b.ry,sx:b.s,sy:b.s,sz:b.s})));
     // 谷仓筒仓
     const silos:{x:number;y:number;z:number;s:number}[]=[];
     for (const [hx,hz] of spots.slice(0,4)) silos.push({x:hx+9,y:heightAt(hx+9,hz-6)+5.5,z:hz-6,s:1});
-    instanced(p, new THREE.CylinderGeometry(2.4,2.4,11,14), mat('metal', seed+26, 0x7b7f78, 0.55),
+    instanced(p, new THREE.CylinderGeometry(2.4,2.4,11,14), mat('metal', seed+26, 0xc0c6bc, 0.8),
       silos.map(t=>({x:t.x,y:t.y,z:t.z,sx:t.s,sy:t.s,sz:t.s})));
   }
 
   // ---------- 12. 双后方补给区（帐篷/集装箱/油罐/板条箱） ----------
   {
-    const contColors=[0x5c6650,0x6b5a44,0x4e5d66,0x74604a];
+    const contColors=[0x4f7a4a,0xb06a35,0x3f6f96,0xa8433c]; // 集装箱四色：绿/橙/蓝/红
     for (const side of [1,-1]) {
       const cx=118, cz=side*262;
       // 帐篷（三棱柱）
@@ -365,7 +514,7 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
         tents.push({x,y:heightAt(x,z)+1.7,z,ry:(rng()-0.5)*0.4,sx:2.9,sy:8.5,sz:3.4});
       }
       const tentGeo=new THREE.CylinderGeometry(1,1,1,3,1);
-      instanced(p, tentGeo, mat('fabric', seed+27, 0x5e6650), tents.map(t=>({x:t.x,y:t.y,z:t.z,ry:t.ry,rz:Math.PI/2,sx:t.sx,sy:t.sy,sz:t.sz})));
+      instanced(p, tentGeo, mat('fabric', seed+27, 0xd6c49a), tents.map(t=>({x:t.x,y:t.y,z:t.z,ry:t.ry,rz:Math.PI/2,sx:t.sx,sy:t.sy,sz:t.sz})));
       // 集装箱堆叠
       contColors.forEach((cc,ci)=>{
         const boxes:{x:number;y:number;z:number;ry:number;sx:number;sy:number;sz:number}[]=[];
@@ -375,19 +524,19 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
           boxes.push({x,y:heightAt(x,z)+1.35,z,ry:0.06*(rng()-0.5),sx:12,sy:2.7,sz:2.6});
           if (rng()<0.5) boxes.push({x,y:heightAt(x,z)+4.05,z,ry:0.1*(rng()-0.5),sx:12,sy:2.7,sz:2.6});
         }
-        if (boxes.length) instanced(p, new RoundedBoxGeometry(1,1,1,1,0.03), mat('metal', seed+28+ci, cc, 0.5), boxes);
+        if (boxes.length) instanced(p, new RoundedBoxGeometry(1,1,1,1,0.03), mat('metal', seed+28+ci, cc, 0.3, 0.5, 1.05), boxes);
       });
       // 油罐组 + 板条箱
       const ot:{x:number;y:number;z:number;s:number}[]=[];
       for (let i=0;i<4;i++){ const x=cx-34+i*10.5, z=cz+side*10; ot.push({x,y:heightAt(x,z)+2.0,z,s:0.95}); }
-      instanced(p, new THREE.CylinderGeometry(3.2,3.2,4.0,16), mat('metal', seed+32, 0x6d7268, 0.6),
+      instanced(p, new THREE.CylinderGeometry(3.2,3.2,4.0,16), mat('metal', seed+32, 0xaab2a4, 0.8),
         ot.map(t=>({x:t.x,y:t.y,z:t.z,sx:t.s,sy:t.s,sz:t.s})));
       const crates:{x:number;y:number;z:number;ry:number;s:number}[]=[];
       for (let i=0;i<36;i++){
         const x=cx+(rng()-0.5)*64, z=cz-side*rng()*26;
         crates.push({x,y:heightAt(x,z)+0.55,z,ry:rng()*6.28,s:0.8+rng()*0.9});
       }
-      instanced(p, new RoundedBoxGeometry(1.3,1.1,1.3,1,0.04), mat('fabric', seed+33, 0x77694e),
+      instanced(p, new RoundedBoxGeometry(1.3,1.1,1.3,1,0.04), mat('fabric', seed+33, 0xa68a5e),
         crates.map(c=>({x:c.x,y:c.y,z:c.z,ry:c.ry,sx:c.s,sy:c.s,sz:c.s})));
     }
   }
@@ -403,10 +552,13 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
       if (Math.abs(x-riverX)<24) continue;
       cars.push({x,y:heightAt(x,z)+0.55,z,ry:Math.atan2(L[2]-L[0],L[3]-L[1])+(rng()-0.5)*0.9,rz:(rng()-0.5)*0.22,s:0.9+rng()*0.35});
     }
-    instanced(p, new RoundedBoxGeometry(1.9,0.85,4.4,2,0.14), mat('rust', seed+34, 0x3a3128, 0.45),
-      cars.map(c=>({x:c.x,y:c.y,z:c.z,ry:c.ry,rz:c.rz,sx:c.s,sy:c.s,sz:c.s})));
-    instanced(p, new RoundedBoxGeometry(1.7,0.75,2.2,2,0.12), mat('rust', seed+35, 0x2f2820, 0.4),
-      cars.map(c=>({x:c.x,y:c.y+0.72*c.s,z:c.z,ry:c.ry,rz:c.rz,sx:c.s,sy:c.s,sz:c.s})));
+    const carPalette=[0x5c574d,0x4d4a44,0x65594c,0x3f3d39,0x71665a];
+    instanced(p, new RoundedBoxGeometry(1.9,0.85,4.4,2,0.14), mat('rust', seed+34, 0xb5afa4, 0.35, 0.86, 0.4),
+      cars.map(c=>({x:c.x,y:c.y,z:c.z,ry:c.ry,rz:c.rz,sx:c.s,sy:c.s,sz:c.s,
+        color:carPalette[Math.floor(rng()*carPalette.length)]})), true);
+    instanced(p, new RoundedBoxGeometry(1.7,0.75,2.2,2,0.12), mat('rust', seed+35, 0xa8a296, 0.3, 0.88, 0.38),
+      cars.map(c=>({x:c.x,y:c.y+0.72*c.s,z:c.z,ry:c.ry,rz:c.rz,sx:c.s,sy:c.s,sz:c.s,
+        color:carPalette[Math.floor(rng()*carPalette.length)]})), true);
   }
 
   // ---------- 14. 电线杆 + 路牌（沿主干道/桥路） ----------
@@ -425,17 +577,78 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
         arms.push({x,y:gy+8.2,z,ry:ang});
       }
     }
-    instanced(p, new THREE.CylinderGeometry(0.14,0.2,8.8,7), mat('dirt', seed+36, 0x453723), poles);
-    instanced(p, new THREE.BoxGeometry(3.4,0.22,0.22), mat('dirt', seed+37, 0x4d3f2a),
+    instanced(p, new THREE.CylinderGeometry(0.14,0.2,8.8,7), mat('dirt', seed+36, 0x6e5838), poles);
+    instanced(p, new THREE.BoxGeometry(3.4,0.22,0.22), mat('dirt', seed+37, 0x7a6240),
       arms.map(a=>({x:a.x,y:a.y,z:a.z,ry:a.ry+Math.PI/2})));
     // 路牌（路口）
     const signs:{x:number;y:number;z:number;ry:number}[]=[];
     for (const [x,z,ry] of [[42,8,0.4],[30,-8,2.8],[146,8,0.2],[-122,8,-0.3],[42,234,0.5],[42,-234,2.6]] as [number,number,number][])
       signs.push({x,y:heightAt(x,z)+1.7,z,ry});
-    instanced(p, new THREE.BoxGeometry(2.2,1.1,0.1), mat('metal', seed+38, 0x51606a, 0.5),
+    instanced(p, new THREE.BoxGeometry(2.2,1.1,0.1), mat('metal', seed+38, 0x4a7a9c, 0.35, 0.45, 1.1),
       signs.map(s2=>({x:s2.x,y:s2.y,z:s2.z,ry:s2.ry})));
-    instanced(p, new THREE.CylinderGeometry(0.07,0.07,3.2,6), mat('metal', seed+39, 0x555a55, 0.6),
+    instanced(p, new THREE.CylinderGeometry(0.07,0.07,3.2,6), mat('metal', seed+39, 0x8a928a, 0.8),
       signs.map(s2=>({x:s2.x,y:s2.y-1.5,z:s2.z,ry:s2.ry})));
+  }
+
+
+  // ---------- 15. 水洼/湿泥反射贴片（少量、深蓝灰、只在路旁与低洼） ----------
+  {
+    const puddles:{x:number;y:number;z:number;ry:number;sx:number;sy:number}[]=[];
+    const riverXAt = (z:number) => -188 + Math.sin((z/640+0.5)*5.2)*20 + Math.sin(z*0.011)*7;
+    for (let i=0;i<30;i++){
+      let x=0, z=0;
+      const kind = rng();
+      if (kind < 0.72) {
+        // 路旁排水低处：偏离车道中心 6.5~11m，不在焦土中央随机撒亮椭圆
+        const lane = Math.floor(rng()*5);
+        const off = (rng()<0.5?-1:1)*(6.5+rng()*4.5);
+        if (lane < 3) { x=[36,152,-128][lane]+off; z=(rng()-0.5)*half*1.72; }
+        else { z=(lane===3?0:(rng()<0.5?-240:240))+off; x=(rng()-0.5)*half*1.55; }
+      } else {
+        // 河岸/沼泽低洼：贴近河道外侧湿地
+        z=(rng()-0.5)*half*1.75;
+        x=riverXAt(z)+(rng()<0.5?-1:1)*(25+rng()*24);
+      }
+      if (Math.abs(x-riverXAt(z))<22 || trenchMudAt(x,z)>0.5) continue;
+      const y=heightAt(x,z);
+      const surround=(heightAt(x-8,z)+heightAt(x+8,z)+heightAt(x,z-8)+heightAt(x,z+8))/4;
+      if (surround-y < -0.55) continue; // 明显高处不积水
+      puddles.push({x, y:y+0.055, z, ry:rng()*6.28,
+        sx:1.15+rng()*1.75, sy:0.65+rng()*1.0});
+    }
+    const puddleGeo = new THREE.CircleGeometry(1, 18); puddleGeo.rotateX(-Math.PI/2);
+    const puddleMat = new THREE.MeshStandardMaterial({
+      color: 0x27363d, roughness: 0.11, metalness: 0.0, envMapIntensity: 0.82,
+      transparent: true, opacity: 0.78, polygonOffset: true, polygonOffsetFactor: -1,
+    });
+    instanced(p, puddleGeo, puddleMat,
+      puddles.map(q=>({x:q.x,y:q.y,z:q.z,ry:q.ry,sx:q.sx,sy:1,sz:q.sy})), false);
+  }
+
+  // ---------- 16. 接触 AO + 建筑墙根暗带（落地感） ----------
+  {
+    const aoItems:{x:number;y:number;z:number;rx:number;ry:number;sx:number;sy:number;sz:number}[]=[];
+    const pushAo=(x:number,gy:number,z:number,w:number,d:number,ry=0)=>
+      aoItems.push({x,y:gy+0.06,z,rx:-Math.PI/2,ry,sx:w*1.25,sy:d*1.25,sz:1});
+    for (const w of townWalls) pushAo(w.x, w.y-w.sy/2, w.z, w.sx, w.sz, w.ry);
+    for (const w of walls) pushAo(w.x, w.y-w.sy/2, w.z, Math.max(w.sx,w.sz), Math.max(w.sx,w.sz)*0.7, w.ry);
+    for (const tk of tanks) pushAo(tk.x, tk.y-2.1*tk.s, tk.z, 8.5*tk.s, 8.5*tk.s);
+    for (const wr of wrecks) pushAo(wr.x, wr.y-0.6, wr.z, 5.6*wr.s, 7.4*wr.s, wr.ry);
+    for (const b of barricades) pushAo(b.x, b.y-0.55, b.z, 2.8*b.s, 2.0*b.s, b.ry);
+    for (const d of dragon) pushAo(d.x, d.y-0.7, d.z, 2.4*d.s, 2.4*d.s);
+    const aoMat = new THREE.MeshBasicMaterial({
+      map: aoTexture(), transparent: true, opacity: 0.4, depthWrite: false,
+      polygonOffset: true, polygonOffsetFactor: -2,
+    });
+    const aoMesh = instanced(p, new THREE.PlaneGeometry(1,1), aoMat, aoItems, false);
+    aoMesh.receiveShadow = false; aoMesh.renderOrder = 1;
+    const bandMat = new THREE.MeshStandardMaterial({
+      color: 0x4c463c, roughness: 0.95, metalness: 0, envMapIntensity: 0.35,
+      transparent: true, opacity: 0.5, depthWrite: false,
+    });
+    instanced(p, new THREE.BoxGeometry(1,1,1), bandMat, townWalls.map(w=>({
+      x:w.x, y:w.y-w.sy/2+0.4, z:w.z, ry:w.ry, sx:w.sx+0.16, sy:0.8, sz:w.sz+0.16,
+    })), false);
   }
 
 

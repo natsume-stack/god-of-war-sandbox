@@ -112,8 +112,11 @@ export function buildTrenchVisuals(group: THREE.Group, heightAt: (x:number,z:num
 
   // --- 沙袋胸墙与背墙 ---
   const bagGeo = new RoundedBoxGeometry(1.25, 0.52, 0.78, 2, 0.22);
-  const bagMat = pbrMaterial('fabric', { seed: seed + 12, repeat: 1, color: 0x8e8060, roughness: 0.98 });
-  const bagMatAlt = pbrMaterial('camoDesert', { seed: seed + 18, repeat: 1, color: 0x847a5c, roughness: 0.98 });
+  // 沙袋帆布：米色提亮，织物 env 0.4（上午阳光下不再发灰）
+  const bagMat = pbrMaterial('fabric', { seed: seed + 12, repeat: 1, color: 0xbcae7f, roughness: 0.92 });
+  bagMat.envMapIntensity = 0.4; bagMat.aoMapIntensity = 0.75;
+  const bagMatAlt = pbrMaterial('camoDesert', { seed: seed + 18, repeat: 1, color: 0xaa9a6e, roughness: 0.92 });
+  bagMatAlt.envMapIntensity = 0.4; bagMatAlt.aoMapIntensity = 0.75;
   const bagPositions: { x:number;y:number;z:number;rx:number;ry:number;s:number;alt:boolean }[] = [];
 
   const step = 2.3;
@@ -176,7 +179,7 @@ export function buildTrenchVisuals(group: THREE.Group, heightAt: (x:number,z:num
   group.add(bagA, bagB);
 
   // --- 铁丝网（无人区蛇腹 coil） ---
-  const wireMat = new THREE.MeshStandardMaterial({ color: 0x59584e, roughness: 0.45, metalness: 0.8, envMapIntensity: 1.0 });
+  const wireMat = new THREE.MeshStandardMaterial({ color: 0x9a9d92, roughness: 0.38, metalness: 0.85, envMapIntensity: 1.35 }); // 铁丝裸金属，阳光下闪光
   const coilGeo = new THREE.TorusGeometry(1.15, 0.055, 5, 18);
   // 铁丝网带：无人区四道蛇腹网线（z=±72/±86），道路处留缺口
   const coilSpots: [number, number][] = [];
@@ -208,7 +211,8 @@ export function buildTrenchVisuals(group: THREE.Group, heightAt: (x:number,z:num
 
   // --- 木桩（铁丝网支撑） ---
   const stakeGeo = new THREE.CylinderGeometry(0.09, 0.12, 1.5, 6);
-  const stakeMat = pbrMaterial('dirt', { seed: seed + 31, repeat: 1, color: 0x4b3c2a, roughness: 1 });
+  const stakeMat = pbrMaterial('dirt', { seed: seed + 31, repeat: 1, color: 0x7a6240, roughness: 0.9 });
+  stakeMat.envMapIntensity = 0.4; stakeMat.aoMapIntensity = 0.75;
   const stakes = new THREE.InstancedMesh(stakeGeo, stakeMat, COILS * 2);
   let si = 0;
   for (let i = 0; i < COILS; i++) {
@@ -229,7 +233,9 @@ export function buildTrenchVisuals(group: THREE.Group, heightAt: (x:number,z:num
 
   // --- 壕底木板步道（暗色，沿前沿壕稀疏铺设） ---
   const plankGeo = new THREE.BoxGeometry(2.0, 0.09, lineWidth());
-  const plankMat = pbrMaterial('dirt', { seed: seed + 44, repeat: 1, color: 0x3f3120, roughness: 1 });
+  // 壕底木板：湿木微光泽（roughness 0.72 / env 0.6），与积水呼应
+  const plankMat = pbrMaterial('dirt', { seed: seed + 44, repeat: 1, color: 0x6e5638, roughness: 0.72 });
+  plankMat.envMapIntensity = 0.6; plankMat.aoMapIntensity = 0.75;
   const planks: number[] = [];
   function lineWidth() { return 2.2; }
   for (const line of TRENCH_LINES) {
@@ -252,4 +258,34 @@ export function buildTrenchVisuals(group: THREE.Group, heightAt: (x:number,z:num
   plankMesh.count = pi;
   plankMesh.instanceMatrix.needsUpdate = true;
   group.add(plankMesh);
+
+  // --- 壕底积水（映蓝天的高反射小水洼，env 1.8 / roughness 0.05） ---
+  {
+    const spots: { x: number; y: number; z: number; ry: number; s: number }[] = [];
+    for (const line of TRENCH_LINES) {
+      for (let x = -288; x <= 288; x += 13) {
+        if (rng() < 0.45) continue;
+        const px = x + (rng() - 0.5) * 6;
+        const pz = lineZ(line, px) + (rng() - 0.5) * 1.6;
+        spots.push({ x: px, y: heightAt(px, pz) + 0.09, z: pz, ry: rng() * 6.28, s: 0.8 + rng() * 0.9 });
+      }
+    }
+    const geo = new THREE.CircleGeometry(1, 16); geo.rotateX(-Math.PI / 2);
+    const mat = new THREE.MeshStandardMaterial({
+      color: 0x2e5f7d, roughness: 0.05, metalness: 0, envMapIntensity: 1.8,
+      transparent: true, opacity: 0.9, polygonOffset: true, polygonOffsetFactor: -1,
+    });
+    const mesh = new THREE.InstancedMesh(geo, mat, spots.length);
+    spots.forEach((s, i) => {
+      dummy.position.set(s.x, s.y, s.z);
+      dummy.rotation.set(0, s.ry, 0);
+      dummy.scale.set(2.4 * s.s, 1, 1.15 * s.s);
+      dummy.updateMatrix();
+      mesh.setMatrixAt(i, dummy.matrix);
+    });
+    mesh.count = spots.length;
+    mesh.instanceMatrix.needsUpdate = true;
+    mesh.receiveShadow = true;
+    group.add(mesh);
+  }
 }

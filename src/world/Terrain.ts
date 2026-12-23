@@ -1,6 +1,6 @@
-// 战场环境（重写）：东欧平原黄昏攻坚战
+// 战场环境（重写）：东欧平原上午攻坚战（能见度优先，通透阳光）
 // 分区地标：西侧河流+桥梁 / 中央焦土无人区 / 东部麦田农舍 / 双后方城镇废墟与补给区 /
-// 针叶林带 / 外围山脊。低太阳长影、冷灰蓝阴影 + 暖金高光、远景雾霾、云影扫过战场。
+// 针叶林带 / 外围山脊。上午太阳长影、蓝天白云、远景轻雾、云影仅轻微呼吸。
 import * as THREE from 'three';
 import { fbm, ridgedNoise, makeRng } from './noise';
 import { getPBR, pbrMaterial } from './Textures';
@@ -52,6 +52,15 @@ export function roadDistance(x: number, z: number): number {
   return d;
 }
 
+/** 麦田田埂/土路：田块之间的窄土带，供 splat、tint 与麦秆撒布共同使用。 */
+function fieldLaneAt(x: number, z: number): number {
+  if (x < 92 || x > 258 || Math.abs(z) < 38 || Math.abs(z) > 228) return 0;
+  let d = Infinity;
+  for (const lx of [126, 178, 216]) d = Math.min(d, Math.abs(x - lx));
+  for (const lz of [-170, -114, -58, 58, 114, 170]) d = Math.min(d, Math.abs(z - lz));
+  return 1 - sstep(1.15, 3.1, d);
+}
+
 
 // ===== 地貌分区（Biome）=====
 // 战场不是一整块草地：中央焦土无人区、两侧农田、沿河沼泽、后方城镇废墟、最外侧山地与森林。
@@ -71,21 +80,22 @@ export function biomeAt(x: number, z: number, seed: number): BiomeWeights {
   const n2 = fbm(x / 90 + 3, z / 90 + 7, seed + 83, 3);
   const dRiver = Math.abs(x - riverCenterX(z));
 
+  // 所有分区边界均使用 >=40m 的 smoothstep 过渡带，避免顶点 tint 形成硬横线/条带。
   // 中央焦土无人区（东西向带状，桥路穿过）
-  const scorched = (1 - sstep(42, 78, az + (n2 - 0.5) * 26)) * (1 - sstep(235, 285, ax));
+  const scorched = (1 - sstep(34, 84, az + (n2 - 0.5) * 26)) * (1 - sstep(224, 286, ax));
   // 双后方城镇废墟（南北两端，|x|<175）
-  const urban = sstep(198, 230, az + (n1 - 0.5) * 30) * (1 - sstep(160, 205, ax));
+  const urban = sstep(188, 240, az + (n1 - 0.5) * 30) * (1 - sstep(148, 206, ax));
   // 外围山地：东缘山脊 + 西岸河对岸高地 + 四角
   const highland = Math.max(
-    sstep(248, 300, x + (n1 - 0.5) * 36),
-    sstep(252, 305, -x + (n1 - 0.5) * 36) * 0.85,
-    sstep(272, 315, az) * sstep(190, 260, ax),
+    sstep(232, 302, x + (n1 - 0.5) * 36),
+    sstep(238, 306, -x + (n1 - 0.5) * 36) * 0.85,
+    sstep(258, 320, az) * sstep(178, 258, ax),
   );
   // 东部麦田（x>105，南北两片，中央焦土带断开）
-  const field = sstep(102, 138, x) * (1 - sstep(228, 262, x)) *
-    (1 - sstep(196, 228, az)) * sstep(34, 62, az + (n2 - 0.5) * 18) * (1 - highland);
+  const field = sstep(90, 142, x) * (1 - sstep(216, 270, x)) *
+    (1 - sstep(186, 240, az)) * sstep(24, 76, az + (n2 - 0.5) * 18) * (1 - highland);
   // 沿河沼泽/湿地（西侧河两岸）
-  const marsh = (1 - sstep(20, 52, dRiver)) * (1 - scorched * 0.4);
+  const marsh = (1 - sstep(18, 66, dRiver)) * (1 - scorched * 0.4);
   // 其余为针叶林/草原
   const forest = THREE.MathUtils.clamp(1 - scorched - urban - highland - field - marsh, 0, 1);
   return { field, forest, marsh, scorched, urban, highland };
@@ -159,44 +169,53 @@ function makeHeightFn(seed: number): (x: number, z: number) => number {
   };
 }
 
-// 计算地表混合权重：草地/泥土/岩石/沙地
+// 计算地表混合权重：草地/泥土/岩石/沙地。
+// 全部采用连续混合而非阈值分支，避免分区交界出现硬线；道路与河岸保留可辨识核心。
 function splatAt(x: number, z: number, y: number, heightAt: (x:number,z:number)=>number, seed: number): [number,number,number,number] {
   const nx = x / FIELD_SIZE + 0.5, nz = z / FIELD_SIZE + 0.5;
   const slope = Math.abs(heightAt(x+1,z)-y) + Math.abs(heightAt(x,z+1)-y);
-  const patch = fbm(nx*9, nz*9, seed+55, 2);
-  const fine = fbm(nx*28, nz*28, seed+91, 2);
+  const patch = fbm(nx*6.5, nz*6.5, seed+55, 2);
+  const fine = fbm(nx*18, nz*18, seed+91, 2);
   const dRiver = Math.abs(x - riverCenterX(z));
   const dRoad = roadDistance(x, z);
   const trMud = trenchMudAt(x, z);
   const bm = biomeAt(x, z, seed);
+  const lane = fieldLaneAt(x, z) * bm.field;
 
-  let grass = 1, dirt = 0, rock = 0, sand = 0;
-  if (trMud > 0.05) { dirt = Math.min(0.95, trMud); grass = 1-dirt; }
-  else if (dRiver < 15) { // 河岸湿泥→沙滩过渡
-    sand = 0.85 * (1 - sstep(9, 15, dRiver)) + 0.15;
-    dirt = 0.55 * sstep(8, 15, dRiver);
-    grass = Math.max(0, 1 - sand - dirt);
-  }
-  else if (dRoad < 5.2) { // 路面压实土 + 路肩碎石
-    dirt = 0.94 * (1 - sstep(3.4, 5.2, dRoad)) + 0.25;
-    rock = 0.3 * sstep(3.2, 4.6, dRoad) * (1 - sstep(4.6, 5.2, dRoad));
-    grass = Math.max(0, 1 - dirt - rock);
-  }
-  else if (bm.scorched > 0.45) { // 焦土：裸土为主，草皮残存斑块
-    dirt = Math.min(0.92, 0.55 + bm.scorched * 0.45 + (patch - 0.5) * 0.3);
-    grass = 1 - dirt;
-  }
-  else if (bm.field > 0.45) { // 麦田基底：耕作土（田垄方向感在 tint 里叠加）
-    dirt = 0.42 + (patch - 0.5) * 0.2;
-    grass = 1 - dirt;
-  }
-  else if (bm.urban > 0.45) { dirt = 0.5; rock = 0.32; grass = 0.18; }
-  else if (slope > 0.75 || y > 9) { rock = Math.min(1, 0.5 + slope*0.45 + (y > 14 ? 0.25 : 0)); grass = 1-rock; }
-  else if (patch > 0.56) { dirt = Math.min(0.85, (patch-0.5)*2.2); grass = 1-dirt; }
-  // 加入细微变化
-  grass = THREE.MathUtils.clamp(grass + (fine-0.5)*0.15, 0, 1);
-  const sum = grass+dirt+rock+sand;
-  return [grass/sum, dirt/sum, rock/sum, sand/sum];
+  // [grass, dirt, rock, sand]，逐层向目标材质平滑混合
+  const w = [1, 0, 0, 0];
+  const blendTo = (target: [number,number,number,number], k: number) => {
+    const a = THREE.MathUtils.clamp(k, 0, 1);
+    for (let i = 0; i < 4; i++) w[i] += (target[i] - w[i]) * a;
+  };
+
+  // 草原裸土斑块与坡面岩石：宽过渡、低对比
+  blendTo([0.38, 0.62, 0, 0], sstep(0.54, 0.76, patch) * 0.58);
+  const rockK = Math.max(sstep(0.55, 1.2, slope) * 0.85, sstep(8, 17, y) * 0.42, bm.highland * 0.38);
+  blendTo([0.24, 0.14, 0.62, 0], rockK);
+  // 分区基底：权重本身已是 >=40m smoothstep，这里不再二次阈值化
+  blendTo([0.62, 0.38, 0, 0], bm.marsh * 0.78);
+  blendTo([0.28, 0.72, 0, 0], bm.field * 0.92);          // 麦田枯黄耕作土基底（片元叠金色）
+  blendTo([0.10, 0.90, 0, 0], lane * 0.9);               // 田埂土路
+  blendTo([0.18, 0.50, 0.32, 0], bm.urban * 0.92);
+  const scorchEdge = THREE.MathUtils.clamp(4 * bm.scorched * (1 - bm.scorched), 0, 1);
+  blendTo([0.46, 0.54, 0, 0], scorchEdge * 0.5);        // 焦土外缘枯草中间带
+  blendTo([0.10, 0.90, 0, 0], bm.scorched * (0.72 + patch * 0.2)); // 焦土裸土，残存草皮斑块
+  // 河岸：外侧湿泥草甸 -> 内侧湿沙，24m 宽平滑过渡
+  const bank = 1 - sstep(10, 26, dRiver);
+  const shoreSand = 1 - sstep(7, 17, dRiver);
+  blendTo([0.16, 0.34, 0, 0.50], bank * 0.88);
+  blendTo([0.03, 0.22, 0, 0.75], shoreSand * 0.9);
+  // 道路：路肩碎石带 + 压实土核心。核心足够明确，边缘仍平滑。
+  const shoulder = sstep(7.0, 3.4, dRoad) * (1 - sstep(2.7, 4.8, dRoad));
+  blendTo([0.34, 0.48, 0.18, 0], shoulder * 0.58);
+  blendTo([0.02, 0.96, 0.02, 0], (1 - sstep(2.2, 4.1, dRoad)) * 0.96);
+  // 战壕泥泞最后叠加
+  blendTo([0.04, 0.96, 0, 0], trMud);
+
+  w[0] = THREE.MathUtils.clamp(w[0] + (fine - 0.5) * 0.07, 0, 1);
+  const sum = Math.max(1e-5, w[0] + w[1] + w[2] + w[3]);
+  return [w[0]/sum, w[1]/sum, w[2]/sum, w[3]/sum];
 }
 
 let meshCloudUniform: { value: number } | null = null;
@@ -212,37 +231,60 @@ export function createTerrain(scene: THREE.Scene, seed = 1337): TerrainData {
   const uv = geo.attributes.uv as THREE.BufferAttribute;
   const splat = new Float32Array(pos.count * 4);
   const tint = new Float32Array(pos.count * 3);
+  // aInfo: x=麦田权重 y=焦土权重 z=道路核心 w=双车辙强度（片元级细节，避免顶点条纹）
+  const aInfo = new Float32Array(pos.count * 4);
 
   for (let i = 0; i < pos.count; i++) {
     const x = pos.getX(i), z = pos.getZ(i), y = heightAt(x, z);
     pos.setY(i, y);
-    uv.setXY(i, (x + FIELD_SIZE/2) / 8, (z + FIELD_SIZE/2) / 8); // 8m 平铺
+    uv.setXY(i, (x + FIELD_SIZE/2) / 14, (z + FIELD_SIZE/2) / 14); // 14m 平铺，降低瓷砖重复感
     const w = splatAt(x, z, y, heightAt, seed);
     splat[i*4] = w[0]; splat[i*4+1] = w[1]; splat[i*4+2] = w[2]; splat[i*4+3] = w[3];
-    // 地貌色调：麦田金黄 / 森林深绿 / 沼泽暗绿 / 焦土褐 / 城镇灰 / 山地冷色
+    // 地貌色调：连续 lerp 到自然橄榄/枯金/焦褐色系，并叠加宏观明暗与干湿斑块。
     const b = biomeAt(x, z, seed);
-    let r = 1, g = 1, bl = 1;
-    const mix = (wt: number, tr: number, tg: number, tb: number) => { r += (tr - 1) * wt; g += (tg - 1) * wt; bl += (tb - 1) * wt; };
-    // 黄昏地貌色：麦田枯金、焦土灰褐发黑、森林冷橄榄、城镇冷灰、山地蓝灰
-    mix(b.field, 1.34, 1.08, 0.58);
-    mix(b.forest, 0.72, 0.86, 0.68);
-    mix(b.marsh, 0.58, 0.70, 0.60);
-    mix(b.scorched, 0.82, 0.68, 0.58);
-    mix(b.urban, 0.85, 0.87, 0.92);
-    mix(b.highland, 0.80, 0.85, 0.94);
-    // 田垄方向感：东部麦田南北向垄沟明暗条纹（顶点级，远看成行）
-    if (b.field > 0.3) {
-      const row = 0.9 + 0.16 * Math.sin(x * 2.85);
-      const k = b.field;
-      r *= 1 + (row - 1) * k; g *= 1 + (row - 1) * k; bl *= 1 + (row - 1) * k * 0.7;
-    }
-    // 河岸湿边压暗
+    let r = 0.84, g = 0.92, bl = 0.78;
+    const mixTo = (wt: number, tr: number, tg: number, tb: number) => {
+      const a = THREE.MathUtils.clamp(wt, 0, 1);
+      r += (tr - r) * a; g += (tg - g) * a; bl += (tb - bl) * a;
+    };
+    mixTo(b.forest * 0.82, 0.70, 0.86, 0.64);   // 深橄榄绿，不荧光不发淡
+    mixTo(b.marsh * 0.85, 0.72, 0.86, 0.70);
+    mixTo(b.field * 0.92, 1.18, 1.02, 0.62);    // 金黄麦色（片元再叠田垄）
+    mixTo(fieldLaneAt(x, z) * b.field * 0.9, 0.90, 0.82, 0.64); // 田埂土褐
+    mixTo(b.urban * 0.9, 1.00, 1.02, 1.04);
+    mixTo(b.highland * 0.85, 0.92, 0.98, 1.06);
+    mixTo(b.scorched * 0.94, 0.84, 0.74, 0.64); // 焦土基色，片元再分深褐/灰褐/黑灰
+    const scorchEdgeT = THREE.MathUtils.clamp(4 * b.scorched * (1 - b.scorched), 0, 1);
+    mixTo(scorchEdgeT * 0.55, 1.02, 0.94, 0.66); // 焦土与草地之间的枯草色中间带
+
+    // 宏观明暗斑块（约 120-180m 尺度，±10%）+ 干草黄斑/湿润深绿斑，打破纯色平涂
+    const macroA = fbm(x / 165 + 11, z / 165 + 4, seed + 811, 3);
+    const macroB = fbm(x / 72 + 3, z / 72 + 17, seed + 823, 3);
+    const bright = 0.84 + macroA * 0.27;
+    r *= bright; g *= bright; bl *= bright;
+    const grassDominance = THREE.MathUtils.clamp(1 - b.scorched - b.field * 0.75 - b.urban, 0, 1);
+    const dryPatch = sstep(0.56, 0.78, macroB) * grassDominance;
+    mixTo(dryPatch * 0.62, 1.08, 1.00, 0.68);   // 干草黄斑（更明显）
+    const lushPatch = sstep(0.58, 0.80, fbm(x / 92 + 23, z / 92 + 8, seed + 839, 3)) * grassDominance;
+    mixTo(lushPatch * 0.46, 0.66, 0.88, 0.58);  // 湿润深橄榄斑
+
+    // 道路浅褐压实土（远看可辨）与河岸湿泥过渡
+    const dRoad = roadDistance(x, z);
+    const roadCore = 1 - sstep(2.2, 4.5, dRoad);
+    // 土褐路面 tint（不再提亮洗白）；城镇街道向冷灰偏移
+    mixTo(roadCore * 0.9, 0.92 - b.urban * 0.06, 0.90 - b.urban * 0.02, 0.86 + b.urban * 0.04);
     const dRiv = Math.abs(x - riverCenterX(z));
-    if (dRiv < 20) { const w = 0.78 + 0.22 * sstep(10, 20, dRiv); r *= w; g *= w; bl *= w * 1.02; }
+    const wetBank = 1 - sstep(9, 27, dRiv);
+    mixTo(wetBank * 0.58, 0.62, 0.67, 0.59);    // 湿泥灰绿褐
+    mixTo((1 - sstep(6, 15, dRiv)) * 0.42, 0.94, 0.91, 0.80); // 近水湿沙
     tint[i*3] = r; tint[i*3+1] = g; tint[i*3+2] = bl;
+
+    const rut = Math.exp(-Math.pow((Math.abs(dRoad) - 1.02) / 0.38, 2)) * roadCore;
+    aInfo[i*4] = b.field; aInfo[i*4+1] = b.scorched; aInfo[i*4+2] = roadCore; aInfo[i*4+3] = rut;
   }
   geo.setAttribute('splat', new THREE.BufferAttribute(splat, 4));
   geo.setAttribute('tint', new THREE.BufferAttribute(tint, 3));
+  geo.setAttribute('aInfo', new THREE.BufferAttribute(aInfo, 4));
   geo.computeVertexNormals();
 
   // 获取四种 PBR 纹理集
@@ -257,8 +299,8 @@ export function createTerrain(scene: THREE.Scene, seed = 1337): TerrainData {
     roughness: 1.0, // 实际粗糙度由下方 shader 按 splat 计算（湿泥/焦土/干草差异）
     metalness: 0,
     normalMap: grassTex.normalMap,
-    normalScale: new THREE.Vector2(0.5, 0.5),
-    envMapIntensity: 0.32,
+    normalScale: new THREE.Vector2(0.36, 0.36),
+    envMapIntensity: 0.28,
   });
 
   const uniforms = {
@@ -266,7 +308,7 @@ export function createTerrain(scene: THREE.Scene, seed = 1337): TerrainData {
     tDirt:   { value: dirtTex.map },
     tRock:   { value: rockTex.map },
     tSand:   { value: sandTex.map },
-    tDetail: { value: getPBR('grass', seed+9, 6).map }, // 高频细节
+    tDetail: { value: getPBR('grass', seed+9, 6).map }, // 低对比细节/宏观混合
     uTime: { value: 0 },
   };
   // 云影与天空云层同源漂移（onBeforeRender 更新 uniform，零额外 draw call）
@@ -278,14 +320,17 @@ export function createTerrain(scene: THREE.Scene, seed = 1337): TerrainData {
       .replace('#include <common>', `#include <common>
         attribute vec4 splat;
         attribute vec3 tint;
+        attribute vec4 aInfo;
         varying vec4 vSplat;
         varying vec3 vTint;
+        varying vec4 vInfo;
         varying vec2 vWorldUv;
         varying vec3 vWPos;
       `)
       .replace('#include <uv_vertex>', `#include <uv_vertex>
         vSplat = splat;
         vTint = tint;
+        vInfo = aInfo;
         vWorldUv = uv;
         vWPos = (modelMatrix * vec4(position, 1.0)).xyz;
       `);
@@ -293,6 +338,7 @@ export function createTerrain(scene: THREE.Scene, seed = 1337): TerrainData {
       .replace('#include <common>', `#include <common>
         varying vec4 vSplat;
         varying vec3 vTint;
+        varying vec4 vInfo;
         varying vec2 vWorldUv;
         varying vec3 vWPos;
         uniform sampler2D tGrass, tDirt, tRock, tSand, tDetail;
@@ -303,42 +349,64 @@ export function createTerrain(scene: THREE.Scene, seed = 1337): TerrainData {
           return mix(mix(chash(i), chash(i + vec2(1, 0)), f.x),
                      mix(chash(i + vec2(0, 1)), chash(i + vec2(1, 1)), f.x), f.y);
         }
-        vec3 blend4(vec4 w){
-          vec3 c = texture2D(tGrass, vWorldUv).rgb * w.x;
-          c += texture2D(tDirt, vWorldUv).rgb * w.y;
-          c += texture2D(tRock, vWorldUv).rgb * w.z;
-          c += texture2D(tSand, vWorldUv).rgb * w.w;
+        vec3 blend4(vec4 w, vec2 uv){
+          vec3 c = texture2D(tGrass, uv).rgb * w.x;
+          c += texture2D(tDirt, uv).rgb * w.y;
+          c += texture2D(tRock, uv).rgb * w.z;
+          c += texture2D(tSand, uv).rgb * w.w;
           return c;
         }
       `)
       .replace('#include <map_fragment>', `
         vec4 s = vSplat;
-        vec4 detail = texture2D(tDetail, vWorldUv*7.0);
-        // 大尺度宏观斑驳（约 60m 一周期）：打破 8m 平铺的重复感，模拟干湿/植被密度变化
-        float macro = texture2D(tDetail, vWorldUv*0.13).g;
-        vec3 col = blend4(s);
-        col *= 0.80 + detail.rgb*0.44;          // 高频细节叠加
-        col *= 0.88 + macro*0.26;               // 宏观明暗斑驳
-        // 轻微去饱和 + 冷暖分离：阴影偏冷、受光面保留暖意
+        // 双尺度混合：14m 主纹理 + 约 45m 宏观层，消除斑驳瓷砖感；细节层只做低对比微调
+        vec3 col = mix(blend4(s, vWorldUv),
+                       blend4(s, vWorldUv * 0.31 + vec2(0.37, 0.73)), 0.38);
+        vec4 detail = texture2D(tDetail, vWorldUv * 3.1);
+        float macro = cnoise(vWPos.xz * 0.011) * 0.62 + cnoise(vWPos.xz * 0.0037 + 19.0) * 0.38;
+        col *= 0.92 + detail.rgb * 0.16;
+        col *= 0.90 + macro * 0.17;              // 宏观明暗对比加强，打破平涂
+        // 草地干湿斑：干草黄与湿润橄榄在草权重内平滑互混
+        float dryN = cnoise(vWPos.xz * 0.016 + 7.0);
+        vec3 dryGrass = vec3(0.50, 0.45, 0.24);
+        col = mix(col, dryGrass, s.x * smoothstep(0.54, 0.82, dryN) * 0.44);
+        col = mix(col, vec3(0.17, 0.26, 0.13), s.x * smoothstep(0.62, 0.34, dryN) * 0.30); // 湿润深橄榄斑
+        // 焦土层次：深褐 / 灰褐 / 黑灰三色按中大尺度噪声混杂，而非均匀棕
+        float scN1 = cnoise(vWPos.xz * 0.021 + 3.0);
+        float scN2 = cnoise(vWPos.xz * 0.0055 + 13.0);
+        vec3 scorchCol = mix(vec3(0.24, 0.19, 0.15), vec3(0.42, 0.36, 0.29), smoothstep(0.32, 0.72, scN1));
+        scorchCol = mix(scorchCol, vec3(0.16, 0.15, 0.14), smoothstep(0.60, 0.86, scN2) * 0.72);
+        col = mix(col, scorchCol, vInfo.y * s.y * 0.72);
+        // 麦田田垄：片元级南北向垄沟（2.2m 周期、±5%），不再产生顶点条纹
+        float row = 0.5 + 0.5 * sin(vWPos.x * 2.856);
+        // 麦田地面：枯黄底 + 金色垄顶，远看是金色田块而非棕斑
+        vec3 wheatGround = mix(vec3(0.47, 0.37, 0.17), vec3(0.68, 0.53, 0.24), row * 0.75 + detail.g * 0.25);
+        col = mix(col, wheatGround, vInfo.x * 0.64);
+        col *= 1.0 + (row - 0.5) * 0.12 * vInfo.x;
+        // 道路：浅褐压实土 + 深色双车辙，远看路网可辨
+        vec3 roadCol = vec3(0.42, 0.38, 0.30) * (0.86 + detail.g * 0.28);
+        col = mix(col, roadCol, vInfo.z * 0.88);
+        col *= 1.0 - vInfo.w * 0.36;
+        // 轻微降饱和，自然橄榄而非荧光绿
         float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
-        col = mix(vec3(lum), col, 0.86);
-        diffuseColor.rgb *= col * vTint; // 地貌色调
-        // 移动云影：大尺度噪声缓慢扫过战场，阴影区偏冷（黄昏电影感核心）
+        col = mix(vec3(lum), col, 1.03); // 直渲也保饱和，不洗白
+        diffuseColor.rgb *= col * vTint;
+        // 移动云影：仅作轻微明暗呼吸（≤10%），不再遮蔽战场
         vec2 cuv = vWPos.xz * 0.0045 + vec2(uTime * 0.006, uTime * 0.0022);
         float cloud = cnoise(cuv) * 0.6 + cnoise(cuv * 2.3) * 0.4;
-        float shade = smoothstep(0.42, 0.78, cloud);
-        diffuseColor.rgb *= mix(1.0, 0.66, shade);
-        diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.88, 0.94, 1.10), shade * 0.7);
-        // 湿润度：泥土层（道路/壕沟/裸土）+ 宏观低洼处更湿，供粗糙度阶段使用
-        float gWet = clamp(s.y*0.85 + smoothstep(0.62, 0.85, macro)*0.35 - s.x*0.25, 0.0, 1.0);
-        float gScorch = clamp(1.0 - vTint.g*1.6, 0.0, 1.0) * s.y; // 焦土区 tint 偏暗
+        float shade = smoothstep(0.48, 0.82, cloud);
+        diffuseColor.rgb *= mix(1.0, 0.92, shade);
+        diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.97, 0.99, 1.04), shade * 0.3);
+        // 湿润度：河岸沙/泥 + 车辙更湿，供粗糙度阶段使用（道路核心保持干土哑光）
+        float gWet = clamp(s.w * 0.72 + s.y * 0.34 + vInfo.w * 0.38 - vInfo.z * 0.22, 0.0, 1.0);
+        float gScorch = vInfo.y * s.y;
       `)
       .replace('#include <roughnessmap_fragment>', `
         // 干草地哑光、湿泥/车辙带水光、岩石中等、焦土最哑；湿处同时压暗（真实湿土观感）
         float roughnessFactor = clamp(
           s.x*0.96 + s.y*mix(0.88, 0.42, gWet) + s.z*0.82 + s.w*0.94 + gScorch*0.1,
           0.35, 1.0);
-        diffuseColor.rgb *= 1.0 - gWet*0.16;
+        diffuseColor.rgb *= 1.0 - gWet*0.07;
       `);
   };
   material.needsUpdate = true;
@@ -364,12 +432,12 @@ export function createTerrain(scene: THREE.Scene, seed = 1337): TerrainData {
   const waterNormal = getPBR('mud', seed+20, 4).normalMap.clone();
   waterNormal.needsUpdate = true;
   const waterMat = new THREE.MeshStandardMaterial({
-    // 黄昏河水：深青灰 + 强天光/晚霞反射（envMap），低粗糙度出镜面
-    color: 0x24383f, roughness: 0.05, metalness: 0,
-    transparent: true, opacity: 0.95, side: THREE.DoubleSide,
+    // 上午河水：天空蓝反射（envMap）+ 青蓝水体，低粗糙度出镜面
+    color: 0x39707c, roughness: 0.09, metalness: 0,
+    transparent: true, opacity: 0.90, side: THREE.DoubleSide,
     normalMap: waterNormal,
-    normalScale: new THREE.Vector2(0.5, 0.5),
-    envMapIntensity: 1.9,
+    normalScale: new THREE.Vector2(0.45, 0.45),
+    envMapIntensity: 1.65,
   });
   const water = new THREE.Mesh(waterGeo, waterMat);
   // 法线双向流动：河面活起来（onBeforeRender 零额外 draw call）
@@ -460,19 +528,19 @@ function addGrass(group: THREE.Group, heightAt: (x:number,z:number)=>number, see
   bladeGeo.setAttribute('position', new THREE.BufferAttribute(v, 3));
   // 根部深橄榄、叶尖枯黄绿：顶点色做 AO 渐变，杜绝荧光绿
   const gc = new Float32Array([
-    0.13,0.17,0.08, 0.13,0.17,0.08, 0.36,0.42,0.20,
-    0.12,0.16,0.07, 0.12,0.16,0.07, 0.33,0.39,0.18,
-    0.14,0.18,0.08, 0.14,0.18,0.08, 0.34,0.40,0.19,
+    0.15,0.18,0.10, 0.15,0.18,0.10, 0.38,0.42,0.25,
+    0.14,0.17,0.09, 0.14,0.17,0.09, 0.35,0.39,0.23,
+    0.16,0.19,0.10, 0.16,0.19,0.10, 0.36,0.40,0.24,
   ]);
   bladeGeo.setAttribute('color', new THREE.BufferAttribute(gc, 3));
   bladeGeo.computeVertexNormals();
   // 受光材质：草随太阳角度与雾效变化，和地形同处一个光照世界（Lambert 成本接近 Basic）
-  const grassMat = new THREE.MeshLambertMaterial({ color: 0xffffff, side: THREE.DoubleSide, vertexColors: true, emissive: 0x11150c });
+  const grassMat = new THREE.MeshLambertMaterial({ color: 0xffffff, side: THREE.DoubleSide, vertexColors: true, emissive: 0x070a05 });
   const chunks = new ChunkedInstances(bladeGeo, grassMat, true);
   const dummy = new THREE.Object3D();
   const color = new THREE.Color();
   let placed = 0, guard = 0;
-  const greenA = new THREE.Color(0x4c5c36), greenB = new THREE.Color(0x77804e), dry = new THREE.Color(0x8a7f56);
+  const greenA = new THREE.Color(0x46543a), greenB = new THREE.Color(0x68734c), dry = new THREE.Color(0x8a7a52);
   while (placed < COUNT && guard < COUNT * 6) {
     guard++;
     const x = (rng()-0.5)*(FIELD_SIZE-8), z = (rng()-0.5)*(FIELD_SIZE-8), y = heightAt(x,z);
@@ -496,7 +564,7 @@ function addGrass(group: THREE.Group, heightAt: (x:number,z:number)=>number, see
     dummy.updateMatrix();
     const r = rng();
     if (bm.scorched > 0.35) color.copy(dry).lerp(greenB, rng()*0.25);
-    else if (bm.marsh > 0.35) color.setHex(0x3f4f34).lerp(greenB, rng()*0.3);
+    else if (bm.marsh > 0.35) color.setHex(0x49543c).lerp(greenB, rng()*0.3);
     else if (bm.forest > 0.5) color.copy(greenA).lerp(greenB, rng()*0.35).multiplyScalar(0.88);
     else color.copy(r>0.85?dry:greenA).lerp(greenB, rng()*0.6).multiplyScalar(0.92);
     chunks.add(x, z, dummy.matrix, color);
@@ -506,29 +574,54 @@ function addGrass(group: THREE.Group, heightAt: (x:number,z:number)=>number, see
 }
 
 
-// 麦田：金黄色高密麦浪（按田垄成行排列）
+// 麦田：枯金麦浪（十字交叉面片 + 田垄成行 + 田块密度/高度错落，田埂留空）
 function addFields(group: THREE.Group, heightAt: (x:number,z:number)=>number, seed:number, rng:()=>number) {
-  const geo = new THREE.PlaneGeometry(0.55, 1.45);
-  geo.translate(0, 0.72, 0);
-  const mat = new THREE.MeshLambertMaterial({ color: 0xa98c48, side: THREE.DoubleSide, emissive: 0x171106 });
+  // 两片交叉的收分面片：根部深、穗部枯金，避免单平面荧光斑点
+  const geo = new THREE.BufferGeometry();
+  const posArr = new Float32Array([
+    -0.30,0,0,  0.30,0,0,  0.17,1.45,0,  -0.17,1.45,0,
+    0,0,-0.30,  0,0,0.30,  0,1.38,0.17,  0,1.38,-0.17,
+  ]);
+  const colArr = new Float32Array([
+    0.42,0.32,0.14, 0.42,0.32,0.14, 0.94,0.74,0.34, 0.94,0.74,0.34,
+    0.40,0.30,0.13, 0.40,0.30,0.13, 0.88,0.69,0.32, 0.88,0.69,0.32,
+  ]);
+  geo.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
+  geo.setAttribute('color', new THREE.BufferAttribute(colArr, 3));
+  geo.setIndex([0,1,2, 0,2,3, 4,5,6, 4,6,7]);
+  geo.computeVertexNormals();
+  const mat = new THREE.MeshLambertMaterial({
+    color: 0xffffff, side: THREE.DoubleSide, vertexColors: true, emissive: 0x171006,
+  });
   const COUNT = LOW_DETAIL ? 6500 : 14000;
-  const chunks = new ChunkedInstances(geo, mat);
+  const chunks = new ChunkedInstances(geo, mat, true);
   const m = new THREE.Matrix4(), q = new THREE.Quaternion(), sc = new THREE.Vector3(), p = new THREE.Vector3();
   const up = new THREE.Vector3(0, 1, 0);
+  const tint = new THREE.Color();
+  const goldA = new THREE.Color(0xb9974f), goldB = new THREE.Color(0xe0bd6d), pale = new THREE.Color(0xd6bd7c);
   let n = 0, guard = 0;
-  while (n < COUNT && guard++ < COUNT * 10) {
+  while (n < COUNT && guard++ < COUNT * 14) {
     const x = (rng() - 0.5) * FIELD_SIZE, z = (rng() - 0.5) * FIELD_SIZE;
     const b = biomeAt(x, z, seed);
-    if (b.field < 0.5 || rng() > b.field * 1.1) continue;
-    const row = Math.round(x / 2.2) * 2.2;           // 田垄南北向成行（与 tint 条纹一致）
-    const px = row + (rng() - 0.5) * 0.6;
-    const pz = z;
+    if (b.field < 0.42) continue;
+    if (fieldLaneAt(x, z) > 0.22) continue;              // 田埂/土路留空
+    if (roadDistance(x, z) < 4.6) continue;
+    // 田块级密度错落：整块田疏密不同，而非均匀撒点
+    const parcel = fbm(Math.floor(x / 52) * 0.37 + 5, Math.floor(z / 56) * 0.41 + 9, seed + 911, 2);
+    const density = (0.55 + parcel * 0.65) * Math.min(1, b.field * 1.25);
+    if (rng() > density) continue;
+    const row = Math.round(x / 2.2) * 2.2;              // 田垄南北向成行（与片元垄沟一致）
+    const px = row + (rng() - 0.5) * 0.85;
+    const pz = z + (rng() - 0.5) * 0.7;
+    if (fieldLaneAt(px, pz) > 0.3) continue;
     p.set(px, heightAt(px, pz) - 0.05, pz);
     q.setFromAxisAngle(up, rng() * Math.PI);
-    const s = 0.85 + rng() * 0.65;
-    sc.set(s, s * (0.85 + rng() * 0.5), s);
+    const s = 0.72 + rng() * 0.72;
+    sc.set(s * (1.0 + rng() * 0.45), s * (0.68 + rng() * 0.78), s * (1.0 + rng() * 0.45));
     m.compose(p, q, sc);
-    chunks.add(px, pz, m);
+    tint.copy(goldA).lerp(rng() < 0.22 ? pale : goldB, rng());
+    tint.multiplyScalar(0.92 + rng() * 0.22);
+    chunks.add(px, pz, m, tint);
     n++;
   }
   chunks.build(group, 'fields');
@@ -697,77 +790,202 @@ function addRocks(group: THREE.Group, heightAt:(x:number,z:number)=>number, seed
   group.add(inst);
 }
 
-/** 弹坑贴花纹理：焦黑坑心 + 翻土隆起环 + 放射裂纹（canvas 一次生成） */
-let craterTex: THREE.CanvasTexture | null = null;
-function getCraterTexture(): THREE.CanvasTexture {
-  if (craterTex) return craterTex;
-  const c = document.createElement('canvas'); c.width = c.height = 128;
-  const ctx = c.getContext('2d')!;
-  const g = ctx.createRadialGradient(64,64,4,64,64,62);
-  g.addColorStop(0,'rgba(18,14,10,0.96)');
-  g.addColorStop(0.42,'rgba(34,27,19,0.92)');
-  g.addColorStop(0.62,'rgba(74,60,42,0.85)');   // 翻土环
-  g.addColorStop(0.78,'rgba(92,78,56,0.45)');
-  g.addColorStop(1,'rgba(92,78,56,0)');
-  ctx.fillStyle=g; ctx.fillRect(0,0,128,128);
-  const rng = makeRng(4242);
-  ctx.strokeStyle='rgba(24,19,13,0.55)'; ctx.lineWidth=1.4;
-  for (let i=0;i<26;i++){ // 放射裂纹
-    const a=rng()*Math.PI*2, r0=14+rng()*16, r1=r0+16+rng()*26;
-    ctx.beginPath();
-    ctx.moveTo(64+Math.cos(a)*r0,64+Math.sin(a)*r0);
-    ctx.lineTo(64+Math.cos(a+(rng()-0.5)*0.3)*r1,64+Math.sin(a+(rng()-0.5)*0.3)*r1);
-    ctx.stroke();
+/**
+ * 几何弹坑（替代平面贴花）：径向剖面网格，单位半径 1。
+ * 剖面：坑心浅凹 → 不规则坑壁 → 低矮、断续的翻土环 → 疏散抛土带 → 下沉裙边。
+ * 颜色刻意压到灰褐/深褐，坑缘不再形成均匀的橙色甜甜圈；角向分段噪声同时扰动
+ * 半径、坑缘高度、沟壑与明暗，部分扇区坑缘几乎塌平。放置时原点抬高
+ * 约 0.16*scaleY，使坑底接近地面、裙边沉入地形。
+ */
+export function buildCraterGeometry(seed = 7): THREE.BufferGeometry {
+  const SEG = 30;
+  // [半径, 高度, alpha, 颜色]：翻土只比周围焦土略亮，避免跳色成环
+  const rings: [number, number, number, number][] = [
+    [0.00, -0.160, 1.00, 0x2b2721],
+    [0.18, -0.148, 1.00, 0x332d26],
+    [0.38, -0.092, 1.00, 0x40382e],
+    [0.55, -0.018, 1.00, 0x4b4236],
+    [0.68,  0.034, 0.98, 0x5a4f40],  // 低矮翻土环（灰褐新鲜土）
+    [0.84,  0.012, 0.88, 0x50463a],
+    [1.06, -0.045, 0.38, 0x494136],
+    [1.38, -0.150, 0.00, 0x453d33],
+  ];
+  const rng = makeRng(seed * 131 + 17);
+  const ph = [rng() * 6.28, rng() * 6.28, rng() * 6.28, rng() * 6.28, rng() * 6.28];
+  // 每扇区独立但平滑的随机量：相邻扇区相关，避免锯齿，又不呈规则正弦环
+  const sectorRaw = Array.from({ length: SEG }, () => rng() * 2 - 1);
+  const sector = sectorRaw.map((v, i) =>
+    v * 0.52 + sectorRaw[(i + SEG - 1) % SEG] * 0.24 + sectorRaw[(i + 1) % SEG] * 0.24);
+  const angNoise = (a: number, si: number) =>
+    Math.sin(a * 2 + ph[0]) * 0.34 + Math.sin(a * 5 + ph[1]) * 0.24 +
+    Math.sin(a * 11 + ph[2]) * 0.14 + sector[si] * 0.55;
+  const gully = (a: number, si: number) =>
+    Math.pow(Math.abs(Math.sin(a * 6 + ph[3] + Math.sin(a * 2 + ph[4]) * 1.7 + sector[si] * 0.8)), 7);
+  const pos: number[] = [], col: number[] = [], idx: number[] = [];
+  const c = new THREE.Color();
+  for (let ri = 0; ri < rings.length; ri++) {
+    const [r, h, alpha, hex] = rings[ri];
+    const n = ri === 0 ? 1 : SEG;
+    for (let si = 0; si < n; si++) {
+      const a = (si / SEG) * Math.PI * 2;
+      const an = angNoise(a, si);
+      const gul = gully(a, si);
+      // 坑缘缺口：约三成扇区的隆起被压到接近地面，环形轮廓被打断
+      const rimGate = THREE.MathUtils.clamp(0.72 + an * 0.85, 0.04, 1.25);
+      const radialAmp = ri === 4 ? 0.24 : ri === 3 || ri === 5 ? 0.17 : ri >= 6 ? 0.10 : 0.07;
+      const rJit = ri === 0 ? 0 : r * (1 + an * radialAmp + gul * (ri >= 3 && ri <= 5 ? 0.07 : 0));
+      let y = h;
+      if (ri === 4) y = -0.012 + Math.max(0, h + 0.012) * rimGate + Math.max(0, sector[si]) * 0.012;
+      else if (ri === 3) y += an * 0.020 - gul * 0.030;
+      else if (ri === 5) y += an * 0.016 * rimGate - gul * 0.018;
+      else if (ri === 6) y += Math.max(0, sector[si]) * 0.014 - gul * 0.008;
+      else if (ri > 0) y += an * 0.007 - gul * 0.006;
+      pos.push(Math.cos(a) * rJit, y, Math.sin(a) * rJit);
+      c.setHex(hex);
+      // 沟壑、扇区土色与细碎明暗共同打破均匀环带；缺口扇区颜色更接近焦土
+      const gapBlend = ri >= 3 && ri <= 5 ? (1 - Math.min(1, rimGate)) * 0.28 : 0;
+      c.lerp(new THREE.Color(0x453d33), gapBlend);
+      const shade = (1 - gul * (ri >= 2 && ri <= 5 ? 0.30 : 0.10)) *
+        (0.90 + sector[si] * 0.07 + rng() * 0.13);
+      const aOut = alpha * (ri === 4 ? 0.72 + Math.min(1, rimGate) * 0.28 : 1);
+      col.push(c.r * shade, c.g * shade, c.b * shade, aOut);
+    }
   }
-  for (let i=0;i<240;i++){ // 散落土块
-    const a=rng()*Math.PI*2, r=30+rng()*32;
-    ctx.fillStyle=`rgba(${60+rng()*50|0},${48+rng()*38|0},${32+rng()*26|0},${0.35+rng()*0.5})`;
-    ctx.beginPath(); ctx.arc(64+Math.cos(a)*r,64+Math.sin(a)*r,0.8+rng()*2.2,0,6.29); ctx.fill();
+  for (let si = 0; si < SEG; si++) idx.push(0, 1 + ((si + 1) % SEG), 1 + si);
+  for (let ri = 1; ri < rings.length - 1; ri++) {
+    const a0 = 1 + (ri - 1) * SEG, b0 = a0 + SEG;
+    for (let si = 0; si < SEG; si++) {
+      const s1 = (si + 1) % SEG;
+      idx.push(a0 + si, b0 + s1, b0 + si, a0 + si, a0 + s1, b0 + s1);
+    }
   }
-  craterTex = new THREE.CanvasTexture(c);
-  craterTex.colorSpace = THREE.SRGBColorSpace;
-  craterTex.anisotropy = 4;
-  return craterTex;
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(new Float32Array(pos), 3));
+  g.setAttribute('color', new THREE.BufferAttribute(new Float32Array(col), 4));
+  g.setIndex(idx);
+  g.computeVertexNormals();
+  return g;
 }
 
 function addCraters(group: THREE.Group, heightAt:(x:number,z:number)=>number, seed:number, rng:()=>number) {
-  // 密集弹坑群：中央焦土最密、城镇与前沿次之，大小混杂成簇（炮火覆盖的痕迹）
-  const COUNT = LOW_DETAIL ? 240 : 460;
-  const geo = new THREE.CircleGeometry(1, 18);
-  geo.rotateX(-Math.PI/2);
+  // 四种坑形轮换，避免全场复制同一轮廓；大小服从“小坑多、大坑少”，簇团疏密不一
+  const COUNT = LOW_DETAIL ? 210 : 420;
+  const variants = [0, 1, 2, 3].map(i => buildCraterGeometry(seed + i * 19));
   const m = new THREE.MeshStandardMaterial({
-    map: getCraterTexture(), transparent: true, roughness: 1, metalness: 0,
-    depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, envMapIntensity: 0.18,
+    vertexColors: true, transparent: true, alphaTest: 0.05,
+    roughness: 1, metalness: 0, envMapIntensity: 0.12,
+    polygonOffset: true, polygonOffsetFactor: -1,
   });
-  const chunks = new ChunkedInstances(geo, m);
+  const chunkSets = variants.map(geo => new ChunkedInstances(geo, m, true));
+  // 坑缘土块：数量克制、颜色灰褐，只在部分扇区出现
+  const clodGeo = new THREE.DodecahedronGeometry(0.5, 0);
+  const clodMat = new THREE.MeshStandardMaterial({ color: 0x554a3c, roughness: 1, flatShading: true, envMapIntensity: 0.12 });
+  const clods = new ChunkedInstances(clodGeo, clodMat, true);
+  // 坑内积水只保留极少数：深蓝灰、低明度，反射主要来自环境而非亮蓝底色
+  const pudGeo = new THREE.CircleGeometry(0.22, 14); pudGeo.rotateX(-Math.PI / 2);
+  const pudMat = new THREE.MeshStandardMaterial({
+    color: 0x26333a, roughness: 0.12, metalness: 0, envMapIntensity: 0.75,
+    transparent: true, opacity: 0.78, polygonOffset: true, polygonOffsetFactor: -2,
+  });
+  const puddles = new ChunkedInstances(pudGeo, pudMat);
   const dummy = new THREE.Object3D();
-  let placed=0, guard=0;
-  // 簇心：无人区炮火覆盖带 + 城镇
-  const clusters: [number,number][] = [];
-  for (let i=0;i<26;i++) clusters.push([(rng()-0.5)*520, (rng()-0.5)*130]);
-  for (let i=0;i<10;i++) clusters.push([(rng()-0.5)*300, (rng()>0.5?1:-1)*(205+rng()*75)]);
-  while (placed<COUNT && guard<COUNT*20) {
+  const tint = new THREE.Color();
+  const nrm = new THREE.Vector3(), qTilt = new THREE.Quaternion(), qYaw = new THREE.Quaternion();
+  const UP = new THREE.Vector3(0, 1, 0);
+  let placed = 0, guard = 0, clodCount = 0;
+  const CLOD_CAP = LOW_DETAIL ? 650 : 1500;
+  type Cluster = { x:number; z:number; spread:number; weight:number };
+  const clusters: Cluster[] = [];
+  for (let i = 0; i < 30; i++) clusters.push({
+    x: (rng() - 0.5) * 520, z: (rng() - 0.5) * 132,
+    spread: 13 + rng() * 38, weight: 0.35 + Math.pow(rng(), 2) * 2.4,
+  });
+  for (let i = 0; i < 12; i++) clusters.push({
+    x: (rng() - 0.5) * 310, z: (rng() > 0.5 ? 1 : -1) * (198 + rng() * 82),
+    spread: 16 + rng() * 34, weight: 0.3 + rng() * 1.1,
+  });
+  const totalWeight = clusters.reduce((sum, c) => sum + c.weight, 0);
+  const pickCluster = () => {
+    let t = rng() * totalWeight;
+    for (const c of clusters) { t -= c.weight; if (t <= 0) return c; }
+    return clusters[clusters.length - 1];
+  };
+  while (placed < COUNT && guard < COUNT * 24) {
     guard++;
-    const c = clusters[Math.floor(rng()*clusters.length)];
-    const x=c[0]+(rng()+rng()-1)*34, z=c[1]+(rng()+rng()-1)*26;
-    if (Math.abs(x)>312||Math.abs(z)>312) continue;
-    if (Math.abs(x-riverCenterX(z))<17) continue;
-    const y=heightAt(x,z);
-    const big = rng()<0.16;
-    const s= big ? 3.4+rng()*3.2 : 1.1+rng()*2.4;
-    dummy.position.set(x,y+0.07,z);
-    dummy.scale.set(s,1,s*(0.72+rng()*0.5));
-    dummy.rotation.set(0,rng()*6.28,0); dummy.updateMatrix();
-    chunks.add(x,z,dummy.matrix);
+    // 12% 孤立散坑，其余成簇；簇内用三角分布形成中心密、边缘疏
+    const isolated = rng() < 0.12;
+    const c = pickCluster();
+    const x = isolated ? (rng() - 0.5) * 590 : c.x + (rng() + rng() - 1) * c.spread;
+    const z = isolated ? (rng() > 0.5 ? 1 : -1) * rng() * 285 : c.z + (rng() + rng() - 1) * c.spread * 0.72;
+    if (Math.abs(x) > 312 || Math.abs(z) > 312) continue;
+    if (Math.abs(x - riverCenterX(z)) < 17) continue;
+    const y = heightAt(x, z);
+    const sizeRoll = rng();
+    const s = sizeRoll < 0.68 ? 0.72 + rng() * 1.15
+      : sizeRoll < 0.92 ? 1.85 + rng() * 1.35
+      : 3.2 + rng() * 2.45;
+    const big = s > 3.15;
+    const ell = 0.62 + rng() * 0.55;
+    // 老坑/小坑更浅，只有少数大坑保持明显深度，坑缘随之更低
+    const depthS = s * (big ? 0.58 + rng() * 0.28 : 0.42 + rng() * 0.30);
+    const yaw = rng() * 6.28;
+    const e = Math.max(1.2, s * 0.7);
+    nrm.set(heightAt(x - e, z) - heightAt(x + e, z), 2 * e, heightAt(x, z - e) - heightAt(x, z + e)).normalize();
+    nrm.lerp(UP, 0.42).normalize();
+    qTilt.setFromUnitVectors(UP, nrm);
+    qYaw.setFromAxisAngle(UP, yaw);
+    dummy.quaternion.copy(qTilt).multiply(qYaw);
+    dummy.position.set(x, y + 0.16 * depthS + 0.015, z);
+    dummy.scale.set(s, depthS, s * ell);
+    dummy.updateMatrix();
+    // 中性灰褐实例色只做明暗微调，不再把顶点色乘成橙环
+    const v = 0.84 + rng() * 0.24;
+    tint.setRGB(v * (0.98 + rng() * 0.04), v * (0.96 + rng() * 0.04), v * (0.93 + rng() * 0.05));
+    // 按 160m 空间区块选坑形：全图四种轮廓，但每个分块只生成一种实例网格，控制 draw call
+    const variant = (Math.floor((x + 320) / 160) + Math.floor((z + 320) / 160) * 2) % chunkSets.length;
+    chunkSets[variant].add(x, z, dummy.matrix, tint);
+    const nClod = big ? 4 : rng() < 0.55 ? 2 : 1;
+    for (let i = 0; i < nClod && clodCount < CLOD_CAP; i++) {
+      if (rng() < 0.28) continue; // 土块也留缺口，不沿坑缘排成一圈
+      const a = rng() * 6.28, rr = s * (0.58 + rng() * 0.72);
+      const cx = x + Math.cos(a) * rr, cz = z + Math.sin(a) * rr * ell;
+      const cs = (0.07 + rng() * 0.16) * Math.min(1.9, s);
+      dummy.position.set(cx, heightAt(cx, cz) + cs * 0.28, cz);
+      dummy.rotation.set(rng() * 3, rng() * 6, rng() * 3);
+      dummy.scale.set(cs, cs * (0.45 + rng() * 0.4), cs * (0.7 + rng() * 0.6));
+      dummy.updateMatrix();
+      const cv = 0.72 + rng() * 0.42;
+      tint.setRGB(cv, cv * 0.95, cv * 0.88);
+      clods.add(cx, cz, dummy.matrix, tint);
+      clodCount++;
+    }
+    // 积水仅限大坑且位于低洼/沼泽/道路旁；中央焦土的普通坑保持干土
+    if (big && rng() < 0.20) {
+      const bm = biomeAt(x, z, seed);
+      const surround = (heightAt(x - 9, z) + heightAt(x + 9, z) + heightAt(x, z - 9) + heightAt(x, z + 9)) / 4;
+      const lowLying = surround - y > 0.28;
+      if (lowLying || bm.marsh > 0.30 || roadDistance(x, z) < 11) {
+        dummy.quaternion.copy(qTilt).multiply(qYaw);
+        dummy.position.set(x + (rng() - 0.5) * s * 0.22, y + 0.035, z + (rng() - 0.5) * s * 0.18);
+        dummy.scale.set(s * (0.72 + rng() * 0.25), 1, s * ell * (0.72 + rng() * 0.25));
+        dummy.updateMatrix();
+        puddles.add(x, z, dummy.matrix);
+      }
+    }
     placed++;
   }
-  chunks.build(group,'craters');
+  chunkSets.forEach((chunks, i) => chunks.build(group, `craters-${i}`));
+  clods.build(group, 'crater-clods');
+  puddles.build(group, 'crater-puddles');
+  group.traverse(o => {
+    if (o.name.startsWith('craters-') || o.name === 'crater-clods') { o.receiveShadow = true; o.castShadow = false; }
+  });
 }
 
 /** 河岸泡沫/湿边：沿两岸的半透明亮带，随水位贴合 */
 function addBankFoam(group: THREE.Group, heightAt:(x:number,z:number)=>number) {
   const mat = new THREE.MeshBasicMaterial({
-    color: 0xcfd8d2, transparent: true, opacity: 0.28, depthWrite: false,
+    color: 0xd8e2dc, transparent: true, opacity: 0.17, depthWrite: false,
     polygonOffset: true, polygonOffsetFactor: -1,
   });
   for (const side of [-1,1]) {
@@ -815,16 +1033,16 @@ function addGroundDetail(group: THREE.Group, heightAt:(x:number,z:number)=>numbe
   tracks.build(group,'tracks');
   // 2) 焦痕斑块（焦土/城镇）
   const scorchGeo=new THREE.CircleGeometry(1,14); scorchGeo.rotateX(-Math.PI/2);
-  const scorchMat=new THREE.MeshStandardMaterial({ color:0x1c1712, roughness:1, transparent:true, opacity:0.5, depthWrite:false, polygonOffset:true, polygonOffsetFactor:-1 });
+  const scorchMat=new THREE.MeshStandardMaterial({ color:0x1c1712, roughness:1, transparent:true, opacity:0.26, depthWrite:false, polygonOffset:true, polygonOffsetFactor:-1 });
   const scorch=new ChunkedInstances(scorchGeo,scorchMat);
-  const SN=LOW_DETAIL?160:300;
+  const SN=LOW_DETAIL?110:200;
   let sp=0,sg=0;
   while(sp<SN&&sg<SN*20){ sg++;
     const x=(rng()-0.5)*620,z=(rng()-0.5)*620;
     const bm=biomeAt(x,z,seed);
     if(bm.scorched<0.4&&bm.urban<0.4) continue;
     if(Math.abs(x-riverCenterX(z))<16) continue;
-    const s=2.5+rng()*6;
+    const s=1.6+rng()*3.6;
     dummy.position.set(x,heightAt(x,z)+0.05,z);
     dummy.rotation.set(0,rng()*6.28,0); dummy.scale.set(s,1,s*(0.6+rng()*0.6));
     dummy.updateMatrix(); scorch.add(x,z,dummy.matrix); sp++;
@@ -895,8 +1113,8 @@ function addBackdrop(group: THREE.Group, seed:number, rng:()=>number) {
 
 function addRoadMarkings(group: THREE.Group, heightAt:(x:number,z:number)=>number, seed:number) {
   // 主干道与桥路中线虚线（磨损的淡黄标线）
-  const mat = new THREE.MeshStandardMaterial({ color: 0x9c8f68, roughness: 0.95, envMapIntensity: 0.25, polygonOffset:true, polygonOffsetFactor:-1 });
-  const geo = new THREE.PlaneGeometry(0.32, 2.6);
+  const mat = new THREE.MeshStandardMaterial({ color: 0x8f8262, roughness: 0.95, envMapIntensity: 0.25, polygonOffset:true, polygonOffsetFactor:-1 });
+  const geo = new THREE.PlaneGeometry(0.30, 2.6);
   geo.rotateX(-Math.PI / 2);
   const marks: THREE.Mesh[] = [];
   const addLine=(x0:number,z0:number,x1:number,z1:number)=>{
@@ -934,25 +1152,25 @@ function mergeMeshes(meshes: THREE.Mesh[]): THREE.Mesh {
 
 export interface SkyBundle { sky: THREE.Mesh; sun: THREE.DirectionalLight; hemi: THREE.HemisphereLight; /** 阴影已自驱动跟随视角，此字段仅作兼容占位 */ updateShadowFocus?: (x:number,z:number)=>void; }
 
-// 程序化环境贴图（等距柱状 256×128）：冷灰蓝天顶 + 暖地平线 + 太阳辉斑 + 暗地面，
+// 程序化环境贴图（等距柱状 256×128）：明亮蓝天天顶 + 浅色地平线 + 上午太阳辉斑 + 亮地面反弹，
 // 作为 scene.environment 给全场 PBR 材质提供天光反射（水面/金属/玻璃/湿泥），零外部资源。
 function makeEnvironmentTexture(): THREE.CanvasTexture {
   const c = document.createElement('canvas');
   c.width = 256; c.height = 128;
   const ctx = c.getContext('2d')!;
   const grad = ctx.createLinearGradient(0, 0, 0, 128);
-  grad.addColorStop(0.0, '#2c405a');  // 天顶深蓝灰
-  grad.addColorStop(0.40, '#7e8b98'); // 中空冷灰蓝
-  grad.addColorStop(0.52, '#d9a877'); // 地平线晚霞暖橙
-  grad.addColorStop(0.58, '#5d5344'); // 地面反弹（土色）
-  grad.addColorStop(1.0, '#3c382e');
+  grad.addColorStop(0.0, '#1f63b4');  // 天顶深蓝
+  grad.addColorStop(0.34, '#5f9fd8'); // 中空蓝
+  grad.addColorStop(0.50, '#e3eff6'); // 地平线浅蓝白（与雾色融合）
+  grad.addColorStop(0.56, '#85855f'); // 地面反弹（橄榄草土色）
+  grad.addColorStop(1.0, '#565640');
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, 256, 128);
-  // 太阳辉斑：西沉太阳（-x 方位，u≈0.13），反射高光与方向光对齐
-  const sun = ctx.createRadialGradient(34, 56, 2, 34, 56, 58);
-  sun.addColorStop(0, 'rgba(255,240,210,1)');
-  sun.addColorStop(0.18, 'rgba(255,224,170,0.75)');
-  sun.addColorStop(1, 'rgba(255,214,150,0)');
+  // 太阳辉斑：上午太阳（-x 方位、高度角约 37°，u≈0.13/v≈0.29），反射高光与方向光对齐
+  const sun = ctx.createRadialGradient(34, 37, 2, 34, 37, 40);
+  sun.addColorStop(0, 'rgba(255,250,235,0.92)');
+  sun.addColorStop(0.18, 'rgba(255,240,205,0.55)');
+  sun.addColorStop(1, 'rgba(255,236,190,0)');
   ctx.fillStyle = sun;
   ctx.fillRect(0, 0, 120, 120);
   const tex = new THREE.CanvasTexture(c);
@@ -966,10 +1184,10 @@ export function createSky(scene: THREE.Scene, lowQuality = false): SkyBundle {
   const skyMat = new THREE.ShaderMaterial({
     side: THREE.BackSide, depthWrite: false, fog: false,
     uniforms: {
-      topColor: { value: new THREE.Color(0x2a3f58) },
-      midColor: { value: new THREE.Color(0x7f8c99) },
-      botColor: { value: new THREE.Color(0xc79a6e) },
-      sunDir: { value: new THREE.Vector3(-0.82, 0.21, 0.30).normalize() },
+      topColor: { value: new THREE.Color(0x1f63b4) },
+      midColor: { value: new THREE.Color(0x74b2e4) },
+      botColor: { value: new THREE.Color(0xe6f1f7) },
+      sunDir: { value: new THREE.Vector3(-0.68, 0.58, 0.32).normalize() },
       uTime: { value: 0 },
     },
     vertexShader: `varying vec3 vWorld;
@@ -989,27 +1207,28 @@ export function createSky(scene: THREE.Scene, lowQuality = false): SkyBundle {
       }
       void main(){
         vec3 d = normalize(vWorld); float h = d.y;
-        // 大气散射式渐变：地平线附近快速变暖变亮，天顶冷蓝灰
-        vec3 col = h > 0.0 ? mix(midColor, topColor, pow(clamp(h, 0.0, 1.0), 0.5))
+        // 大气散射式渐变：天顶通透蓝 → 地平线浅蓝白（与雾色融合，能见度优先）
+        vec3 col = h > 0.0 ? mix(midColor, topColor, pow(clamp(h, 0.0, 1.0), 0.36))
                            : mix(midColor, botColor, pow(clamp(-h, 0.0, 1.0), 0.45));
-        col = mix(col, botColor * 1.06, pow(1.0 - abs(h), 14.0) * 0.55); // 地平线雾带
-        // 晚霞：太阳方位附近地平线烧成暖橙，背阳侧保持冷灰蓝
+        col = mix(col, botColor, pow(1.0 - abs(h), 14.0) * 0.5); // 窄地平线浅色带
+        // 太阳方位仅留一丝暖意（上午阳光），不再烧橙
         float az = pow(max(dot(normalize(vec3(d.x, 0.0, d.z)), normalize(vec3(sunDir.x, 0.0, sunDir.z))), 0.0), 3.0);
-        col += vec3(0.85, 0.42, 0.16) * az * pow(1.0 - clamp(h, 0.0, 1.0), 3.5) * 0.85;
-        col += vec3(0.45, 0.22, 0.10) * az * pow(1.0 - clamp(h, 0.0, 1.0), 1.6) * 0.35;
+        col += vec3(0.28, 0.20, 0.08) * az * pow(1.0 - clamp(h, 0.0, 1.0), 2.5) * 0.22;
         float sd = max(dot(d, sunDir), 0.0);
         // 积云：平面投影采样，随时间极缓慢漂移；近地平线淡出避免拉伸
         if (h > 0.015) {
           vec2 cuv = d.xz / (h + 0.22) * 1.35 + vec2(uTime * 0.004, uTime * 0.0016);
           float cloud = fbm3(cuv);
-          float cover = smoothstep(0.52, 0.78, cloud) * smoothstep(0.015, 0.16, h);
-          // 云体明暗：背光面冷灰、向阳面暖白，厚度决定遮光
-          vec3 cloudCol = mix(vec3(0.34, 0.38, 0.47), vec3(1.05, 0.78, 0.55), pow(sd, 2.0) * 0.8 + 0.18);
-          cloudCol *= 0.82 + cloud * 0.36;
-          col = mix(col, cloudCol, cover * 0.82);
+          float cover = smoothstep(0.52, 0.79, cloud) * smoothstep(0.015, 0.16, h);
+          // 云体立体感：薄边透亮、厚云底浅灰蓝、向阳面亮白
+          float thick = smoothstep(0.55, 0.92, cloud);
+          vec3 cloudCol = mix(vec3(0.98, 1.0, 1.02), vec3(0.64, 0.70, 0.80), thick * 0.72);
+          cloudCol = mix(cloudCol, vec3(1.16, 1.14, 1.08),
+                         clamp(pow(sd, 3.0) * 0.55 + (1.0 - thick) * 0.28, 0.0, 1.0));
+          col = mix(col, cloudCol, cover * 0.86);
         }
         // 太阳：锐利日盘 + 内晕 + 大气辉光（云层之后叠加，穿云仍有光感）
-        col += vec3(1.0, 0.62, 0.32) * (pow(sd, 900.0) * 3.6 + pow(sd, 160.0) * 1.1 + pow(sd, 8.0) * 0.28);
+        col += vec3(1.0, 0.94, 0.82) * (pow(sd, 900.0) * 2.4 + pow(sd, 160.0) * 0.45 + pow(sd, 8.0) * 0.08);
         gl_FragColor = vec4(col, 1.0);
       }`,
   });
@@ -1017,13 +1236,13 @@ export function createSky(scene: THREE.Scene, lowQuality = false): SkyBundle {
   sky.onBeforeRender = () => { skyMat.uniforms.uTime.value = performance.now() * 0.001; };
   scene.add(sky);
 
-  // 环境反射：黄昏天光，强度 0.45 只做填充与镜面，不抢低太阳主光
+  // 环境反射：明亮蓝天天光，强度 0.95 让金属/水面/湿泥反射真正亮起来
   scene.environment = makeEnvironmentTexture();
-  scene.environmentIntensity = 0.45;
+  scene.environmentIntensity = 0.78;
 
-  // 黄昏低太阳：西沉暖金光、长影；冷灰蓝阴影靠半球光+环境光填充
-  const SUN_DIR = new THREE.Vector3(-0.82, 0.21, 0.30).normalize();
-  const sun = new THREE.DirectionalLight(0xffb36b, 3.3);
+  // 上午太阳：高度角约 37°，长影保留但地面受光充足
+  const SUN_DIR = new THREE.Vector3(-0.68, 0.58, 0.32).normalize();
+  const sun = new THREE.DirectionalLight(0xffe7c4, 2.95);
   sun.position.copy(SUN_DIR).multiplyScalar(420);
   sun.castShadow = true;
   sun.shadow.mapSize.set(lowQuality ? 1024 : 2048, lowQuality ? 1024 : 2048);
@@ -1033,7 +1252,7 @@ export function createSky(scene: THREE.Scene, lowQuality = false): SkyBundle {
   sun.shadow.camera.top = s; sun.shadow.camera.bottom = -s;
   sun.shadow.camera.near = 40; sun.shadow.camera.far = 900;
   sun.shadow.bias = -0.00015;
-  sun.shadow.normalBias = 0.09; // 低太阳斜射防痤疮
+  sun.shadow.normalBias = 0.05; // 上午太阳斜射防痤疮
   sun.shadow.radius = 2;
   scene.add(sun); scene.add(sun.target);
 
@@ -1062,15 +1281,15 @@ export function createSky(scene: THREE.Scene, lowQuality = false): SkyBundle {
     }
   };
 
-  // 半球光：冷蓝天 / 暖土反弹，塑造冷阴影
-  const hemi = new THREE.HemisphereLight(0x8198b5, 0x4a4034, 0.52);
+  // 半球光：亮蓝天 / 草土反弹，阴影通透不死黑
+  const hemi = new THREE.HemisphereLight(0xbdd8f2, 0x7d7a52, 0.72);
   scene.add(hemi);
-  // 东侧冷补光（背阳面不死黑）
-  const fill = new THREE.DirectionalLight(0x7e97b5, 0.34);
-  fill.position.set(160, 90, -70);
+  // 东侧天光补光（背阳面保持可读）
+  const fill = new THREE.DirectionalLight(0xa8c4e0, 0.34);
+  fill.position.set(180, 160, -80);
   scene.add(fill);
 
-  // 远景雾霾：暖灰紫色调与晚霞地平线融合，密度略增拉开纵深
-  scene.fog = new THREE.FogExp2(0x9a8d84, 0.00138);
+  // 线性雾：近处 280m 内零雾，700m 处仅约 1/3 雾化、地标清晰可辨，1500m 融入地平线
+  scene.fog = new THREE.Fog(0xcfe0ec, 280, 1500);
   return { sky, sun, hemi };
 }

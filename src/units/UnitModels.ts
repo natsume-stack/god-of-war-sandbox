@@ -12,27 +12,114 @@ function cacheGeo(key: string, make: () => THREE.BufferGeometry): THREE.BufferGe
   return g;
 }
 
-// 材质工厂：使用程序化 PBR 纹理
+// ===== 材质分级（上午通透阳光 + 明亮蓝天环境贴图，environmentIntensity≈0.9）=====
+// 涂装金属 env 0.9~1.2 / 裸金属·履带 1.2~1.5 / 玻璃·光学 1.6 /
+// 混凝土 0.5 / 木材·沙袋·织物 0.4。颜色整体提亮一档，避免暗沉发灰。
 const MAT: Record<string, THREE.MeshStandardMaterial> = {};
-function material(kind: 'camoGreen'|'camoDesert'|'metal'|'rust'|'concrete'|'fabric'|'asphalt'|'sand'|'dirt', tint = 0xffffff, metalness = 0.2): THREE.MeshStandardMaterial {
+
+// 提亮一档：暗色抬明度、饱和封顶，保留色相与队色辨识
+function lift(hex: number, amt = 0.16): number {
+  const c = new THREE.Color(hex);
+  const hsl = { h: 0, s: 0, l: 0 };
+  c.getHSL(hsl);
+  const a = hsl.l < 0.3 ? amt * 0.35 : amt; // 深色件保深（履带/轮胎不发灰）
+  hsl.l = Math.min(0.74, hsl.l + (0.62 - hsl.l) * a + 0.02);
+  hsl.s = Math.min(hsl.s, 0.68);
+  c.setHSL(hsl.h, hsl.s, hsl.l);
+  return c.getHex();
+}
+
+type MatKind = 'camoGreen'|'camoDesert'|'metal'|'rust'|'concrete'|'fabric'|'asphalt'|'sand'|'dirt';
+// kind → [roughness, envMapIntensity]（roughnessMap 会再乘一层，基数取偏低值保反射）
+const KIND_PROFILE: Record<MatKind, [number, number]> = {
+  camoGreen: [0.54, 0.98], camoDesert: [0.56, 0.95],   // 涂装金属：清漆感
+  metal: [0.38, 1.35],                                // 裸金属/炮管/轮毂
+  rust: [0.7, 0.8], concrete: [0.8, 0.5], fabric: [0.92, 0.4],
+  asphalt: [0.6, 0.85], sand: [0.95, 0.35], dirt: [0.95, 0.35],
+};
+function material(kind: MatKind, tint = 0xffffff, metalness = 0.2): THREE.MeshStandardMaterial {
   const key = `${kind}_${tint}_${metalness}`;
   if (!MAT[key]) {
-    const rough = kind === 'metal' ? 0.52 : kind === 'concrete' ? 0.94 : kind === 'fabric' ? 0.96 : 0.86;
-    MAT[key] = pbrMaterial(kind, { seed: 7, repeat: 1, color: tint, metalness, roughness: rough });
-    // 环境反射：金属/玻璃面更明显，迷彩/混凝土克制，避免塑料感
-    MAT[key].envMapIntensity = kind === 'metal' ? 0.85 : 0.42;
+    const [rough, env] = KIND_PROFILE[kind];
+    // 涂装 metalness 收进真实区间 0.15~0.35，裸金属放行到 0.85
+    const metal = kind.startsWith('camo') ? THREE.MathUtils.clamp(metalness, 0.15, 0.35)
+      : kind === 'metal' ? Math.max(metalness, 0.6) : metalness;
+    const base = pbrMaterial(kind, { seed: 7, repeat: 1, color: lift(tint, 0.1), metalness: metal, roughness: rough });
+    if (kind.startsWith('camo')) {
+      // 坦克/装甲车体清漆层：阳光下有涂装高光带，不再是哑光塑料
+      const phys = new THREE.MeshPhysicalMaterial({
+        map: base.map, normalMap: base.normalMap, normalScale: base.normalScale,
+        roughnessMap: base.roughnessMap, aoMap: base.aoMap, aoMapIntensity: 0.75,
+        color: base.color, roughness: rough, metalness: metal,
+        clearcoat: 0.26, clearcoatRoughness: 0.38, envMapIntensity: env,
+      });
+      MAT[key] = phys;
+    } else {
+      base.envMapIntensity = env;
+      base.aoMapIntensity = 0.75;
+      MAT[key] = base;
+    }
   }
   return MAT[key];
 }
+// 纯色材质：按粗糙/金属度自动分级 env（玻璃光学 1.6、裸金属 1.35、织物木材 0.4）
 const flat = (color: number, rough = 0.7, metal = 0.2, emissive = 0x000000) => {
   const key = `flat_${color}_${rough}_${metal}_${emissive}`;
   if (!MAT[key]) {
-    MAT[key] = new THREE.MeshStandardMaterial({ color, roughness: rough, metalness: metal, emissive });
-    MAT[key].envMapIntensity = metal > 0.4 ? 0.9 : 0.45;
-    if (emissive) MAT[key].emissiveIntensity = 0.3; // 识别色只做标记，不发荧光
+    MAT[key] = new THREE.MeshStandardMaterial({
+      color: lift(color), roughness: rough, metalness: metal, emissive,
+    });
+    MAT[key].envMapIntensity =
+      rough <= 0.28 ? 1.6 :          // 玻璃/光学镜片/观察窗
+      metal >= 0.55 ? 1.35 :         // 裸金属/履带链节
+      metal >= 0.3 ? 1.1 :           // 涂装金属件
+      rough >= 0.88 ? 0.4 : 0.85;    // 织物/木材/沙袋 vs 一般涂装
+    if (emissive) MAT[key].emissiveIntensity = 0.85; // 队色标识清晰可见，不荧光
   }
   return MAT[key];
 };
+// 共享玻璃（深蓝高反射，映蓝天）与车头灯，避免每车新建材质
+let _glass: THREE.MeshPhysicalMaterial | null = null;
+function glassMat(): THREE.MeshPhysicalMaterial {
+  if (!_glass) _glass = new THREE.MeshPhysicalMaterial({
+    color: 0x1d4e68, roughness: 0.06, metalness: 0.1,
+    clearcoat: 1, clearcoatRoughness: 0.06, envMapIntensity: 1.6,
+  });
+  return _glass;
+}
+let _headlight: THREE.MeshStandardMaterial | null = null;
+function headlightMat(): THREE.MeshStandardMaterial {
+  if (!_headlight) _headlight = new THREE.MeshStandardMaterial({
+    color: 0xfff6da, emissive: 0xffe9a8, emissiveIntensity: 1.5,
+    roughness: 0.15, metalness: 0.2, envMapIntensity: 1.4,
+  });
+  return _headlight;
+}
+// 接触阴影贴片（径向渐变）：模型落地感，共享纹理/材质，每单位 +1 draw call
+let _contactTex: THREE.Texture | null = null;
+function contactShadow(w: number, d: number, opacity = 0.2): THREE.Mesh {
+  if (!_contactTex) {
+    const cv = document.createElement('canvas'); cv.width = cv.height = 128;
+    const ctx = cv.getContext('2d')!;
+    const grad = ctx.createRadialGradient(64, 64, 6, 64, 64, 62);
+    grad.addColorStop(0, 'rgba(24,26,20,0.55)');
+    grad.addColorStop(0.62, 'rgba(24,26,20,0.24)');
+    grad.addColorStop(1, 'rgba(24,26,20,0)');
+    ctx.fillStyle = grad; ctx.fillRect(0, 0, 128, 128);
+    _contactTex = new THREE.CanvasTexture(cv);
+  }
+  const key = `contact_${opacity}`;
+  if (!MAT[key]) MAT[key] = new THREE.MeshBasicMaterial({
+    map: _contactTex, transparent: true, opacity, depthWrite: false,
+    polygonOffset: true, polygonOffsetFactor: -2,
+  }) as unknown as THREE.MeshStandardMaterial;
+  const m = new THREE.Mesh(cacheGeo('contactPlane', () => new THREE.PlaneGeometry(1, 1)), MAT[key]);
+  m.rotation.x = -Math.PI / 2;
+  m.scale.set(w, d, 1);
+  m.position.y = 0.04;
+  m.renderOrder = 1;
+  return m;
+}
 
 interface Parts {
   turret?: THREE.Object3D;
@@ -82,9 +169,9 @@ function accent(team: Team): number { return TEAM_COLOR[team]; }
 // 真实履带：链节 + 负重轮 + 托带轮 + 驱动轮
 function addRealTracks(g: THREE.Group, halfW: number, len: number, y: number, p: Parts) {
   p.tracks = []; p.wheelSpin = [];
-  const trackMat = flat(0x2c2e2b, 0.95, 0.05);
-  const wheelMat = material('metal', 0x4a4e4c, 0.5);
-  const hubMat = flat(0x6a6e6a, 0.5, 0.65);
+  const trackMat = flat(0x3d403a, 0.55, 0.72); // 履带链节：裸金属粗糙 0.55
+  const wheelMat = material('metal', 0x6b7068, 0.75);
+  const hubMat = flat(0x9aa096, 0.38, 0.85);
   for (const s of [-1, 1]) {
     const side = new THREE.Group();
     // 履带主体（上下两段）
@@ -128,8 +215,8 @@ function buildTank(def: UnitDef, team: Team, p: Parts): THREE.Group {
   const heavy = def.id === 'tank_heavy', light = def.id === 'tank_light';
   const scale = heavy ? 1.2 : light ? 0.86 : 1;
   g.scale.setScalar(scale);
-  const camo = material(heavy ? 'camoGreen' : 'camoDesert', heavy ? 0xc9cec0 : 0xd3cbb8, 0.3);
-  const dark = material('metal', 0x3a3f3c, 0.5);
+  const camo = material(heavy ? 'camoGreen' : 'camoDesert', heavy ? 0xe4ead6 : 0xf2e6c6, 0.3);
+  const dark = material('metal', 0x59615a, 0.65);
   const rust = material('rust', 0x8a7355, 0.35);
 
   // 车体：多段圆角结构，模拟真实焊接外形
@@ -168,19 +255,19 @@ function buildTank(def: UnitDef, team: Team, p: Parts): THREE.Group {
   turret.add(rbox(2.85, 0.82, 3.25, camo, 0, 0.42, -0.1, 3, 0.12));
   // 炮塔顶盖与 commanders cupola
   const cupola = cyl(0.5, 0.55, 0.42, 12, dark, 0.55, 1.08, -0.45); turret.add(cupola);
-  turret.add(cyl(0.42, 0.42, 0.08, 12, flat(0x223038, 0.25, 0.6), 0.55, 1.32, -0.45)); // 舱盖玻璃
+  turret.add(cyl(0.42, 0.42, 0.08, 12, flat(0x1d4e68, 0.1, 0.15), 0.55, 1.32, -0.45)); // 舱盖玻璃
   turret.add(box(0.75, 0.18, 0.75, camo, 0.55, 1.15, -0.45));
   // 炮塔侧面爆反装甲块
   for (const s of [-1,1]) for (let i=0;i<3;i++) {
     turret.add(rbox(0.16, 0.5, 0.8, dark, s*1.42, 0.55, -0.8+i*0.85, 2, 0.05));
   }
   // 观瞄设备
-  turret.add(box(0.35, 0.25, 0.5, flat(0x1a2428, 0.2, 0.7), -0.75, 0.95, 1.0));
+  turret.add(box(0.35, 0.25, 0.5, flat(0x1d4e68, 0.1, 0.15), -0.75, 0.95, 1.0));
   turret.add(cyl(0.08,0.08,0.35,8,dark,-0.75,1.15,1.0));
   // 主炮（带炮盾、热护套、炮口制退器）
   const gun = new THREE.Group(); gun.position.set(0, 0.62, 1.2);
   gun.add(zcyl(0.52, 0.58, 0.28, 14, dark, 0, 0, 0.12)); // 炮盾
-  gun.add(zcyl(0.14, 0.185, 4.7, 14, material('metal', 0x525754, 0.65), 0, 0, 2.45)); // 长身管比例
+  gun.add(zcyl(0.14, 0.185, 4.7, 14, material('metal', 0x7a8074, 0.8), 0, 0, 2.45)); // 长身管比例
   gun.add(zcyl(0.19, 0.19, 1.0, 14, flat(0x3a3e3b, 0.6, 0.4), 0, 0, 1.35)); // 热护套
   // 炮口制退器（开槽）
   const muzzle = zcyl(0.23, 0.23, 0.6, 14, dark, 0, 0, 4.85); gun.add(muzzle);
@@ -206,10 +293,10 @@ function buildTank(def: UnitDef, team: Team, p: Parts): THREE.Group {
   // 队伍识别旗/标
   turret.add(box(0.55, 0.06, 0.3, flat(a, 0.5, 0.1, a), 0, 1.02, -1.2));
   // 车头灯
-  const lightMat = new THREE.MeshStandardMaterial({ color: 0xfff4d0, emissive: 0xffeeb0, emissiveIntensity: 1.7 });
+  const lm = headlightMat();
   p.lights = [];
   for (const s of [-1,1]) {
-    const l = sph(0.12, lightMat, s*1.1, 1.75, 2.85, 10, 8);
+    const l = sph(0.12, lm, s*1.1, 1.75, 2.85, 10, 8);
     g.add(l); p.lights.push(l);
   }
   g.add(turret); p.turret = turret;
@@ -220,9 +307,9 @@ function buildTank(def: UnitDef, team: Team, p: Parts): THREE.Group {
 function buildAPC(team: Team, p: Parts): THREE.Group {
   const g = new THREE.Group();
   const a = accent(team);
-  const camo = material('camoDesert', 0xd3cbb8, 0.22);
-  const dark = material('metal', 0x343936, 0.5);
-  const tire = flat(0x242622, 0.95, 0.05);
+  const camo = material('camoDesert', 0xf2e6c6, 0.22);
+  const dark = material('metal', 0x535c54, 0.65);
+  const tire = flat(0x33352f, 0.9, 0.02);
 
   // 车体：流线型多面体
   g.add(rbox(2.9, 1.2, 5.2, camo, 0, 1.45, 0, 3, 0.1));
@@ -233,7 +320,7 @@ function buildAPC(team: Team, p: Parts): THREE.Group {
     const panel = rbox(0.1, 0.7, 4.6, dark, s*1.52, 1.45, 0, 2, 0.05);
     g.add(panel);
     // 观察窗
-    for (let i=0;i<3;i++) g.add(box(0.06, 0.25, 0.4, flat(0x1b2b33,0.25,0.6), s*1.58, 1.85, -1.5+i*1.2));
+    for (let i=0;i<3;i++) g.add(box(0.06, 0.25, 0.4, flat(0x1d4e68, 0.1, 0.15), s*1.58, 1.85, -1.5+i*1.2));
   }
   // 8 个轮子
   p.wheelSpin = [];
@@ -241,7 +328,7 @@ function buildAPC(team: Team, p: Parts): THREE.Group {
     const wz = -1.9+i*1.28;
     const w = cyl(0.62, 0.62, 0.42, 18, tire, s*1.55, 0.75, wz);
     w.rotation.z = Math.PI/2; g.add(w); p.wheelSpin.push(w);
-    const rim = cyl(0.34, 0.34, 0.44, 12, material('metal',0x5a605c,0.6), s*1.56, 0.75, wz);
+    const rim = cyl(0.34, 0.34, 0.44, 12, material('metal',0x828a80,0.75), s*1.56, 0.75, wz);
     rim.rotation.z = Math.PI/2; g.add(rim);
     const cap = cyl(0.15, 0.15, 0.46, 10, flat(0x666c68,0.45,0.65), s*1.57, 0.75, wz);
     cap.rotation.z = Math.PI/2; g.add(cap);
@@ -250,11 +337,11 @@ function buildAPC(team: Team, p: Parts): THREE.Group {
   const turret = new THREE.Group(); turret.position.set(0, 2.2, -0.3);
   turret.add(rbox(1.9, 0.6, 2.0, camo, 0, 0.3, 0, 4, 0.22));
   turret.add(zcyl(0.08, 0.08, 1.6, 10, dark, 0, 0.42, 0.9));
-  turret.add(cyl(0.3,0.3,0.12,12,flat(0x1b2b33,0.2,0.6),0,0.72,0)); // 舱盖
+  turret.add(cyl(0.3,0.3,0.12,12,flat(0x1d4e68, 0.1, 0.15),0,0.72,0)); // 舱盖
   turret.add(box(0.4, 0.08, 0.4, flat(a,0.5,0.1,a), 0, 0.65, 0.5));
   g.add(turret); p.turret = turret;
   // 车灯
-  const lm = new THREE.MeshStandardMaterial({ color:0xfff4d0, emissive:0xffeeb0, emissiveIntensity:1.7 });
+  const lm = headlightMat();
   for (const s of [-1,1]) g.add(sph(0.1, lm, s*1.0, 1.75, 2.95, 10,8));
   return g;
 }
@@ -263,10 +350,10 @@ function buildAPC(team: Team, p: Parts): THREE.Group {
 function buildSoldier(def: UnitDef, team: Team, p: Parts): THREE.Group {
   const g = new THREE.Group();
   const a = accent(team);
-  const uniform = material('fabric', def.id==='sniper'?0x55604f:def.id==='at'?0x71654c:0x6d7458, 0.03);
-  const gear = material('fabric', 0x4a4f3c, 0.05);
+  const uniform = material('fabric', def.id==='sniper'?0x74846a:def.id==='at'?0x93835f:0x8b946f, 0.03);
+  const gear = material('fabric', 0x666e52, 0.03);
   const skin = flat(0xb89978, 0.9, 0);
-  const metal = material('metal', 0x3c4140, 0.5);
+  const metal = material('metal', 0x5c625e, 0.65);
 
   // 靴子
   g.add(rbox(0.26, 0.2, 0.42, gear, -0.16, 0.1, 0.06, 2, 0.05));
@@ -297,7 +384,7 @@ function buildSoldier(def: UnitDef, team: Team, p: Parts): THREE.Group {
   const helm = sph(0.29, uniform, 0, 2.1, 0, 14, 10); helm.scale.y = 0.85; g.add(helm);
   g.add(rbox(0.58, 0.06, 0.34, uniform, 0, 2.04, 0.14, 2, 0.03));
   // 护目镜
-  g.add(box(0.4, 0.1, 0.1, flat(0x1a2a30,0.2,0.6), 0, 2.06, 0.22));
+  g.add(box(0.4, 0.1, 0.1, flat(0x1d4e68, 0.1, 0.15), 0, 2.06, 0.22));
   // 背包
   g.add(rbox(0.5, 0.55, 0.28, gear, 0, 1.4, -0.36, 2, 0.1));
   g.add(cyl(0.012, 0.016, 0.85, 5, flat(0x26282a, 0.7, 0.2), -0.2, 2.05, -0.38)); // 电台天线
@@ -365,7 +452,7 @@ function buildInfantry(def: UnitDef, team: Team, p: Parts): THREE.Group {
   }
   if (def.id === 'mortar') {
     const mortar = new THREE.Group(); mortar.position.set(0, 0, 1.15);
-    const tubeMat = material('metal', 0x3c4140, 0.55);
+    const tubeMat = material('metal', 0x5c625e, 0.65);
     mortar.add(cyl(0.55, 0.62, 0.1, 14, tubeMat, 0, 0.06, -0.25)); // 座钣
     const tube = cyl(0.13, 0.16, 1.7, 12, tubeMat, 0, 0.78, 0.05);
     tube.rotation.x = 0.62; mortar.add(tube); // 炮管高仰角
@@ -393,8 +480,8 @@ function buildInfantry(def: UnitDef, team: Team, p: Parts): THREE.Group {
 function buildSupportVehicle(def: UnitDef, team: Team, p: Parts): THREE.Group {
   const g = new THREE.Group();
   const a = accent(team);
-  const camo = material('camoGreen', 0xc9cec0, 0.28);
-  const dark = material('metal', 0x343a37, 0.55);
+  const camo = material('camoGreen', 0xe4ead6, 0.28);
+  const dark = material('metal', 0x535c54, 0.65);
   const rust = material('rust', 0x7a6a52, 0.3);
 
   g.add(rbox(3.1, 0.75, 4.6, camo, 0, 1.05, 0, 3, 0.2));
@@ -410,7 +497,7 @@ function buildSupportVehicle(def: UnitDef, team: Team, p: Parts): THREE.Group {
       spade.rotation.x = 0.5; turret.add(spade);
     }
     const gun = new THREE.Group(); gun.position.set(0, 0.6, 0.5); gun.rotation.x = 0.42;
-    gun.add(zcyl(0.26, 0.3, 3.9, 14, material('metal',0x555a56,0.6), 0,0,1.8));
+    gun.add(zcyl(0.26, 0.3, 3.9, 14, material('metal',0x7d8478,0.75), 0,0,1.8));
     gun.add(zcyl(0.4,0.4,0.35,14,dark,0,0,3.6));
     gun.add(zcyl(0.18,0.18,0.5,12,flat(0x222524,0.8,0.2),0,0,3.95));
     // 炮管抽烟装置
@@ -432,7 +519,7 @@ function buildSupportVehicle(def: UnitDef, team: Team, p: Parts): THREE.Group {
   } else if (def.id === 'aa_vehicle') {
     turret.add(rbox(2.2, 0.65, 2.2, camo, 0, 0.35, 0, 3, 0.2));
     // 相控阵雷达
-    const dish = cyl(1.15, 0.45, 0.18, 20, material('metal',0x6a706c,0.6), 0, 1.25, -0.35);
+    const dish = cyl(1.15, 0.45, 0.18, 20, material('metal',0x98a098,0.75), 0, 1.25, -0.35);
     dish.rotation.x = -0.55; turret.add(dish); p.radar=dish;
     turret.add(cyl(0.06,0.06,0.5,8,dark,0,1.0,-0.35));
     // 双联炮（朝上倾斜对空）
@@ -499,7 +586,7 @@ function buildSupportVehicle(def: UnitDef, team: Team, p: Parts): THREE.Group {
   }
   g.add(turret); p.turret=turret;
   // 车灯
-  const lm = new THREE.MeshStandardMaterial({color:0xfff4d0,emissive:0xffeeb0,emissiveIntensity:1.7});
+  const lm = headlightMat();
   for (const s of [-1,1]) g.add(sph(0.11,lm,s*1.1,1.5,2.4,10,8));
   return g;
 }
@@ -509,21 +596,21 @@ function buildSupportVehicle(def: UnitDef, team: Team, p: Parts): THREE.Group {
 function buildIFV(team: Team, p: Parts): THREE.Group {
   const g = new THREE.Group();
   const a = accent(team);
-  const camo = material('camoGreen', 0xc9cec0, 0.3);
-  const dark = material('metal', 0x343a37, 0.55);
+  const camo = material('camoGreen', 0xe4ead6, 0.3);
+  const dark = material('metal', 0x535c54, 0.65);
   g.add(rbox(3.2, 0.95, 5.0, camo, 0, 1.3, 0, 2, 0.08));
   const glacis = rbox(3.0, 0.6, 1.4, camo, 0, 1.55, 2.15, 2, 0.08);
   glacis.rotation.x = -0.28; g.add(glacis);
   for (const s of [-1, 1]) {
     g.add(rbox(0.12, 0.75, 4.8, camo, s * 2.05, 1.05, 0, 2, 0.05)); // 侧裙
-    for (let i = 0; i < 3; i++) g.add(box(0.06, 0.22, 0.4, flat(0x1b2b33, 0.25, 0.6), s * 1.63, 1.62, -1.4 + i * 1.1)); // 载员舱观察窗
+    for (let i = 0; i < 3; i++) g.add(box(0.06, 0.22, 0.4, flat(0x1d4e68, 0.1, 0.15), s * 1.63, 1.62, -1.4 + i * 1.1)); // 载员舱观察窗
   }
   addRealTracks(g, 1.72, 5.3, 0.72, p);
   const turret = new THREE.Group(); turret.position.set(0, 1.95, 0.35);
   turret.add(rbox(1.9, 0.65, 2.2, camo, 0, 0.32, 0, 3, 0.14));
   const gun = new THREE.Group(); gun.position.set(0, 0.45, 0.9);
   gun.add(zcyl(0.2, 0.24, 0.35, 12, dark, 0, 0, 0.1)); // 炮盾
-  gun.add(zcyl(0.055, 0.075, 2.9, 10, material('metal', 0x4a4e4b, 0.65), 0, 0, 1.6)); // 机关炮长身管
+  gun.add(zcyl(0.055, 0.075, 2.9, 10, material('metal', 0x6e7468, 0.8), 0, 0, 1.6)); // 机关炮长身管
   gun.add(zcyl(0.1, 0.1, 0.4, 10, dark, 0, 0, 2.85)); // 炮口制退器
   turret.add(gun); p.mainGun = gun; p.recoil = gun;
   // 双联反坦克导弹箱（炮塔右侧）
@@ -534,7 +621,7 @@ function buildIFV(team: Team, p: Parts): THREE.Group {
   }
   turret.add(atgm);
   turret.add(cyl(0.34, 0.38, 0.3, 12, dark, -0.55, 0.8, -0.5)); // 车长周视镜
-  turret.add(box(0.3, 0.22, 0.45, flat(0x1a2428, 0.2, 0.7), 0.55, 0.78, 0.55)); // 炮长瞄准镜
+  turret.add(box(0.3, 0.22, 0.45, flat(0x1d4e68, 0.1, 0.15), 0.55, 0.78, 0.55)); // 炮长瞄准镜
   for (const s of [-1, 1]) for (let i = 0; i < 3; i++) {
     const tube = cyl(0.06, 0.06, 0.38, 8, dark, s * 0.98, 0.55, 0.85 - i * 0.2);
     tube.rotation.x = 0.85; tube.rotation.z = s * 0.3; turret.add(tube); // 烟幕弹
@@ -542,7 +629,7 @@ function buildIFV(team: Team, p: Parts): THREE.Group {
   turret.add(box(0.45, 0.06, 0.3, flat(a, 0.5, 0.1, a), 0, 0.7, -0.7));
   turret.add(cyl(0.015, 0.02, 1.5, 6, flat(0x222524), -0.8, 1.3, -0.9));
   g.add(turret); p.turret = turret;
-  const lm = new THREE.MeshStandardMaterial({ color: 0xfff4d0, emissive: 0xffeeb0, emissiveIntensity: 1.7 });
+  const lm = headlightMat();
   p.lights = [];
   for (const s of [-1, 1]) { const l = sph(0.11, lm, s * 1.05, 1.7, 2.55, 10, 8); g.add(l); p.lights.push(l); }
   return g;
@@ -552,10 +639,10 @@ function buildIFV(team: Team, p: Parts): THREE.Group {
 function buildRecon(team: Team, p: Parts): THREE.Group {
   const g = new THREE.Group();
   const a = accent(team);
-  const camo = material('camoDesert', 0xd3cbb8, 0.24);
-  const dark = material('metal', 0x343936, 0.5);
-  const tire = flat(0x242622, 0.95, 0.05);
-  const glass = flat(0x1b2b33, 0.18, 0.65);
+  const camo = material('camoDesert', 0xf2e6c6, 0.24);
+  const dark = material('metal', 0x535c54, 0.65);
+  const tire = flat(0x33352f, 0.9, 0.02);
+  const glass = flat(0x1d4e68, 0.1, 0.15);
   g.add(rbox(2.5, 0.95, 4.6, camo, 0, 1.25, 0, 3, 0.12));
   const nose = rbox(2.3, 0.7, 1.3, camo, 0, 1.35, 2.2, 3, 0.12);
   nose.rotation.x = -0.2; g.add(nose);
@@ -566,13 +653,13 @@ function buildRecon(team: Team, p: Parts): THREE.Group {
   for (const s of [-1, 1]) for (const wz of [-1.55, 1.55]) {
     const w = cyl(0.66, 0.66, 0.45, 18, tire, s * 1.32, 0.72, wz);
     w.rotation.z = Math.PI / 2; g.add(w); p.wheelSpin.push(w);
-    const rim = cyl(0.34, 0.34, 0.47, 12, material('metal', 0x5a605c, 0.6), s * 1.33, 0.72, wz);
+    const rim = cyl(0.34, 0.34, 0.47, 12, material('metal', 0x828a80, 0.75), s * 1.33, 0.72, wz);
     rim.rotation.z = Math.PI / 2; g.add(rim);
   }
   // 传感器桅杆（可升降侦察桅杆 + 光电球 + 小雷达板）
   const mast = new THREE.Group(); mast.position.set(-0.7, 1.75, -1.5);
   mast.add(cyl(0.07, 0.09, 2.6, 8, dark, 0, 1.3, 0));
-  mast.add(sph(0.34, flat(0x22282c, 0.25, 0.55), 0, 2.75, 0, 14, 10));
+  mast.add(sph(0.34, flat(0x2c3e46, 0.22, 0.5), 0, 2.75, 0, 14, 10));
   mast.add(sph(0.16, flat(0x2e5a6e, 0.12, 0.4, 0x1d4256), 0, 2.72, 0.26, 10, 8));
   const plate = rbox(0.85, 0.6, 0.08, flat(0x4a4e4a, 0.5, 0.4), 0.55, 2.35, 0, 2, 0.03);
   mast.add(plate); p.radar = plate;
@@ -587,7 +674,7 @@ function buildRecon(team: Team, p: Parts): THREE.Group {
   g.add(turret); p.turret = turret;
   g.add(cyl(0.012, 0.018, 2.2, 6, flat(0x222524), 1.05, 2.6, -1.9)); // 鞭状天线
   g.add(rbox(1.6, 0.4, 0.9, material('rust', 0x7a6a52, 0.3), 0, 1.85, -1.85, 2, 0.06)); // 尾部备品箱
-  const lm = new THREE.MeshStandardMaterial({ color: 0xfff4d0, emissive: 0xffeeb0, emissiveIntensity: 1.7 });
+  const lm = headlightMat();
   p.lights = [];
   for (const s of [-1, 1]) { const l = sph(0.1, lm, s * 0.85, 1.55, 2.8, 10, 8); g.add(l); p.lights.push(l); }
   return g;
@@ -597,14 +684,14 @@ function buildRecon(team: Team, p: Parts): THREE.Group {
 function truckBase(team: Team, p: Parts, armored: boolean): { g: THREE.Group; a: number; camo: THREE.Material; dark: THREE.Material } {
   const g = new THREE.Group();
   const a = accent(team);
-  const camo = material(armored ? 'camoGreen' : 'camoDesert', armored ? 0xc9cec0 : 0xd3cbb8, 0.26);
-  const dark = material('metal', 0x343936, 0.5);
-  const tire = flat(0x242622, 0.95, 0.05);
+  const camo = material(armored ? 'camoGreen' : 'camoDesert', armored ? 0xe4ead6 : 0xf2e6c6, 0.26);
+  const dark = material('metal', 0x535c54, 0.65);
+  const tire = flat(0x33352f, 0.9, 0.02);
   g.add(rbox(2.6, 0.5, 6.2, dark, 0, 1.0, 0, 2, 0.06)); // 车架
   g.add(rbox(2.6, 1.5, 1.9, camo, 0, 2.0, 2.15, 3, 0.14)); // 驾驶室
-  g.add(box(2.2, 0.65, 0.08, flat(0x1b2b33, 0.18, 0.65), 0, 2.35, 3.12)); // 风挡
+  g.add(box(2.2, 0.65, 0.08, flat(0x1d4e68, 0.1, 0.15), 0, 2.35, 3.12)); // 风挡
   for (const s of [-1, 1]) {
-    g.add(box(0.06, 0.55, 1.2, flat(0x1b2b33, 0.18, 0.65), s * 1.32, 2.35, 2.15));
+    g.add(box(0.06, 0.55, 1.2, flat(0x1d4e68, 0.1, 0.15), s * 1.32, 2.35, 2.15));
     g.add(rbox(0.5, 0.7, 0.9, dark, s * 1.15, 1.15, 0.9, 2, 0.06)); // 油箱/工具箱
   }
   g.add(rbox(2.5, 0.35, 0.5, dark, 0, 1.15, 3.15, 2, 0.06)); // 前保险杠
@@ -612,10 +699,10 @@ function truckBase(team: Team, p: Parts, armored: boolean): { g: THREE.Group; a:
   for (const s of [-1, 1]) for (const wz of [2.05, -1.15, -2.35]) {
     const w = cyl(0.68, 0.68, 0.48, 18, tire, s * 1.35, 0.74, wz);
     w.rotation.z = Math.PI / 2; g.add(w); p.wheelSpin.push(w);
-    const rim = cyl(0.36, 0.36, 0.5, 12, material('metal', 0x5a605c, 0.6), s * 1.36, 0.74, wz);
+    const rim = cyl(0.36, 0.36, 0.5, 12, material('metal', 0x828a80, 0.75), s * 1.36, 0.74, wz);
     rim.rotation.z = Math.PI / 2; g.add(rim);
   }
-  const lm = new THREE.MeshStandardMaterial({ color: 0xfff4d0, emissive: 0xffeeb0, emissiveIntensity: 1.7 });
+  const lm = headlightMat();
   p.lights = [];
   for (const s of [-1, 1]) { const l = sph(0.11, lm, s * 0.95, 1.75, 3.18, 10, 8); g.add(l); p.lights.push(l); }
   return { g, a, camo, dark };
@@ -624,8 +711,8 @@ function truckBase(team: Team, p: Parts, armored: boolean): { g: THREE.Group; a:
 function buildSupplyTruck(team: Team, p: Parts): THREE.Group {
   const { g, a, camo, dark } = truckBase(team, p, false);
   // 篷布货厢（弧顶近似：盒体 + 顶部圆柱段）
-  g.add(rbox(2.7, 1.7, 3.9, material('fabric', 0x6d7458, 0.03), 0, 2.15, -1.15, 3, 0.18));
-  const roof = cyl(1.35, 1.35, 3.9, 14, material('fabric', 0x5c6248, 0.03), 0, 2.95, -1.15);
+  g.add(rbox(2.7, 1.7, 3.9, material('fabric', 0x9aa37e, 0.03), 0, 2.15, -1.15, 3, 0.18));
+  const roof = cyl(1.35, 1.35, 3.9, 14, material('fabric', 0x878f6a, 0.03), 0, 2.95, -1.15);
   roof.rotation.x = Math.PI / 2; roof.scale.z = 0.38; g.add(roof); // 压扁成弧顶
   for (let i = 0; i < 4; i++) g.add(box(2.76, 0.08, 0.1, dark, 0, 2.5, -2.75 + i * 1.05)); // 篷布绑带
   // 尾部敞开的补给物资：板条箱 + 油桶
@@ -647,7 +734,7 @@ function buildCommand(team: Team, p: Parts): THREE.Group {
   // 装甲指挥舱
   g.add(rbox(2.8, 1.9, 4.0, camo, 0, 2.2, -1.1, 3, 0.12));
   for (const s of [-1, 1]) {
-    for (let i = 0; i < 3; i++) g.add(box(0.06, 0.3, 0.5, flat(0x1b2b33, 0.2, 0.6), s * 1.42, 2.55, -2.4 + i * 1.2));
+    for (let i = 0; i < 3; i++) g.add(box(0.06, 0.3, 0.5, flat(0x1d4e68, 0.1, 0.15), s * 1.42, 2.55, -2.4 + i * 1.2));
     g.add(rbox(0.7, 0.55, 0.3, dark, s * 0.85, 3.35, -2.6, 2, 0.05)); // 空调外机
   }
   // 天线阵：多根鞭状天线 + 旋转小雷达碟 + 卫星天线罩
@@ -655,7 +742,7 @@ function buildCommand(team: Team, p: Parts): THREE.Group {
     g.add(cyl(0.014, 0.022, h, 6, flat(0x222524), x, 3.15 + h / 2, z));
     g.add(sph(0.05, flat(a, 0.4, 0.2, a), x, 3.15 + h, z, 8, 6));
   }
-  const dish = cyl(0.75, 0.3, 0.14, 18, material('metal', 0x8a8e88, 0.6), 0, 3.75, -1.5);
+  const dish = cyl(0.75, 0.3, 0.14, 18, material('metal', 0xb4bab0, 0.75), 0, 3.75, -1.5);
   dish.rotation.x = -0.5; g.add(dish); p.radar = dish;
   g.add(cyl(0.06, 0.06, 0.55, 8, dark, 0, 3.4, -1.5));
   const dome = sph(0.55, flat(0xb8b4a4, 0.7, 0.1), 0.75, 3.35, 0.35, 14, 10);
@@ -676,7 +763,7 @@ function buildMinelayer(team: Team, p: Parts): THREE.Group {
   // 装甲货舱 + 尾部布雷器（斜槽 + 撒布管 + 雷堆）
   g.add(rbox(2.8, 1.6, 3.4, camo, 0, 2.05, -0.75, 3, 0.12));
   for (const s of [-1, 1]) for (let i = 0; i < 2; i++)
-    g.add(box(0.06, 0.28, 0.45, flat(0x1b2b33, 0.2, 0.6), s * 1.42, 2.4, -1.6 + i * 1.3));
+    g.add(box(0.06, 0.28, 0.45, flat(0x1d4e68, 0.1, 0.15), s * 1.42, 2.4, -1.6 + i * 1.3));
   // 尾部倾斜布雷滑槽
   const chute = rbox(2.3, 0.18, 1.7, dark, 0, 1.55, -3.15, 2, 0.04);
   chute.rotation.x = 0.42; g.add(chute);
@@ -710,9 +797,9 @@ function buildMinelayer(team: Team, p: Parts): THREE.Group {
 function buildAircraft(def: UnitDef, team: Team, p: Parts): THREE.Group {
   const g = new THREE.Group();
   const a = accent(team);
-  const bodyMat = material('metal', def.id==='bomber'?0x8f8d7e:0x707d84, 0.5);
-  const dark = material('metal', 0x2f3538, 0.6);
-  const glass = new THREE.MeshPhysicalMaterial({ color:0x1a3038, roughness:0.08, metalness:0.35, transparent:true, opacity:0.72, clearcoat:0.9 });
+  const bodyMat = material('metal', def.id==='bomber'?0xb0ac96:0x93a5ae, 0.55);
+  const dark = material('metal', 0x4d585e, 0.7);
+  const glass = glassMat();
 
   if (def.id === 'heli') {
     // 武装直升机：流线机身 + 座舱 + 旋翼 + 武器挂架
@@ -735,7 +822,7 @@ function buildAircraft(def: UnitDef, team: Team, p: Parts): THREE.Group {
     // 旋翼模糊盘：远看是转动的桨盘而非静止桨叶
     const blur = new THREE.Mesh(
       cacheGeo('rotorBlur', () => new THREE.CircleGeometry(3.85, 40)),
-      new THREE.MeshBasicMaterial({ color: 0x2c2f2e, transparent: true, opacity: 0.24, side: THREE.DoubleSide, depthWrite: false })
+      new THREE.MeshBasicMaterial({ color: 0x2c2f2e, transparent: true, opacity: 0.16, side: THREE.DoubleSide, depthWrite: false })
     );
     blur.rotation.x = -Math.PI / 2; blur.position.y = 1.27; g.add(blur);
     g.add(rotor); p.rotor=rotor;
@@ -744,7 +831,7 @@ function buildAircraft(def: UnitDef, team: Team, p: Parts): THREE.Group {
       const exh = cyl(0.17, 0.21, 0.7, 10, dark, s * 0.55, 0.62, -1.15);
       exh.rotation.x = Math.PI / 2 - 0.25; g.add(exh);
     }
-    g.add(sph(0.3, flat(0x22282c, 0.25, 0.55), 0, -0.62, 2.15, 14, 10));
+    g.add(sph(0.3, flat(0x2c3e46, 0.22, 0.5), 0, -0.62, 2.15, 14, 10));
     g.add(sph(0.13, flat(0x2e5a6e, 0.12, 0.4, 0x1d4256), 0, -0.68, 2.4, 10, 8));
     // 尾桨
     const tr = new THREE.Group(); tr.position.set(0.25,0.55,-4.9);
@@ -774,12 +861,12 @@ function buildAircraft(def: UnitDef, team: Team, p: Parts): THREE.Group {
     }
     g.add(rotor); p.rotor=rotor;
     // 传感器球
-    g.add(sph(0.22,flat(0x1a2428,0.15,0.6),0,-0.25,0.85,12,10));
+    g.add(sph(0.22,flat(0x1d4e68,0.08,0.15),0,-0.25,0.85,12,10));
     g.add(sph(0.1,flat(0x3a7a9a,0.2,0.4,0x2a6a8a),0,-0.32,0.98,8,6));
     g.add(box(0.3,0.06,0.3,flat(a,0.5,0.1,a),0,0.18,0.7));
   } else if (def.id === 'loitering') {
     // 巡飞弹：X 型翼 + 筒状弹体 + 尾部推进螺旋桨 + 头部战斗部/光电头
-    const fus = cyl(0.3, 0.34, 3.4, 14, material('metal', 0x7a7d72, 0.45), 0, 0, 0);
+    const fus = cyl(0.3, 0.34, 3.4, 14, material('metal', 0xa2a696, 0.55), 0, 0, 0);
     fus.rotation.x = Math.PI / 2; g.add(fus);
     g.add(cone(0.3, 0.8, 14, flat(0x8a4a3a, 0.55, 0.25), 0, 0, 2.05).rotateX(Math.PI / 2)); // 战斗部
     g.add(sph(0.17, flat(0x1a2428, 0.15, 0.6), 0, -0.28, 1.45, 12, 10)); // 光电头
@@ -794,7 +881,7 @@ function buildAircraft(def: UnitDef, team: Team, p: Parts): THREE.Group {
     // 尾部推进桨模糊盘
     const prop = new THREE.Mesh(
       cacheGeo('lmProp', () => new THREE.CircleGeometry(0.85, 24)),
-      new THREE.MeshBasicMaterial({ color: 0x2c2f2e, transparent: true, opacity: 0.3, side: THREE.DoubleSide, depthWrite: false })
+      new THREE.MeshBasicMaterial({ color: 0x2c2f2e, transparent: true, opacity: 0.2, side: THREE.DoubleSide, depthWrite: false })
     );
     prop.position.z = -1.85; g.add(prop);
     g.add(cyl(0.09, 0.12, 0.3, 8, dark, 0, 0, -1.78).rotateX(Math.PI / 2));
@@ -870,9 +957,9 @@ function buildAircraft(def: UnitDef, team: Team, p: Parts): THREE.Group {
 function buildStructure(def: UnitDef, team: Team, p: Parts): THREE.Group {
   const g = new THREE.Group();
   const a = accent(team);
-  const concrete = material('concrete', 0xd8d6cc, 0.02);
-  const darkConcrete = material('concrete', 0x8a8a86, 0.02);
-  const metal = material('metal', 0x5a6260, 0.6);
+  const concrete = material('concrete', 0xe8e6da, 0.02);
+  const darkConcrete = material('concrete', 0xaeada2, 0.02);
+  const metal = material('metal', 0x7e8a86, 0.7);
   const rust = material('rust', 0x8a7355, 0.3);
 
   if (def.id === 'bunker') {
@@ -893,7 +980,7 @@ function buildStructure(def: UnitDef, team: Team, p: Parts): THREE.Group {
     // 伪装网支架
     for (const s of [-1,1]) for (const t of [-1,1]) g.add(cyl(0.04,0.04,1.4,6,rust,s*2.8,3.9,t*2.8));
     // 墙面污渍/破损混凝土块
-    const stain = flat(0x4c4a42, 0.97, 0);
+    const stain = flat(0x6e6a5c, 0.95, 0);
     g.add(box(1.6, 1.1, 0.06, stain, -1.9, 1.1, 3.24));
     g.add(box(1.1, 0.8, 0.06, stain, 2.2, 2.2, 3.24));
     g.add(box(0.06, 1.4, 1.8, stain, 3.24, 1.2, -1.2));
@@ -904,7 +991,7 @@ function buildStructure(def: UnitDef, team: Team, p: Parts): THREE.Group {
     g.add(rbox(10,4.2,7.5,concrete,0,2.1,0,3,0.2));
     g.add(rbox(10.6,0.4,8.1,darkConcrete,0,4.4,0,2,0.1));
     // 窗户（带玻璃）
-    const glass = new THREE.MeshPhysicalMaterial({color:0x1c3038,roughness:0.15,metalness:0.4,clearcoat:0.8});
+    const glass = glassMat();
     for (const s of [-1,1]) {
       for (let row=0;row<2;row++) for (let col=0;col<3;col++) {
         g.add(box(0.9,0.85,0.12,glass,s*2.8,1.4+row*1.5,-2.2+col*2.2));
@@ -930,20 +1017,20 @@ function buildStructure(def: UnitDef, team: Team, p: Parts): THREE.Group {
     }
     // 旗杆与军旗
     g.add(cyl(0.07,0.07,6,10,metal,4.2,7.2,-2.5));
-    const flagMat = new THREE.MeshStandardMaterial({color:a,roughness:0.8,side:THREE.DoubleSide});
+    const flagMat = new THREE.MeshStandardMaterial({color:a,roughness:0.72,metalness:0.05,emissive:a,emissiveIntensity:0.22,envMapIntensity:0.6,side:THREE.DoubleSide});
     const flagGeo = cacheGeo('flag',()=>{
       const sh=new THREE.Shape(); sh.moveTo(0,0); sh.lineTo(2.2,0); sh.lineTo(2.2,1.2); sh.lineTo(0,1.2); sh.closePath();
       return new THREE.ShapeGeometry(sh);
     });
     const flag = new THREE.Mesh(flagGeo,flagMat); flag.position.set(4.25,9.0,-2.5); flag.rotation.y=0.3; g.add(flag);
     // 外墙污渍与空调外机等市政细节
-    const stain2 = flat(0x55534a, 0.97, 0);
+    const stain2 = flat(0x767264, 0.95, 0);
     g.add(box(2.2, 1.6, 0.06, stain2, -3.4, 1.2, 3.79));
     g.add(box(1.5, 2.4, 0.06, stain2, 3.8, 1.8, 3.79));
     for (const s of [-1, 1]) g.add(rbox(0.8, 0.6, 0.35, metal, s * 4.4, 2.6, 3.7, 2, 0.05));
     // 沙袋工事
     for (const s of [-1,1]) for (let i=0;i<5;i++) {
-      const bag = sph(0.35,flat(0x8a7a58,0.95,0),s*5.3+(i%2)*0.2,0.3+Math.floor(i/2)*0.45,2+i*0.3,10,8);
+      const bag = sph(0.35,flat(0xb3a075,0.92,0),s*5.3+(i%2)*0.2,0.3+Math.floor(i/2)*0.45,2+i*0.3,10,8);
       bag.scale.set(1.2,0.7,0.8); g.add(bag);
     }
   } else if (def.id === 'radar') {
@@ -952,7 +1039,7 @@ function buildStructure(def: UnitDef, team: Team, p: Parts): THREE.Group {
     // 抛物面雷达
     const dish = new THREE.Mesh(
       cacheGeo('radarDish',()=>new THREE.SphereGeometry(2.2,20,12,0,Math.PI*2,0,Math.PI*0.35)),
-      material('metal',0x9aa09c,0.6)
+      material('metal',0xc2c8c0,0.7)
     );
     dish.rotation.x=-0.7; dish.position.y=4.4; dish.castShadow=true; g.add(dish); p.radar=dish;
     // 馈源
@@ -968,6 +1055,26 @@ export interface BuiltModel { group: THREE.Group; parts: Parts; }
 
 // 把 root 下非动画网格按材质合并（保留 keep 集合及其子树不动）。
 // 坦克类模型从 ~80 个 draw call 降到 ~15 个，移动端帧率关键优化。
+// mergeGeometries 硬性要求：所有几何 index 有无一致、属性名集一致、morph 一致。
+// RoundedBox/Extrude 无 index，Box/Cylinder/Sphere/Shape 有 index，混合同材质必失败
+// （控制台 index 1/2/7/8/13 报错即此因）。合并前统一：转非索引、只留
+// position/normal/uv、缺 uv 补零、清 morph 与 groups，保证零报错、部件不丢。
+function normalizeForMerge(src: THREE.BufferGeometry): THREE.BufferGeometry {
+  let geo = src.index ? src.toNonIndexed() : src;
+  for (const name of Object.keys(geo.attributes)) {
+    if (name !== 'position' && name !== 'normal' && name !== 'uv') geo.deleteAttribute(name);
+  }
+  if (!geo.getAttribute('normal')) geo.computeVertexNormals();
+  if (!geo.getAttribute('uv')) {
+    const n = geo.getAttribute('position').count;
+    geo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(n * 2), 2));
+  }
+  geo.morphAttributes = {};
+  geo.morphTargetsRelative = false;
+  geo.clearGroups();
+  return geo;
+}
+
 function mergeStatic(root: THREE.Object3D, keep: Set<THREE.Object3D>) {
   root.updateMatrixWorld(true);
   const inv = new THREE.Matrix4().copy(root.matrixWorld).invert();
@@ -977,16 +1084,10 @@ function mergeStatic(root: THREE.Object3D, keep: Set<THREE.Object3D>) {
     if (keep.has(node)) return;
     if ((node as THREE.Mesh).isMesh) {
       const mesh = node as THREE.Mesh;
-      const geo = mesh.geometry.clone();
-      geo.applyMatrix4(new THREE.Matrix4().multiplyMatrices(inv, mesh.matrixWorld));
-      // 统一属性集，避免 mergeGeometries 因属性不一致失败
-      for (const name of Object.keys(geo.attributes)) {
-        if (name !== 'position' && name !== 'normal' && name !== 'uv') geo.deleteAttribute(name);
-      }
-      if (!geo.getAttribute('uv')) {
-        const n = geo.getAttribute('position').count;
-        geo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(n * 2), 2));
-      }
+      if (Array.isArray(mesh.material)) return; // 多材质网格不参与合并，原样保留
+      const cloned = mesh.geometry.clone();
+      cloned.applyMatrix4(new THREE.Matrix4().multiplyMatrices(inv, mesh.matrixWorld));
+      const geo = normalizeForMerge(cloned);
       const mat = mesh.material as THREE.Material;
       if (!byMat.has(mat)) byMat.set(mat, []);
       byMat.get(mat)!.push(geo);
@@ -1006,6 +1107,8 @@ function mergeStatic(root: THREE.Object3D, keep: Set<THREE.Object3D>) {
       }
       continue;
     }
+    merged.computeBoundingSphere();
+    if (geos.length > 1) for (const geo of geos) geo.dispose(); // 合并已拷贝数据
     const m = new THREE.Mesh(merged, mat);
     m.castShadow = !(mat as THREE.MeshStandardMaterial).transparent;
     m.receiveShadow = true;
@@ -1060,5 +1163,13 @@ export function buildModel(def: UnitDef, team: Team): BuiltModel {
   if (p.squad) mergeStatic(p.squad, new Set());
   if (p.rotor) mergeStatic(p.rotor, new Set());
   if (p.tailRotor) mergeStatic(p.tailRotor, new Set());
+  // 接触阴影贴片：增强落地感（真实阴影之外补一层 AO）
+  if (def.category !== 'aircraft') {
+    const [cw, cd] = def.id === 'hq' ? [14, 11]
+      : def.category === 'structure' ? [9.5, 9.5]
+      : def.category === 'infantry' || def.id === 'engineer' ? [5.2, 4.4]
+      : [7.2, 8.6];
+    group.add(contactShadow(cw, cd, def.category === 'structure' ? 0.26 : 0.19));
+  }
   return { group, parts: p };
 }

@@ -10,16 +10,16 @@ type ComposerBundle = {
   grade: import('three/examples/jsm/postprocessing/ShaderPass.js').ShaderPass;
 };
 
-// 色彩分级（线性 HDR 域，OutputPass 之前）：轻微去饱和 + 冷阴影/暖高光分离 + 暗角。
-// 这是“电影感战场”与“卡通鲜艳”的分水岭，成本只有一次全屏采样。
+// 色彩分级（线性 HDR 域，OutputPass 之前）：通透上午风格——提阴影、增饱和、轻 S 曲线、弱暗角。
+// 能见度优先：不再用 teal-orange 与重颗粒把战场压暗，成本只有一次全屏采样。
 const GradeShader = {
   uniforms: {
     tDiffuse: { value: null as THREE.Texture | null },
     uAspect: { value: 1.6 },
-    uVignette: { value: 0.34 },
-    uSaturation: { value: 0.92 },
+    uVignette: { value: 0.13 },
+    uSaturation: { value: 1.10 },
     uTime: { value: 0 },
-    uGrain: { value: 0.016 },
+    uGrain: { value: 0.005 },
   },
   vertexShader: `varying vec2 vUv;
     void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
@@ -31,19 +31,18 @@ const GradeShader = {
     void main(){
       vec4 c = texture2D(tDiffuse, vUv);
       float lum = dot(c.rgb, vec3(0.2126, 0.7152, 0.0722));
-      // 电影感 teal-orange（克制版）：阴影青蓝、高光暖橙，中间调保持中性
-      vec3 shadowTint = vec3(0.90, 0.98, 1.10);
-      vec3 highTint = vec3(1.10, 1.0, 0.86);
-      float shW = 1.0 - smoothstep(0.0, 0.5, lum);
-      float hiW = smoothstep(0.5, 1.35, lum);
-      c.rgb *= mix(vec3(1.0), shadowTint, shW * 0.55);
-      c.rgb *= mix(vec3(1.0), highTint, hiW * 0.6);
-      // 轻微 S 曲线：压黑位、提对比，黄昏画面更沉
-      c.rgb = c.rgb * c.rgb * (3.0 - 2.0 * clamp(c.rgb, 0.0, 1.0)) * 0.22 + c.rgb * 0.82;
+      // 提阴影：暗部抬升一档带天光蓝，背阳面/战壕内保持可读
+      float shW = 1.0 - smoothstep(0.0, 0.45, lum);
+      c.rgb += vec3(0.030, 0.036, 0.044) * shW;
+      // 高光仅留一丝暖意（上午阳光），不做 teal-orange 分离
+      float hiW = smoothstep(0.55, 1.4, lum);
+      c.rgb *= mix(vec3(1.0), vec3(1.04, 1.0, 0.94), hiW * 0.5);
+      // 轻 S 曲线：只提一点对比，不压黑位
+      c.rgb = c.rgb * c.rgb * (3.0 - 2.0 * clamp(c.rgb, 0.0, 1.0)) * 0.12 + c.rgb * 0.92;
       lum = dot(c.rgb, vec3(0.2126, 0.7152, 0.0722));
       c.rgb = mix(vec3(lum), c.rgb, uSaturation);
-      // 胶片颗粒（暗部更明显，模拟高感光黄昏拍摄）
-      float grain = (ghash(vUv * vec2(1920.0, 1080.0)) - 0.5) * uGrain * (1.3 - clamp(lum, 0.0, 1.0));
+      // 极轻颗粒（仅防色带，不再模拟高感光）
+      float grain = (ghash(vUv * vec2(1920.0, 1080.0)) - 0.5) * uGrain;
       c.rgb += grain;
       // 暗角：把视线收回战场中央
       vec2 d = (vUv - 0.5) * vec2(uAspect, 1.0);
@@ -104,12 +103,12 @@ export class PostFX {
   private applyQualityParams() {
     if (!this.bundle) return;
     const high = this.quality === 'high';
-    // Bloom 只给炮火/爆炸/太阳高光留辉光，阈值压高避免整屏发雾
-    this.bundle.bloom.strength = high ? 0.34 : 0.2;
-    this.bundle.bloom.radius = high ? 0.55 : 0.42;
-    this.bundle.bloom.threshold = high ? 0.84 : 0.88; // 只给火光/晚霞高光
-    this.bundle.grade.uniforms.uVignette.value = high ? 0.38 : 0.32;
-    this.bundle.grade.uniforms.uGrain.value = high ? 0.02 : 0.014;
+    // Bloom 只给炮火/爆炸/日盘留辉光；上午场景整体更亮，阈值再抬高避免整屏发雾
+    this.bundle.bloom.strength = high ? 0.28 : 0.18;
+    this.bundle.bloom.radius = high ? 0.5 : 0.4;
+    this.bundle.bloom.threshold = high ? 0.92 : 0.95; // 只给火光
+    this.bundle.grade.uniforms.uVignette.value = high ? 0.16 : 0.12;
+    this.bundle.grade.uniforms.uGrain.value = high ? 0.008 : 0.005;
   }
 
   private async ensureComposer() {

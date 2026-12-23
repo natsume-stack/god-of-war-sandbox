@@ -113,14 +113,14 @@ export class Unit {
     this.healthGroup = new THREE.Group();
     this.healthGroup.position.y = this.modelHeight() + 0.6;
     this.healthBg = new THREE.Mesh(
-      new THREE.PlaneGeometry(2.3, 0.13),
-      new THREE.MeshBasicMaterial({ color: 0x101614, transparent: true, opacity: 0.62, depthTest: false })
+      new THREE.PlaneGeometry(2.3, 0.1),
+      new THREE.MeshBasicMaterial({ color: 0x141a16, transparent: true, opacity: 0.48, depthTest: false })
     );
     this.healthBg.renderOrder = 20;
     const fillW = 2.2;
     this.healthFill = new THREE.Mesh(
-      new THREE.PlaneGeometry(fillW, 0.07),
-      new THREE.MeshBasicMaterial({ color: TEAM_COLOR[opts.team], depthTest: false })
+      new THREE.PlaneGeometry(fillW, 0.055),
+      new THREE.MeshBasicMaterial({ color: TEAM_COLOR[opts.team], transparent: true, opacity: 0.92, depthTest: false })
     );
     this.healthFill.position.z = 0.01;
     this.healthFill.renderOrder = 21;
@@ -133,13 +133,13 @@ export class Unit {
     // 图标精灵（卡片实体图标一致）
     this.iconSprite = makeIconSprite(opts.def.icon);
     this.iconSprite.position.set(-1.5, this.modelHeight() + 0.6, 0);
-    this.iconSprite.scale.setScalar(0.5);
+    this.iconSprite.scale.setScalar(0.42);
     this.group.add(this.iconSprite);
 
     // 选中光环
     this.ring = new THREE.Mesh(
-      new THREE.RingGeometry(2.52, 2.62, 48),
-      new THREE.MeshBasicMaterial({ color: 0xcfe4da, transparent: true, opacity: 0.55, side: THREE.DoubleSide, depthWrite: false })
+      new THREE.RingGeometry(2.56, 2.63, 48),
+      new THREE.MeshBasicMaterial({ color: 0xcfe4da, transparent: true, opacity: 0.34, side: THREE.DoubleSide, depthWrite: false })
     );
     this.ring.rotation.x = -Math.PI / 2;
     this.ring.position.y = 0.05;
@@ -394,17 +394,17 @@ export class Unit {
       const proneTarget = this.state === 'attacking' && this.speedNow < 0.6 ? 1 : 0;
       this.proneK += (proneTarget - this.proneK) * Math.min(1, dt * 2.6);
       const bob = this.state === 'moving' ? Math.abs(Math.sin(this.t * 7.5 + this.id)) * 0.09 : 0;
-      this.parts.squad.position.y = bob - this.proneK * 0.62;
-      this.parts.squad.rotation.x = -this.proneK * 0.42;
+      this.parts.squad.position.y = bob - this.proneK * 0.5;
+      this.parts.squad.rotation.x = this.proneK * 0.36; // 向前俯身低姿射击
       const spread = 1 + (this.state === 'moving' ? 0.16 : 0.05);
-      this.parts.squad.scale.set(spread, 1 - this.proneK * 0.34, spread);
+      this.parts.squad.scale.set(spread, 1 - this.proneK * 0.22, spread);
     }
 
     // 选中环脉冲
     if (this.selecting) {
       const s = 1 + Math.sin(this.t * 4) * 0.06;
       this.ring.scale.setScalar(s);
-      (this.ring.material as THREE.MeshBasicMaterial).opacity = 0.35 + Math.sin(this.t * 4) * 0.15;
+      (this.ring.material as THREE.MeshBasicMaterial).opacity = 0.27 + Math.sin(this.t * 4) * 0.08;
     }
 
     this.lastPos.copy(this.group.position);
@@ -446,7 +446,7 @@ function makeIconSprite(icon: string): THREE.Sprite {
     tex.colorSpace = THREE.SRGBColorSpace;
     iconCache.set(icon, tex);
   }
-  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false, opacity: 0.82 }));
+  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false, opacity: 0.6 }));
   sprite.renderOrder = 30;
   return sprite;
 }
