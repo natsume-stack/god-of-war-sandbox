@@ -181,8 +181,9 @@ export class Combat {
       const inRange = u.target && distToTarget <= u.def.range;
       const canTarget = u.target && (u.def.targets === 'both' ||
         (u.def.targets === 'air' && u.target.def.air) || (u.def.targets === 'ground' && !u.target.def.air));
-      // 驻足条件：非突入模式，且射击目标不是近在咫尺需要抢占的 HQ
-      const holdPosition = inRange && canTarget && !u.assaultMode;
+      // 驻足条件：非突入模式、非玩家手动移动指令期；否则玩家下令移动会被射程内目标锁死原地
+      const hasManualOrder = !!u.moveGoal && now < u.manualUntil;
+      const holdPosition = inRange && canTarget && !u.assaultMode && !hasManualOrder;
 
       if (u.def.speed > 0 && u.moveGoal && (!holdPosition || !canTarget)) {
         const dist = u.position.distanceTo(u.moveGoal);
@@ -348,7 +349,8 @@ export class Combat {
       const dd = u.position.distanceTo(other.position);
       if (dd < 3 && dd > 0.01) { sep.add(_v3.subVectors(u.position, other.position).divideScalar(dd)); neighbors++; }
     }
-    if (neighbors) sep.divideScalar(neighbors).multiplyScalar(1.3);
+    // 限制分离力上限，避免密集编队时分离向量反向抵消前进方向导致单位原地卡死
+    if (neighbors) sep.divideScalar(neighbors).multiplyScalar(0.45);
     _v1.add(sep).normalize();
 
     const jamSlow = this.d.now() < u.slowUntil ? 0.55 : 1;

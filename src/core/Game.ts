@@ -71,17 +71,27 @@ export class Game {
   private camQuat = new THREE.Quaternion();
   private lastContestToast = 0;
   private strategicWarned = false;
+  private isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
+    (typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches);
+  private maxDpr: number;
+  private perfAcc = 0;
+  private perfFrames = 0;
+  private pointerCount = 0;
+  private tapStart: { id: number; x: number; y: number; t: number } | null = null;
+  private pickCenter = new THREE.Vector3();
+  private pickPoint = new THREE.Vector3();
 
   constructor(cfg: GameConfig) {
     this.mode = cfg.mode;
     this.difficulty = cfg.difficulty;
     const container = cfg.container;
+    this.maxDpr = Math.min(window.devicePixelRatio || 1, this.isMobile ? 1 : 1.25);
 
-    this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
-    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
+    this.renderer = new THREE.WebGLRenderer({ antialias: !this.isMobile, powerPreference: 'high-performance', stencil: false });
+    this.renderer.setPixelRatio(this.maxDpr);
     this.renderer.setSize(container.clientWidth, container.clientHeight);
     this.renderer.shadowMap.enabled = true;
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.shadowMap.type = this.isMobile ? THREE.PCFShadowMap : THREE.PCFSoftShadowMap;
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.1;
@@ -90,7 +100,7 @@ export class Game {
     this.scene = new THREE.Scene();
     this.camera = new THREE.PerspectiveCamera(52, container.clientWidth / container.clientHeight, 0.5, 2000);
     this.terrain = createTerrain(this.scene, cfg.seed);
-    const sky = createSky(this.scene);
+    const sky = createSky(this.scene, this.isMobile);
     this.rig = new CameraRig(this.camera, this.renderer.domElement, this.terrain.heightAt, FIELD_SIZE / 2);
     this.postfx = new PostFX(this.renderer, this.scene, this.camera, container.clientWidth, container.clientHeight);
     this.effects = new Effects(this.scene);
@@ -200,8 +210,13 @@ export class Game {
 
   private bindEvents() {
     const el = this.renderer.domElement;
+    // 禁用浏览器默认手势（下拉刷新/双指缩放/滚动），否则移动端 pointercancel 会导致相机与点击失灵
+    el.style.touchAction = 'none';
     el.addEventListener('pointermove', (e) => this.onPointerMove(e));
     el.addEventListener('pointerdown', (e) => this.onPointerDown(e));
+    window.addEventListener('pointerup', (e) => this.onPointerUp(e));
+    window.addEventListener('pointercancel', (e) => this.onPointerUp(e));
+    window.addEventListener('blur', () => { this.pointerCount = 0; this.tapStart = null; });
     el.addEventListener('contextmenu', (e) => { e.preventDefault(); this.clearSelection(); });
   }
 
@@ -220,8 +235,28 @@ export class Game {
     requestAnimationFrame(this.loop);
     if (!this.running) return;
     const nowMs = performance.now();
+    const frameMs = nowMs - this.lastTime;
+    // 自适应分辨率：持续掉帧时降像素比保流畅，稳定后缓慢恢复
+    if (frameMs > 0 && frameMs < 500) {
+      this.perfAcc += frameMs;
+      this.perfFrames++;
+      if (this.perfAcc > 1500) {
+        const avg = this.perfAcc / this.perfFrames;
+        const cur = this.renderer.getPixelRatio();
+        let next = cur;
+        if (avg > 30 && cur > 0.7) next = Math.max(0.7, cur - 0.15);
+        else if (avg < 16 && cur < this.maxDpr) next = Math.min(this.maxDpr, cur + 0.1);
+        if (Math.abs(next - cur) > 0.01) {
+          this.renderer.setPixelRatio(next);
+          const el = this.renderer.domElement.parentElement!;
+          this.renderer.setSize(el.clientWidth, el.clientHeight);
+          this.postfx.setSize(el.clientWidth, el.clientHeight);
+        }
+        this.perfAcc = 0; this.perfFrames = 0;
+      }
+    }
     // 允许更大的单帧步长，避免低帧率设备上游戏时间严重滞后；上限 0.1 秒防止物理爆炸
-    let dt = Math.min((nowMs - this.lastTime) / 1000, 0.1);
+    let dt = Math.min(frameMs / 1000, 0.1);
     this.lastTime = nowMs;
     if (this.paused || this.gameOver) dt = 0;
 
@@ -312,37 +347,58 @@ export class Game {
 
   isPlacingFocus() { return this.command.placingFocus; }
 
-  private onPointerMove(e: PointerEvent) {
+  private updatePointer(e: PointerEvent) {
     const rect = this.renderer.domElement.getBoundingClientRect();
     this.pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
     this.pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+  }
+
+  private onPointerMove(e: PointerEvent) {
+    this.updatePointer(e);
     if (this.selectedCard) this.updateDeployPreview();
   }
 
   private onPointerDown(e: PointerEvent) {
-    if (e.button !== 0 || this.gameOver || this.paused) return;
-    this.raycaster.setFromCamera(this.pointer, this.camera);
-
-    // 点选单位
-    const hits = this.raycaster.intersectObjects(this.units.filter(u => u.alive()).map(u => u.group), true);
-    if (hits.length) {
-      let obj: THREE.Object3D | null = hits[0].object;
-      while (obj && !(obj as any).userData.unitId) obj = obj.parent;
-      if (!obj) {
-        // 向上查找匹配的 unit group
-        for (const u of this.units) {
-          if (hits[0].object.parent === u.group || u.group.getObjectById(hits[0].object.id)) { obj = u.group; (obj as any).userData.unitId = u.id; break; }
-        }
-      }
-      if (obj && (obj as any).userData.unitId) {
-        const u = this.units.find(x => x.id === (obj as any).userData.unitId);
-        if (u && u.team === 'blue') {
-          this.selectUnit(u);
-          if (this.selectedCard) this.selectCard(null);
-          return;
-        }
-      }
+    this.pointerCount++;
+    // 触屏点按没有 hover 事件，必须在 down 时同步射线坐标，否则部署/移动会命中错误位置
+    this.updatePointer(e);
+    if (e.button !== 0 || this.gameOver || this.paused || !e.isPrimary || this.pointerCount > 1) {
+      this.tapStart = null;
+      return;
     }
+    this.tapStart = { id: e.pointerId, x: e.clientX, y: e.clientY, t: performance.now() };
+  }
+
+  private onPointerUp(e: PointerEvent) {
+    this.pointerCount = Math.max(0, this.pointerCount - 1);
+    const tap = this.tapStart;
+    this.tapStart = null;
+    if (!tap || tap.id !== e.pointerId || this.gameOver || this.paused) return;
+    // 拖动视角不触发点击/部署/移动指令，避免误操作与卡顿感
+    if (Math.hypot(e.clientX - tap.x, e.clientY - tap.y) > 8 || performance.now() - tap.t > 600) return;
+    this.updatePointer(e);
+    this.handleTap();
+  }
+
+  // 轻量单位拾取：射线到单位中心距离判定，O(n) 且无需遍历数百个子网格
+  private pickUnit(): Unit | null {
+    this.raycaster.setFromCamera(this.pointer, this.camera);
+    const ray = this.raycaster.ray;
+    let best: Unit | null = null;
+    let bestAlong = Infinity;
+    for (const u of this.units) {
+      if (!u.alive()) continue;
+      this.pickCenter.set(u.position.x, u.position.y + u.modelHeight() * 0.5 * u.def.scale, u.position.z);
+      const r = Math.max(2.8, ray.origin.distanceTo(this.pickCenter) * 0.012, u.def.scale * 2.4);
+      if (ray.distanceSqToPoint(this.pickCenter) > r * r) continue;
+      const along = ray.origin.distanceToSquared(this.pickCenter);
+      if (along < bestAlong) { bestAlong = along; best = u; }
+    }
+    return best;
+  }
+
+  private handleTap() {
+    this.raycaster.setFromCamera(this.pointer, this.camera);
 
     // 指定进攻区域
     if (this.command.placingFocus) {
@@ -352,6 +408,14 @@ export class Game {
         this.effects.jamPulse(hit.point, 34, 0xff8a5a);
         this.ui.setActiveDoctrine('breakthrough');
       }
+      return;
+    }
+
+    // 点选己方单位
+    const picked = this.pickUnit();
+    if (picked && picked.team === 'blue') {
+      this.selectUnit(picked);
+      if (this.selectedCard) this.selectCard(null);
       return;
     }
 
@@ -366,11 +430,12 @@ export class Game {
     if (this.selectedUnit) {
       const hit = this.raycaster.intersectObject(this.terrain.mesh, false)[0];
       if (hit) {
-        this.selectedUnit.moveGoal = hit.point.clone();
+        this.pickPoint.copy(hit.point);
+        this.selectedUnit.moveGoal = this.pickPoint.clone();
         this.selectedUnit.state = 'moving';
         this.selectedUnit.manualUntil = this.elapsed + 12; // 手动指挥保护 12 秒
         this.selectedUnit.assaultMode = false;
-        this.effects.jamPulse(hit.point, 4, 0x6fd0ff);
+        this.effects.jamPulse(this.pickPoint, 4, 0x6fd0ff);
       }
     }
   }

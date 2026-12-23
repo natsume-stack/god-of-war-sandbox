@@ -35,13 +35,17 @@ function fail(res: Res, msg: string, code = 200) {
 
 export default async function handler(req: Req, res: Res) {
   if (req.method === 'OPTIONS') { res.writeHead?.(204, CORS); res.end?.(); return; }
+  const b = await readBody(req);
+  const a = String(b.action || req.query?.action || 'health');
+
+  // health 无需等待 TiDB 建表往返，首屏状态检测立即返回
+  if (a === 'health') return ok(res, { service: 'war-sandbox', db: 'tidb', time: now() });
+
   try {
     await ensureSchema();
   } catch (e: any) {
     return fail(res, '数据库初始化失败: ' + (e?.message || e));
   }
-  const b = await readBody(req);
-  const a = String(b.action || req.query?.action || 'health');
 
   try {
     switch (a) {

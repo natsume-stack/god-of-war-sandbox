@@ -29,7 +29,8 @@ const PALETTES: Record<TexKind, Palette> = {
   fabric:     { base:[64,74,58],  dark:[42,50,40],  light:[92,102,82],  accent:[110,116,92] },
 };
 
-const SIZE = 512;
+// 256px 足够战术视角平铺，相比 512px 减少 4 倍像素计算与显存
+const SIZE = 256;
 const cache = new Map<string, PBRSet>();
 
 function clamp(v: number, a = 0, b = 255) { return v < a ? a : v > b ? b : v; }
@@ -41,9 +42,9 @@ function mix3(a: [number,number,number], b: [number,number,number], t: number): 
 // 生成单种纹理的高度场（用于法线与 AO）
 function heightField(kind: TexKind, x: number, y: number, seed: number): number {
   const nx = x / SIZE, ny = y / SIZE;
-  const f1 = fbm(nx*6, ny*6, seed, 5);
-  const f2 = fbm(nx*24, ny*24, seed+41, 4);
-  const ridged = ridgedNoise(nx*10, ny*10, seed+97, 3);
+  const f1 = fbm(nx*6, ny*6, seed, 3);
+  const f2 = fbm(nx*24, ny*24, seed+41, 2);
+  const ridged = ridgedNoise(nx*10, ny*10, seed+97, 2);
   switch (kind) {
     case 'grass':
       // 草叶簇：高频细碎 + 低频起伏
@@ -86,9 +87,11 @@ function camoMask(nx: number, ny: number, seed: number, level: number): number {
 }
 
 export function getPBR(kind: TexKind, seed = 1, repeat = 1): PBRSet {
-  const key = `${kind}|${seed}|${repeat}`;
+  // 同材质同平铺只生成一次；不同 seed 仅用于首次生成时的随机图样，避免启动阶段重复生成几十套 512² 贴图
+  const key = `${kind}|${repeat}`;
   const hit = cache.get(key);
   if (hit) return hit;
+  seed = 7;
 
   const albedo = document.createElement('canvas');
   const normal = document.createElement('canvas');
@@ -201,7 +204,7 @@ export function getPBR(kind: TexKind, seed = 1, repeat = 1): PBRSet {
     const t = new THREE.CanvasTexture(c);
     t.wrapS = t.wrapT = THREE.RepeatWrapping;
     t.repeat.set(repeat, repeat);
-    t.anisotropy = 8;
+    t.anisotropy = 4;
     if (srgb) t.colorSpace = THREE.SRGBColorSpace;
     t.needsUpdate = true;
     return t;

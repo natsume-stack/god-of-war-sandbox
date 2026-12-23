@@ -11,7 +11,7 @@
 *{box-sizing:border-box;margin:0;padding:0}
 html,body,#app{width:100%;height:100%;overflow:hidden;background:var(--bg);color:var(--txt);font-family:var(--font-b)}
 button{font-family:inherit;cursor:pointer;color:inherit;border:none;background:none}
-canvas{display:block}
+canvas{display:block;touch-action:none}
 
 /* ===== 通用 ===== */
 .hud{position:absolute;inset:0;pointer-events:none;user-select:none;z-index:10}

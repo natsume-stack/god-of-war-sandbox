@@ -87,7 +87,8 @@ async function buildSchema() {
       INDEX idx_room_seq (room_code, seq)
     ) ENGINE=InnoDB`,
   ];
-  for (const sql of ddl) await p.execute(sql);
+  // 4 条 DDL 并行下发，冷启动从 4 次跨区 RTT 降到 1 次
+  await Promise.all(ddl.map(sql => p.execute(sql)));
 }
 
 export function now(): string {

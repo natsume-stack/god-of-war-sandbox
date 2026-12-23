@@ -14,7 +14,7 @@ function mat(kind: Parameters<typeof pbrMaterial>[0], seed: number, color: numbe
 
 // 通用：把位置数组批量塞进一个 InstancedMesh
 function instanced(group: THREE.Group, geo: THREE.BufferGeometry, material: THREE.Material,
-  items: { x:number;y:number;z:number;rx?:number;ry?:number;rz?:number;sx?:number;sy?:number;sz?:number }[], cast = true) {
+  items: { x:number;y:number;z:number;rx?:number;ry?:number;rz?:number;sx?:number;sy?:number;sz?:number }[], cast = false) {
   const inst = new THREE.InstancedMesh(geo, material, items.length);
   const dummy = new THREE.Object3D();
   items.forEach((it, i) => {
@@ -173,7 +173,7 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
       cross.position.y = 17; tower.add(cross);
       const cross2 = new THREE.Mesh(new THREE.BoxGeometry(10, 0.4, 0.4), towerMat);
       cross2.position.y = 21; tower.add(cross2);
-      tower.traverse(o => { (o as THREE.Mesh).castShadow = true; });
+      tower.traverse(o => { (o as THREE.Mesh).castShadow = false; });
       p.add(tower);
     }
   }

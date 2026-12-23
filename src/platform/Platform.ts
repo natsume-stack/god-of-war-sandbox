@@ -21,7 +21,7 @@ const API = '/api/game'; // 同源部署；本地 dev 时由 vite proxy 转发
 
 async function call(action: string, data: Record<string, any> = {}): Promise<any> {
   const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), 8000);
+  const timer = setTimeout(() => ctrl.abort(), 4000);
   try {
     const r = await fetch(API, {
       method: 'POST',
@@ -133,7 +133,7 @@ export class Platform {
         }
         this.onRoomUpdate?.({ ...this.room, events, maxSeq: r.maxSeq });
       }
-      if (this.polling) this.pollTimer = setTimeout(tick, 500);
+      if (this.polling) this.pollTimer = setTimeout(tick, 700);
     };
     tick();
   }

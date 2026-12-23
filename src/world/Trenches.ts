@@ -171,7 +171,7 @@ export function buildTrenchVisuals(group: THREE.Group, heightAt: (x:number,z:num
   }
   bagA.count = na; bagB.count = nb;
   bagA.instanceMatrix.needsUpdate = bagB.instanceMatrix.needsUpdate = true;
-  bagA.castShadow = bagB.castShadow = true;
+  bagA.castShadow = bagB.castShadow = false;
   bagA.receiveShadow = bagB.receiveShadow = true;
   group.add(bagA, bagB);
 
@@ -195,7 +195,7 @@ export function buildTrenchVisuals(group: THREE.Group, heightAt: (x:number,z:num
   }
   wire.count = wi;
   wire.instanceMatrix.needsUpdate = true;
-  wire.castShadow = true;
+  wire.castShadow = false;
   group.add(wire);
 
   // --- 木桩（铁丝网支撑） ---
@@ -217,7 +217,7 @@ export function buildTrenchVisuals(group: THREE.Group, heightAt: (x:number,z:num
   }
   stakes.count = si;
   stakes.instanceMatrix.needsUpdate = true;
-  stakes.castShadow = true;
+  stakes.castShadow = false;
   group.add(stakes);
 
   // --- 壕底木板步道（暗色，沿前沿壕稀疏铺设） ---

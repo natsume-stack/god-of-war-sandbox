@@ -23,6 +23,15 @@ const myTeam = (params.get('team') === 'red' ? 'red' : 'blue') as 'blue' | 'red'
 if (mode === 'pvp') game.setupPvp(myTeam);
 game.start();
 
+// 首帧渲染完成后淡出加载提示
+requestAnimationFrame(() => requestAnimationFrame(() => {
+  const boot = document.getElementById('boot');
+  if (boot) {
+    boot.classList.add('done');
+    setTimeout(() => boot.remove(), 400);
+  }
+}));
+
 // 调试/自动化接口
 (window as any).__game = game;
 (window as any).__defs = DEF_BY_ID;
