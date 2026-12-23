@@ -42,6 +42,7 @@ export class CameraRig {
   private mouseX = -1;
   private mouseY = -1;
   private mouseOnCanvas = false;
+  private panAnchorX = 0; private panAnchorY = 0; private panActive = false;
 
   constructor(camera: THREE.PerspectiveCamera, dom: HTMLElement, heightAt: (x:number,z:number)=>number, bound: number) {
     this.camera = camera;
@@ -112,6 +113,7 @@ export class CameraRig {
     }
     if (this.pointers.size > 2) return;
     this.lastX = e.clientX; this.lastY = e.clientY;
+    this.panAnchorX = e.clientX; this.panAnchorY = e.clientY; this.panActive = false;
     if (e.pointerType === 'touch') {
       // 单指拖动 = 平移地图（框选模式下让给 Game 拉框）
       this.panning = this.touchPanEnabled;
@@ -167,6 +169,13 @@ export class CameraRig {
       return;
     }
     if (!this.dragging && !this.panning) return;
+    // 平移死区：手指点按时的微小抖动不挪地图，点选/部署落点稳定
+    if (this.panning && !this.panActive) {
+      if (Math.hypot(e.clientX - this.panAnchorX, e.clientY - this.panAnchorY) < 7) return;
+      this.panActive = true;
+      this.lastX = e.clientX; this.lastY = e.clientY;
+      return;
+    }
     const dx = e.clientX - this.lastX;
     const dy = e.clientY - this.lastY;
     this.lastX = e.clientX; this.lastY = e.clientY;
@@ -184,10 +193,19 @@ export class CameraRig {
   private onUp = (e: PointerEvent) => {
     try { this.dom.releasePointerCapture?.(e.pointerId); } catch {}
     this.pointers.delete(e.pointerId);
+    if (this.pointers.size >= 2) {
+      // 三指抬起一指：以剩余两指重建捏合基线，避免视角跳变
+      const [a, b] = [...this.pointers.values()];
+      this.pinchDist = Math.hypot(a.x - b.x, a.y - b.y) || 1;
+      this.pinchCx = (a.x + b.x) / 2; this.pinchCy = (a.y + b.y) / 2;
+      this.pinchAngle = Math.atan2(b.y - a.y, b.x - a.x);
+      return;
+    }
     if (this.pointers.size === 1) {
       // 双指抬起一指后，剩余手指无缝接管单指平移
       const [p] = [...this.pointers.values()];
       this.lastX = p.x; this.lastY = p.y;
+      this.panAnchorX = p.x; this.panAnchorY = p.y; this.panActive = false;
       this.panning = p.type === 'touch' ? this.touchPanEnabled : false;
       this.dragging = false;
       this.pinchDist = 0;

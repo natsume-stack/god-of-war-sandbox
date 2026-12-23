@@ -29,6 +29,8 @@ export class GameUI {
   private mapT = 0;
   private capT = 0;
   private toastTimers: number[] = [];
+  private coarse = typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches;
+  private returnedToMenu = false;
 
   constructor(game: Game) {
     this.game = game;
@@ -53,7 +55,7 @@ export class GameUI {
         <div class="top-right">
           <div class="stat"><span class="l">指挥点</span><span class="v credit-num" id="credit">0</span></div>
           <div class="stat"><span class="l">击毁</span><span class="v" id="kill">0</span></div>
-          <div class="stat"><span class="l">损失</span><span class="v" id="loss">0</span></div>
+          <div class="stat stat-loss"><span class="l">损失</span><span class="v" id="loss">0</span></div>
           <div class="stat"><span class="l">作战时长</span><span class="v" id="time">00:00</span></div>
           <div class="speed-group" role="group" aria-label="游戏速度">
             <button class="speed-btn active" data-speed="1" title="正常速度">1×</button>
@@ -151,7 +153,7 @@ export class GameUI {
         }).join('')}
       </div>
       <div id="orderbar" class="panel corner">
-        <div class="order-title"><span>编队指令</span><b id="sel-count">未选中 · 指令作用于全军</b></div>
+        <div class="order-title"><span>编队指令</span><b id="sel-count">未选中 · 指令作用于全军</b><button id="order-toggle" aria-expanded="true">收起</button></div>
         <div class="order-grid">
           <button class="order-btn" data-order="advance">进攻推进<kbd>F</kbd></button>
           <button class="order-btn" data-order="hold">固守<kbd>H</kbd></button>
@@ -187,12 +189,14 @@ export class GameUI {
             <li><b>单指拖动</b>平移地图，<b>点按</b>选单位/部署/下达移动</li>
             <li><b>双指捏合</b>缩放，<b>双指扭转</b>旋转，双指拖动平移</li>
             <li>点「框选」后单指拖动拉框选编队，选完自动恢复平移</li>
-            <li>技能/指令按钮均可点按；小地图点按跳视角，⤢ 放大</li>
+            <li>技能/部署：点地图或拖动定落点，再点「确认」执行，防误触</li>
+            <li>指令栏可折叠；小地图点按跳视角，⤢ 放大</li>
             <li>部署预览射程圈与合法区颜色同电脑端</li>
           </ul></div>
         </div>
         <p class="help-note">炮火与空袭有预警圈和落弹延迟，并会造成友军伤害（35%），落点避开己方部队。烟幕可压制区域内敌军命中与射速，适合掩护推进与撤退。</p>
       </div>
+      <div id="aimbar"><span id="aim-label"></span><button class="btn primary" id="aim-confirm">确认</button><button class="btn" id="aim-cancel">取消</button></div>
       <div id="cardbar"><div class="cat-tabs" id="cat-tabs"></div><div class="cards" id="cards"></div></div>
     `;
     this.root.appendChild(hud);
@@ -244,6 +248,19 @@ export class GameUI {
       this.game.rig.edgeScrollEnabled = !this.game.rig.edgeScrollEnabled;
       this.syncTransport();
     });
+    // 指令栏折叠：移动端默认折叠，露出战场
+    const orderbar = hud.querySelector('#orderbar') as HTMLElement;
+    const orderToggle = hud.querySelector('#order-toggle') as HTMLButtonElement;
+    const setOrderCollapsed = (v: boolean) => {
+      orderbar.classList.toggle('collapsed', v);
+      orderToggle.textContent = v ? '展开' : '收起';
+      orderToggle.setAttribute('aria-expanded', String(!v));
+    };
+    if (this.coarse || window.innerWidth <= 820 || window.innerHeight <= 560) setOrderCollapsed(true);
+    orderToggle.addEventListener('click', () => setOrderCollapsed(!orderbar.classList.contains('collapsed')));
+    // 落点确认条
+    hud.querySelector('#aim-confirm')!.addEventListener('click', () => this.game.confirmAim());
+    hud.querySelector('#aim-cancel')!.addEventListener('click', () => this.game.cancelAimPoint());
     // 小地图：点击/拖动跳视角 + 放大切换
     const mapEl = hud.querySelector('#minimap') as HTMLElement;
     let mapDrag = false;
@@ -254,9 +271,9 @@ export class GameUI {
       const z = ((e.clientY - r.top) / r.height) * half * 2 - half;
       this.game.rig.focusOn(x, z);
     };
-    mapEl.addEventListener('pointerdown', (e) => { mapDrag = true; mapEl.setPointerCapture?.(e.pointerId); mapJump(e); });
+    mapEl.addEventListener('pointerdown', (e) => { e.preventDefault(); mapDrag = true; try { mapEl.setPointerCapture?.(e.pointerId); } catch {} mapJump(e); });
     mapEl.addEventListener('pointermove', (e) => { if (mapDrag) mapJump(e); });
-    mapEl.addEventListener('pointerup', () => { mapDrag = false; });
+    mapEl.addEventListener('pointerup', (e) => { mapDrag = false; try { mapEl.releasePointerCapture?.(e.pointerId); } catch {} });
     mapEl.addEventListener('pointercancel', () => { mapDrag = false; });
     hud.querySelector('#btn-map-size')!.addEventListener('click', () => {
       hud.querySelector('#rightpanel')!.classList.toggle('map-large');
@@ -503,8 +520,15 @@ export class GameUI {
 
 
   private startGame(mode: 'pve' | 'pvp') {
+    if (this.returnedToMenu && mode === 'pve') this.game.reset();
+    this.returnedToMenu = false;
     const menu = this.root.querySelector('#menu') as HTMLElement;
     if (menu) menu.style.display = 'none';
+    this.closeModal();
+    this.hideResult();
+    this.pauseEl.style.display = 'none';
+    const help = this.hud.querySelector('#help-panel') as HTMLElement;
+    if (help) help.style.display = 'none';
     this.hud.style.display = 'block';
     const badge = this.hud.querySelector('#mode-badge')!;
     badge.innerHTML = mode === 'pve' ? `模式 <b>PVE</b> · ${this.difficulty === 'recruit' ? '新兵' : this.difficulty === 'veteran' ? '老兵' : '精英'}` : `模式 <b>PVP</b> · 实时对战`;
@@ -608,9 +632,16 @@ export class GameUI {
     });
   }
 
+  private cardInfoTimer = 0;
   private onCardClick(def: UnitDef) {
     if (!this.game.canDeploy(def)) { this.toast(`指挥点不足（需要 ${def.cost}）`, 'warn'); return; }
-    this.game.selectCard(this.game.getActiveCard()?.id === def.id ? null : def);
+    const selecting = this.game.getActiveCard()?.id !== def.id;
+    this.game.selectCard(selecting ? def : null);
+    if (selecting && this.coarse) {
+      this.showCardInfo(def);
+      window.clearTimeout(this.cardInfoTimer);
+      this.cardInfoTimer = window.setTimeout(() => this.hideCardInfo(), 2600);
+    } else if (!selecting) this.hideCardInfo();
   }
 
   private showCardInfo(def: UnitDef) {
@@ -750,7 +781,26 @@ export class GameUI {
   }
 
   hideResult() { this.resultEl.style.display = 'none'; }
-  showMenu() { const m = this.root.querySelector('#menu') as HTMLElement; if (m) m.style.display = 'flex'; this.hud.style.display = 'none'; }
+  showMenu() {
+    this.returnedToMenu = true;
+    const m = this.root.querySelector('#menu') as HTMLElement;
+    if (m) { m.style.display = 'flex'; m.scrollTop = 0; }
+    this.hud.style.display = 'none';
+    this.hideAimConfirm();
+    this.hideCardInfo();
+    const help = this.hud.querySelector('#help-panel') as HTMLElement;
+    if (help) help.style.display = 'none';
+  }
+  showAimConfirm(label: string, confirmText: string) {
+    const bar = this.hud.querySelector('#aimbar') as HTMLElement;
+    (this.hud.querySelector('#aim-label') as HTMLElement).textContent = label;
+    (this.hud.querySelector('#aim-confirm') as HTMLElement).textContent = confirmText;
+    bar.classList.add('show');
+    this.hideCardInfo();
+  }
+  hideAimConfirm() {
+    this.hud?.querySelector('#aimbar')?.classList.remove('show');
+  }
 
   private togglePause() {
     this.game.togglePause();
@@ -798,8 +848,17 @@ export class GameUI {
     if (k === 'b') { this.game.setBoxSelectMode(!this.game.boxSelectMode); return; }
   };
 
+  private uiT = 1;
   update(_dt: number) {
     if (this.hud.style.display === 'none') return;
+    // DOM 更新节流到 10Hz：每帧写 textContent/querySelectorAll 是移动端掉帧源
+    this.uiT += _dt;
+    this.mapT += _dt;
+    const mapInterval = this.coarse ? 0.16 : 0.08;
+    if (this.mapT > mapInterval) { this.mapT = 0; this.drawMinimap(); }
+    if (this.uiT < 0.1) return;
+    _dt = this.uiT;
+    this.uiT = 0;
     const game = this.game;
     this.creditEl.textContent = String(game.getCredit());
     const t = game.getElapsed();
@@ -866,8 +925,6 @@ export class GameUI {
       }
     }
 
-    this.mapT += _dt;
-    if (this.mapT > 0.08) { this.mapT = 0; this.drawMinimap(); }
   }
 
   private updateSkillButtons() {

@@ -118,7 +118,9 @@ export class Game {
   private perfAcc = 0;
   private perfFrames = 0;
   private pointerCount = 0;
-  private tapStart: { id: number; x: number; y: number; t: number } | null = null;
+  private tapStart: { id: number; x: number; y: number; t: number; type: string } | null = null;
+  /** 触屏落点确认：先点/拖出落点，点确认条才部署/释放，防误触 */
+  private pendingAim: { kind: 'deploy' | 'skill' | 'focus'; x: number; z: number } | null = null;
   private pickCenter = new THREE.Vector3();
   private pickPoint = new THREE.Vector3();
 
@@ -126,10 +128,10 @@ export class Game {
     this.mode = cfg.mode;
     this.difficulty = cfg.difficulty;
     const container = cfg.container;
-    this.maxDpr = Math.min(window.devicePixelRatio || 1, this.isMobile ? 1 : 1.25);
+    this.maxDpr = Math.min(window.devicePixelRatio || 1, this.isMobile ? 1.5 : 1.25);
 
     this.renderer = new THREE.WebGLRenderer({ antialias: !this.isMobile, powerPreference: 'high-performance', stencil: false });
-    this.renderer.setPixelRatio(this.maxDpr);
+    this.renderer.setPixelRatio(this.isMobile ? Math.min(1.25, this.maxDpr) : this.maxDpr);
     this.renderer.setSize(container.clientWidth, container.clientHeight);
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = this.isMobile ? THREE.PCFShadowMap : THREE.PCFSoftShadowMap;
@@ -144,6 +146,7 @@ export class Game {
     const sky = createSky(this.scene, this.isMobile);
     this.rig = new CameraRig(this.camera, this.renderer.domElement, this.terrain.heightAt, FIELD_SIZE / 2);
     this.postfx = new PostFX(this.renderer, this.scene, this.camera, container.clientWidth, container.clientHeight);
+    if (this.isMobile) this.postfx.setQuality('low'); // 粗指针设备（含桌面 UA 的 iPad）一律直渲保帧率
     this.effects = new Effects(this.scene);
 
     this.tactical = new TacticalSystem();
@@ -251,6 +254,8 @@ export class Game {
     window.addEventListener('keydown', unlock);
     this.onResize = this.onResize.bind(this);
     window.addEventListener('resize', this.onResize);
+    window.addEventListener('orientationchange', this.onResize);
+    window.visualViewport?.addEventListener('resize', this.onResize);
   }
 
   private bindEvents() {
@@ -260,8 +265,8 @@ export class Game {
     el.addEventListener('pointermove', (e) => this.onPointerMove(e));
     el.addEventListener('pointerdown', (e) => this.onPointerDown(e));
     window.addEventListener('pointerup', (e) => this.onPointerUp(e));
-    window.addEventListener('pointercancel', (e) => this.onPointerUp(e));
-    window.addEventListener('blur', () => { this.pointerCount = 0; this.tapStart = null; });
+    window.addEventListener('pointercancel', (e) => this.onPointerCancel(e));
+    window.addEventListener('blur', () => { this.pointerCount = 0; this.tapStart = null; this.boxState = null; this.rightDown = null; if (this.boxEl) this.boxEl.style.display = 'none'; });
     el.addEventListener('contextmenu', (e) => { e.preventDefault(); });
   }
 
@@ -386,9 +391,45 @@ export class Game {
   selectCard(def: UnitDef | null) {
     this.clearDeployPreview();
     this.selectedCard = def;
+    this.clearPendingAim();
     if (def) { this.cancelSkill(); this.clearSelection(true); }
     this.ui.setActiveCard(def?.id || null);
     this.refreshDeployZones();
+    this.refreshTouchPan();
+  }
+
+  /** 瞄准/部署/框选时单指拖动用于瞄准或拉框，不平移地图（双指仍可平移缩放） */
+  private refreshTouchPan() {
+    this.rig.setTouchPanEnabled(!this.boxSelectMode && !this.selectedCard && !this.aimingSkill && !this.command.placingFocus);
+  }
+  private clearPendingAim() {
+    this.pendingAim = null;
+    this.ui?.hideAimConfirm();
+  }
+  cancelAimPoint() { this.clearPendingAim(); }
+  confirmAim() {
+    const p = this.pendingAim;
+    if (!p) return;
+    if (p.kind === 'deploy' && this.selectedCard) {
+      const u = this.deploy(this.selectedCard, p.x, p.z, 'blue');
+      if (u) {
+        this.clearPendingAim();
+        if (!this.continuousDeploy) this.selectCard(null);
+      }
+      return; // 部署失败（非法区/点数不足）保留落点，可改点位置
+    }
+    this.clearPendingAim();
+    if (p.kind === 'skill' && this.aimingSkill) this.fireSkill(this.aimingSkill, p.x, p.z);
+    else if (p.kind === 'focus') this.applyFocusPoint(p.x, p.z);
+  }
+  private applyFocusPoint(x: number, z: number) {
+    this.command.setFocus(x, z);
+    const hit = new THREE.Vector3(x, this.terrain.heightAt(x, z), z);
+    this.effects.jamPulse(hit, 34, 0xff8a5a);
+    this.ui.setActiveDoctrine('breakthrough');
+    const enemyHq = this.units.find(u => u.def.id === 'hq' && u.team === 'red' && u.alive()) || null;
+    this.command.issueOrders(0, this.elapsed, this.units.filter(u => u.team === 'blue'), enemyHq, 1, true);
+    this.refreshTouchPan();
   }
 
   getActiveCard(): UnitDef | null { return this.selectedCard; }
@@ -407,6 +448,7 @@ export class Game {
     this.command.beginFocusPlacement();
     this.selectCard(null);
     this.clearSelection(true);
+    this.refreshTouchPan();
   }
 
   setAllocation(key: 'industry'|'finance'|'tech', value: number) {
@@ -424,7 +466,7 @@ export class Game {
 
   setBoxSelectMode(v: boolean) {
     this.boxSelectMode = v;
-    this.rig.setTouchPanEnabled(!v);
+    this.refreshTouchPan();
     this.ui.syncTransport();
   }
   setContinuousDeploy(v: boolean) {
@@ -434,8 +476,9 @@ export class Game {
 
   /** Esc 逐级取消：技能瞄准 → 进攻区域标定 → 部署卡 → 选中编队 */
   cancelCurrent(): boolean {
+    if (this.pendingAim) { this.clearPendingAim(); return true; }
     if (this.aimingSkill) { this.cancelSkill(); return true; }
-    if (this.command.placingFocus) { this.command.clearFocus(); this.ui.setActiveDoctrine(this.command.doctrine); return true; }
+    if (this.command.placingFocus) { this.command.clearFocus(); this.ui.setActiveDoctrine(this.command.doctrine); this.refreshTouchPan(); return true; }
     if (this.selectedCard) { this.selectCard(null); return true; }
     if (this.boxSelectMode) { this.setBoxSelectMode(false); return true; }
     if (this.selectedUnits.length) { this.clearSelection(); return true; }
@@ -603,12 +646,16 @@ export class Game {
     this.selectCard(null);
     this.command.clearFocus();
     this.aimingSkill = id;
-    this.ui.toast(`${st.def.name}：点击地图指定目标区域（Esc 取消）`, 'good');
+    this.clearPendingAim();
+    this.refreshTouchPan();
+    this.ui.toast(`${st.def.name}：点地图选落点，再点确认释放`, 'good');
     this.ui.syncTransport();
   }
 
   cancelSkill() {
     this.aimingSkill = null;
+    this.clearPendingAim();
+    this.refreshTouchPan();
     if (this.skillPreview) {
       this.scene.remove(this.skillPreview);
       disposeGroup(this.skillPreview);
@@ -763,8 +810,10 @@ export class Game {
   private updateSkillPreview() {
     if (!this.aimingSkill) return;
     const def = SKILL_DEFS[this.aimingSkill];
-    this.raycaster.setFromCamera(this.pointer, this.camera);
-    const hit = this.raycaster.intersectObject(this.terrain.mesh, false)[0];
+    const hit = this.pendingAim?.kind === 'skill'
+      ? { point: new THREE.Vector3(this.pendingAim.x, 0, this.pendingAim.z) }
+      : (() => { this.raycaster.setFromCamera(this.pointer, this.camera);
+          return this.raycaster.intersectObject(this.terrain.mesh, false)[0]; })();
     if (!hit) { if (this.skillPreview) this.skillPreview.visible = false; return; }
     if (!this.skillPreview || (this.skillPreview as any).skillId !== def.id) {
       if (this.skillPreview) { this.scene.remove(this.skillPreview); disposeGroup(this.skillPreview); }
@@ -817,11 +866,13 @@ export class Game {
       return;
     }
     if (e.button !== 0 || this.gameOver || !e.isPrimary || this.pointerCount > 1) {
+      // 第二指落下 = 双指手势，取消点按/框选，避免捏合后误部署、误选
       this.tapStart = null;
       this.boxState = null;
+      if (this.boxEl) this.boxEl.style.display = 'none';
       return;
     }
-    this.tapStart = { id: e.pointerId, x: e.clientX, y: e.clientY, t: performance.now() };
+    this.tapStart = { id: e.pointerId, x: e.clientX, y: e.clientY, t: performance.now(), type: e.pointerType };
     // 框选：PC 左键拖动；移动端需先开启框选模式。部署/技能/标定状态下不拉框。
     const canBox = !this.selectedCard && !this.aimingSkill && !this.command.placingFocus &&
       (e.pointerType !== 'touch' || this.boxSelectMode);
@@ -859,10 +910,47 @@ export class Game {
     const tap = this.tapStart;
     this.tapStart = null;
     if (!tap || tap.id !== e.pointerId || this.gameOver || this.paused) return;
-    // 拖动视角不触发点击/部署/移动指令，避免误操作与卡顿感
-    if (Math.hypot(e.clientX - tap.x, e.clientY - tap.y) > 8 || performance.now() - tap.t > 600) return;
+    const dist = Math.hypot(e.clientX - tap.x, e.clientY - tap.y);
+    const isTouch = tap.type === 'touch' || e.pointerType === 'touch';
     this.updatePointer(e);
-    this.handleTap(e.shiftKey);
+    // 瞄准状态下拖动 = 移动落点预览，松手只定落点、等确认，不直接释放
+    if (isTouch && dist > 14 && (this.selectedCard || this.aimingSkill || this.command.placingFocus)) {
+      this.setPendingAimFromPointer();
+      return;
+    }
+    // 拖动视角不触发点击/部署/移动指令；触屏手指抖动大，阈值放宽
+    if (dist > (isTouch ? 14 : 8) || performance.now() - tap.t > (isTouch ? 800 : 600)) return;
+    this.handleTap(e.shiftKey, isTouch);
+  }
+
+  /** 系统手势/来电等打断：只清理状态，绝不触发点按（旧版 cancel 走 up 会误部署） */
+  private onPointerCancel(e: PointerEvent) {
+    this.pointerCount = Math.max(0, this.pointerCount - 1);
+    if (this.tapStart?.id === e.pointerId) this.tapStart = null;
+    if (this.boxState?.id === e.pointerId) this.boxState = null;
+    if (this.boxEl) this.boxEl.style.display = 'none';
+    this.rightDown = null;
+  }
+
+  private setPendingAimFromPointer() {
+    const hit = this.groundHit();
+    if (!hit) return;
+    if (this.aimingSkill) {
+      const def = SKILL_DEFS[this.aimingSkill];
+      this.pendingAim = { kind: 'skill', x: hit.x, z: hit.z };
+      this.ui.showAimConfirm(`${def.name}落点已定，可再点地图改位置`, '确认释放');
+    } else if (this.command.placingFocus) {
+      this.pendingAim = { kind: 'focus', x: hit.x, z: hit.z };
+      this.ui.showAimConfirm('进攻区域已定，可再点地图改位置', '确认进攻');
+    } else if (this.selectedCard) {
+      const ok = this.canDeployAt('blue', hit.x, hit.z) && this.canDeploy(this.selectedCard);
+      this.pendingAim = { kind: 'deploy', x: hit.x, z: hit.z };
+      this.ui.showAimConfirm(
+        ok ? `${this.selectedCard.name}部署点已定，可再点地图改位置` : '此处不能部署（需己方半场/已占补给点），请改点位置',
+        '确认部署');
+    }
+    this.updateDeployPreview();
+    this.updateSkillPreview();
   }
 
   private selectInBox(b: { x0: number; y0: number; x1: number; y1: number; additive: boolean }) {
@@ -910,29 +998,15 @@ export class Game {
     return best;
   }
 
-  private handleTap(shift = false) {
-    // 战术技能落点
-    if (this.aimingSkill) {
+  private handleTap(shift = false, isTouch = false) {
+    // 战术技能 / 进攻区域 / 部署：触屏先定落点等确认，鼠标直接执行
+    if (this.aimingSkill || this.command.placingFocus || this.selectedCard) {
+      if (isTouch) { this.setPendingAimFromPointer(); return; }
       const hit = this.groundHit();
-      if (hit) this.fireSkill(this.aimingSkill, hit.x, hit.z);
-      return;
-    }
-    // 指定进攻区域
-    if (this.command.placingFocus) {
-      const hit = this.groundHit();
-      if (hit) {
-        this.command.setFocus(hit.x, hit.z);
-        this.effects.jamPulse(hit, 34, 0xff8a5a);
-        this.ui.setActiveDoctrine('breakthrough');
-        const enemyHq = this.units.find(u => u.def.id === 'hq' && u.team === 'red' && u.alive()) || null;
-        this.command.issueOrders(0, this.elapsed, this.units.filter(u => u.team === 'blue'), enemyHq, 1, true);
-      }
-      return;
-    }
-    // 部署（优先于点选，避免点到己方单位旁部署失败）
-    if (this.selectedCard) {
-      const hit = this.groundHit();
-      if (hit) {
+      if (!hit) return;
+      if (this.aimingSkill) this.fireSkill(this.aimingSkill, hit.x, hit.z);
+      else if (this.command.placingFocus) this.applyFocusPoint(hit.x, hit.z);
+      else if (this.selectedCard) {
         const u = this.deploy(this.selectedCard, hit.x, hit.z, 'blue');
         if (u && !this.continuousDeploy && !shift) this.selectCard(null);
       }
@@ -990,7 +1064,9 @@ export class Game {
 
   private updateDeployPreview() {
     if (!this.selectedCard) return;
-    const hit = this.groundHit();
+    const hit = this.pendingAim?.kind === 'deploy'
+      ? new THREE.Vector3(this.pendingAim.x, 0, this.pendingAim.z)
+      : this.groundHit();
     if (!hit) { if (this.deployPreview) this.deployPreview.visible = false; return; }
     const x = hit.x, z = hit.z;
     if (!this.deployPreview || (this.deployPreview as any).defId !== this.selectedCard.id) {
@@ -1239,6 +1315,7 @@ export class Game {
 
   private onResize() {
     const el = this.renderer.domElement.parentElement!;
+    if (!el.clientWidth || !el.clientHeight) return;
     this.camera.aspect = el.clientWidth / el.clientHeight;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(el.clientWidth, el.clientHeight);
@@ -1251,6 +1328,8 @@ export class Game {
     this.boxEl?.remove();
     this.rig.dispose();
     window.removeEventListener('resize', this.onResize);
+    window.removeEventListener('orientationchange', this.onResize);
+    window.visualViewport?.removeEventListener('resize', this.onResize);
     this.capture.dispose();
     this.platform.dispose();
     this.ui.dispose();
