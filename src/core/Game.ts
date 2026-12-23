@@ -17,10 +17,21 @@ import { CaptureZones, CaptureZone } from '../systems/CaptureZones';
 import { SiegeSystem } from '../systems/Siege';
 import { trenchCoverAt } from '../world/Trenches';
 import { BREACH_RATIO } from '../systems/Siege';
+import { QualityGovernor, QualityMode, QualityState } from './Quality';
 
 export type GameMode = 'pve' | 'pvp' | 'sandbox';
 
 export type SkillId = 'artillery' | 'smoke' | 'airstrike';
+
+/** 部署数量选择：固定数量或 MAX（按指挥点/人口可负担数，上限 BATCH_MAX） */
+export type DeployQtyChoice = 1 | 3 | 5 | 'max';
+export const BATCH_MAX = 20;
+
+export interface DeployPlanPoint { x: number; z: number; legal: boolean; affordable: boolean; }
+export interface QualityInfo {
+  mode: string; fps: number; pixelRatio: number;
+  width: number; height: number; postfx: string; shadows: boolean;
+}
 
 export interface SkillDef {
   id: SkillId; name: string; code: string; cost: number; cooldown: number;
@@ -91,8 +102,27 @@ export class Game {
   speedMult: 1 | 2 = 1;
   /** 移动端框选模式（单指拖动拉框而非平移地图） */
   boxSelectMode = false;
-  /** 连续部署开关（或部署时按住 Shift） */
-  continuousDeploy = false;
+  /** 连续部署开关（默认开：部署后保持卡片选中，Esc/右键/再点卡取消；或按住 Shift） */
+  continuousDeploy = true;
+  /** 部署数量选择（记住上次，默认 ×3 编队一次放出） */
+  deployQtyChoice: DeployQtyChoice = (() => {
+    try {
+      const v = localStorage.getItem('war_deploy_qty');
+      return v === 'max' ? 'max' : v === '1' ? 1 : v === '5' ? 5 : 3;
+    } catch { return 3; }
+  })();
+  /** PC 拖线部署：按住拖出一条线，松手沿线均布部署 */
+  private deployDrag: { id: number; x0: number; z0: number; x1: number; z1: number; sx: number; sy: number } | null = null;
+  private previewLabel = '';
+  /** 科技升级钩子（父级/玩法系统接线；未接时 UI 给占位提示） */
+  onTechUpgrade?: (id: string) => void;
+  private techUiTimer = 0;
+  quality!: QualityGovernor;
+  private qualityMode: string = 'auto';
+  private qualityState: { pixelRatio: number; postfx: string; shadows: boolean } =
+    { pixelRatio: 1, postfx: 'medium', shadows: true };
+  private sunLight: THREE.DirectionalLight | null = null;
+  private fpsEma = 60;
   private aimingSkill: SkillId | null = null;
   private skillCdUntil: Record<SkillId, number> = { artillery: 0, smoke: 0, airstrike: 0 };
   private pendingStrikes: PendingStrike[] = [];
@@ -114,9 +144,6 @@ export class Game {
   private strategicWarned = false;
   private isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
     (typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches);
-  private maxDpr: number;
-  private perfAcc = 0;
-  private perfFrames = 0;
   private pointerCount = 0;
   private tapStart: { id: number; x: number; y: number; t: number; type: string } | null = null;
   /** 触屏落点确认：先点/拖出落点，点确认条才部署/释放，防误触 */
@@ -128,10 +155,11 @@ export class Game {
     this.mode = cfg.mode;
     this.difficulty = cfg.difficulty;
     const container = cfg.container;
-    this.maxDpr = Math.min(window.devicePixelRatio || 1, this.isMobile ? 1.5 : 1.25);
+    const nativeDpr = window.devicePixelRatio || 1;
 
     this.renderer = new THREE.WebGLRenderer({ antialias: !this.isMobile, powerPreference: 'high-performance', stencil: false });
-    this.renderer.setPixelRatio(this.isMobile ? Math.min(1.25, this.maxDpr) : this.maxDpr);
+    // 起始 DPR 用原生值不封顶（旧版封顶 1.25 导致画面发糊）；流畅度由 QualityGovernor 自适应调度
+    this.renderer.setPixelRatio(nativeDpr);
     this.renderer.setSize(container.clientWidth, container.clientHeight);
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = this.isMobile ? THREE.PCFShadowMap : THREE.PCFSoftShadowMap;
@@ -144,9 +172,18 @@ export class Game {
     this.camera = new THREE.PerspectiveCamera(52, container.clientWidth / container.clientHeight, 0.5, 2000);
     this.terrain = createTerrain(this.scene, cfg.seed);
     const sky = createSky(this.scene, this.isMobile);
+    this.sunLight = sky.sun;
     this.rig = new CameraRig(this.camera, this.renderer.domElement, this.terrain.heightAt, FIELD_SIZE / 2);
     this.postfx = new PostFX(this.renderer, this.scene, this.camera, container.clientWidth, container.clientHeight);
-    if (this.isMobile) this.postfx.setQuality('low'); // 粗指针设备（含桌面 UA 的 iPad）一律直渲保帧率
+    // 画质调度器：按帧时间自适应像素比/后期/阴影，清晰与流畅自动平衡
+    this.quality = new QualityGovernor({
+      isMobile: this.isMobile,
+      nativeDpr,
+      onChange: (s: any) => this.applyQualityState(s),
+    });
+    // 调度器自带模式持久化；同步当前模式并立即应用起始档（其异步通知重复应用幂等）
+    this.qualityMode = this.quality.mode;
+    this.applyQualityState(this.quality.state);
     this.effects = new Effects(this.scene);
 
     this.tactical = new TacticalSystem();
@@ -186,6 +223,8 @@ export class Game {
       damageMult: (team) => team === 'blue' ? this.command.damageMultiplier() : 1,
       armorBonus: (team) => team === 'blue' ? this.command.armorBonus() : 0,
       tactical: this.tactical,
+      aaDamageFactor: (team) => team === 'blue' ? this.command.aaDamageFactor() : 1,
+      mobilityFactor: (team) => team === 'blue' ? this.command.mobilityFactor() : 1,
       onUnitKilled: (u, by) => this.onUnitKilled(u, by),
       onHqBreached: (team) => {
         // 通知攻坚系统（其自身按 hp 判定，这里仅触发提示；钳制由 Unit.minHpRatio 完成）
@@ -205,6 +244,20 @@ export class Game {
 
     this.platform = new Platform();
     this.ui = new GameUI(this);
+    // 科技/目标/晋升接线
+    this.onTechUpgrade = (id) => {
+      const r = this.command.buyTech(id as any, this.credit.blue);
+      if (r.ok) { this.credit.blue -= r.cost; this.ui.toast(`科技升级完成 Lv.${r.level}`, 'good'); }
+      else this.ui.toast(r.reason || '无法升级', 'bad');
+      this.refreshTechUi();
+    };
+    this.tactical.onPromotion = (u, level) => {
+      if (u.team === 'blue') this.ui.toast(`${u.def.name} 晋升老兵 Lv.${level}`, 'good');
+    };
+    this.tactical.onObjective = (o, done) => {
+      this.ui.toast(done ? `目标完成：${o.text}` : `目标过期：${o.text}`, done ? 'good' : 'bad');
+    };
+    this.refreshTechUi();
 
     // HQ（设置结构完整度下限：攻坚阈值，不能一键摧毁）
     this.spawn(DEF_BY_ID['hq'], 'blue', 0, FIELD_SIZE / 2 - 26).minHpRatio = BREACH_RATIO;
@@ -270,7 +323,7 @@ export class Game {
     el.addEventListener('pointerdown', (e) => this.onPointerDown(e));
     window.addEventListener('pointerup', (e) => this.onPointerUp(e));
     window.addEventListener('pointercancel', (e) => this.onPointerCancel(e));
-    window.addEventListener('blur', () => { this.pointerCount = 0; this.tapStart = null; this.boxState = null; this.rightDown = null; if (this.boxEl) this.boxEl.style.display = 'none'; });
+    window.addEventListener('blur', () => { this.pointerCount = 0; this.tapStart = null; this.boxState = null; this.rightDown = null; this.deployDrag = null; if (this.boxEl) this.boxEl.style.display = 'none'; });
     el.addEventListener('contextmenu', (e) => { e.preventDefault(); });
   }
 
@@ -292,24 +345,9 @@ export class Game {
     if (!this.running) return;
     const nowMs = performance.now();
     const frameMs = nowMs - this.lastTime;
-    // 自适应分辨率：持续掉帧时降像素比保流畅，稳定后缓慢恢复
     if (frameMs > 0 && frameMs < 500) {
-      this.perfAcc += frameMs;
-      this.perfFrames++;
-      if (this.perfAcc > 1500) {
-        const avg = this.perfAcc / this.perfFrames;
-        const cur = this.renderer.getPixelRatio();
-        let next = cur;
-        if (avg > 30 && cur > 0.7) next = Math.max(0.7, cur - 0.15);
-        else if (avg < 16 && cur < this.maxDpr) next = Math.min(this.maxDpr, cur + 0.1);
-        if (Math.abs(next - cur) > 0.01) {
-          this.renderer.setPixelRatio(next);
-          const el = this.renderer.domElement.parentElement!;
-          this.renderer.setSize(el.clientWidth, el.clientHeight);
-          this.postfx.setSize(el.clientWidth, el.clientHeight);
-        }
-        this.perfAcc = 0; this.perfFrames = 0;
-      }
+      this.fpsEma += (1000 / frameMs - this.fpsEma) * 0.05;
+      this.quality.update(frameMs);
     }
     // 允许更大的单帧步长，避免低帧率设备上游戏时间严重滞后；上限 0.1 秒防止物理爆炸
     const realDt = Math.min(frameMs / 1000, 0.1);
@@ -346,6 +384,16 @@ export class Game {
         },
         ownHqFor: (team) => this.units.find(u => u.def.id === 'hq' && u.team === team) || null,
         enemyPhaseFor: (team) => this.tactical.phase[team === 'blue' ? 'red' : 'blue'],
+        supplyPointsFor: (team) => this.capture.supplyPoints(team),
+        supplyRadiusMul: this.command.supplyRadiusFactor(),
+        zonesFor: () => this.capture.zones.map(z => ({ id: z.id, name: z.name, x: z.x, z: z.z, owner: z.owner, progress: z.progress })),
+        bridgePos: this.terrain.landmarks.bridge,
+        scene: this.scene,
+        heightAt: this.terrain.heightAt,
+        onObjectiveReward: (team, pts, text) => {
+          this.credit[team] += pts;
+          if (team === 'blue') this.ui.toast(`支线目标完成 +${pts}：${text}`, 'good');
+        },
         threatFor: (team) => {
           const hq = this.units.find(u => u.def.id === 'hq' && u.team === team);
           if (!hq || !hq.alive()) return 0;
@@ -388,16 +436,20 @@ export class Game {
     this.updateSkillPreview();
     this.camera.getWorldQuaternion(this.camQuat);
     this.ui.update(realDt);
+    this.techUiTimer -= realDt;
+    if (this.techUiTimer <= 0) { this.techUiTimer = 1; this.refreshTechUi(); }
     this.postfx.render(dt);
   };
 
   // ===== 部署交互 =====
   selectCard(def: UnitDef | null) {
+    this.deployDrag = null;
     this.clearDeployPreview();
     this.selectedCard = def;
     this.clearPendingAim();
     if (def) { this.cancelSkill(); this.clearSelection(true); }
     this.ui.setActiveCard(def?.id || null);
+    this.ui.syncDeployQty?.();
     this.refreshDeployZones();
     this.refreshTouchPan();
   }
@@ -415,12 +467,12 @@ export class Game {
     const p = this.pendingAim;
     if (!p) return;
     if (p.kind === 'deploy' && this.selectedCard) {
-      const u = this.deploy(this.selectedCard, p.x, p.z, 'blue');
-      if (u) {
+      const done = this.deployBatch(this.selectedCard, p.x, p.z);
+      if (done > 0) {
         this.clearPendingAim();
         if (!this.continuousDeploy) this.selectCard(null);
       }
-      return; // 部署失败（非法区/点数不足）保留落点，可改点位置
+      return; // 全部失败（非法区/点数不足）保留落点，可改点位置
     }
     this.clearPendingAim();
     if (p.kind === 'skill' && this.aimingSkill) this.fireSkill(this.aimingSkill, p.x, p.z);
@@ -437,6 +489,231 @@ export class Game {
   }
 
   getActiveCard(): UnitDef | null { return this.selectedCard; }
+
+  // ===== 画质调度接线 =====
+  private refreshTechUi() {
+    if (!this.ui) return;
+    this.ui.renderTech(this.command.techState().map(t => ({
+      id: t.id, name: t.label, desc: t.desc.replace('（需接线）', ''),
+      cost: t.nextCost ?? undefined, level: t.level, maxLevel: t.maxLevel,
+      disabled: t.nextCost == null || this.credit.blue < t.nextCost,
+    })));
+    const obj = this.tactical.objectiveState();
+    this.ui.renderObjectives(obj ? [{
+      id: obj.kind,
+      text: `${obj.text}（奖励 ◈${obj.reward} · ${Math.max(0, Math.ceil(obj.expiresIn))}s）`,
+      progress: obj.target > 1 ? `${Math.floor(obj.progress)}/${obj.target}` : undefined,
+    }] : [{ id: 'none', text: '等待新的支线目标…' }]);
+  }
+
+  private applyQualityState(s: QualityState) {
+    if (!s) return;
+    const pr = typeof s.pixelRatio === 'number' ? s.pixelRatio : this.renderer.getPixelRatio();
+    const postfx = s.postfx;
+    const shadows = s.shadows;
+    const shadowSize = s.shadowMapSize;
+    if (this.effects) (this.effects as any).particleScale = s.particleScale;
+    const el = this.renderer.domElement.parentElement;
+    if (Math.abs(pr - this.renderer.getPixelRatio()) > 0.001 && el) {
+      this.renderer.setPixelRatio(pr);
+      this.renderer.setSize(el.clientWidth, el.clientHeight);
+      this.postfx.setSize(el.clientWidth, el.clientHeight);
+    }
+    if (postfx !== this.qualityState.postfx) this.postfx.setQuality(postfx);
+    if (typeof shadows === 'boolean' && shadows !== this.qualityState.shadows) {
+      this.renderer.shadowMap.enabled = shadows;
+      if (this.sunLight) this.sunLight.castShadow = shadows;
+      // 阴影开关切换需材质重编译
+      this.scene.traverse(o => {
+        const m = (o as THREE.Mesh).material as THREE.Material | THREE.Material[] | undefined;
+        if (Array.isArray(m)) m.forEach(x => { x.needsUpdate = true; });
+        else if (m) m.needsUpdate = true;
+      });
+    }
+    if (typeof shadowSize === 'number' && this.sunLight &&
+        this.sunLight.shadow.mapSize.x !== shadowSize) {
+      this.sunLight.shadow.mapSize.set(shadowSize, shadowSize);
+      if (this.sunLight.shadow.map) { this.sunLight.shadow.map.dispose(); this.sunLight.shadow.map = null; }
+    }
+    this.qualityState = { pixelRatio: pr, postfx, shadows: !!shadows };
+    this.ui?.syncQuality?.();
+  }
+
+  setQualityMode(mode: QualityMode) {
+    this.qualityMode = mode;
+    this.quality?.setMode(mode); // 持久化由调度器负责
+    this.ui?.syncQuality?.();
+  }
+  getQualityMode(): string { return this.qualityMode; }
+  getQualityInfo(): QualityInfo {
+    const el = this.renderer.domElement.parentElement;
+    const pr = this.renderer.getPixelRatio();
+    return {
+      mode: this.qualityMode,
+      fps: Math.round(this.fpsEma),
+      pixelRatio: pr,
+      width: Math.round((el?.clientWidth || 0) * pr),
+      height: Math.round((el?.clientHeight || 0) * pr),
+      postfx: this.qualityState.postfx,
+      shadows: this.qualityState.shadows,
+    };
+  }
+
+  // ===== 编队批量部署 =====
+  setDeployQty(choice: DeployQtyChoice) {
+    this.deployQtyChoice = choice;
+    try { localStorage.setItem('war_deploy_qty', String(choice)); } catch {}
+    this.ui?.syncDeployQty?.();
+    if (this.pendingAim?.kind === 'deploy') this.refreshDeployAimLabel();
+    this.updateDeployPreview();
+  }
+
+  /** 当前卡可负担数量（指挥点 + 人口上限双约束） */
+  affordableCount(def: UnitDef): number {
+    const cost = Math.max(1, this.unitCost(def));
+    const byCredit = Math.floor(this.credit.blue / cost);
+    const byCap = Math.max(0, this.unitCap - this.unitCount('blue'));
+    return Math.max(0, Math.min(byCredit, byCap));
+  }
+
+  /** 本次请求数量（MAX = 可负担数，上限 BATCH_MAX） */
+  requestedCount(def: UnitDef): number {
+    if (this.deployQtyChoice === 'max') return Math.max(1, Math.min(BATCH_MAX, this.affordableCount(def)));
+    return this.deployQtyChoice;
+  }
+
+  getDeployQtyInfo() {
+    const def = this.selectedCard;
+    if (!def) return null;
+    const requested = this.requestedCount(def);
+    const affordable = this.affordableCount(def);
+    const deployable = Math.min(requested, affordable);
+    return {
+      choice: this.deployQtyChoice, requested, affordable, deployable,
+      unitCost: this.unitCost(def), totalCost: this.unitCost(def) * deployable,
+      credit: Math.floor(this.credit.blue), continuous: this.continuousDeploy,
+    };
+  }
+
+  private formationSpacing(def: UnitDef): number {
+    const base = def.category === 'infantry' ? 9
+      : def.category === 'aircraft' ? 17
+      : def.category === 'structure' ? 17
+      : def.category === 'support' ? 13 : 15;
+    return Math.max(base, def.scale * 5.5);
+  }
+
+  /** 编队阵型偏移（蓝军面向 -z 敌方）：步兵散兵线 / 车辆楔形 / 火炮横队 / 空军梯队 */
+  private formationOffsets(def: UnitDef, count: number): { x: number; z: number }[] {
+    const s = this.formationSpacing(def);
+    const out: { x: number; z: number }[] = [];
+    const isArtillery = def.range >= 200 || def.id === 'artillery' || def.id === 'mlrs' || def.id === 'missile_launcher';
+    if (count <= 1) return [{ x: 0, z: 0 }];
+    if (def.category === 'vehicle' && !isArtillery) {
+      // 楔形：领队在前，两翼梯次后收
+      out.push({ x: 0, z: -s * 0.7 });
+      let row = 1;
+      while (out.length < count) {
+        out.push({ x: -row * s * 0.85, z: -s * 0.7 + row * s * 0.8 });
+        if (out.length < count) out.push({ x: row * s * 0.85, z: -s * 0.7 + row * s * 0.8 });
+        row++;
+      }
+      return out.slice(0, count);
+    }
+    if (def.category === 'aircraft') {
+      // 梯队斜线
+      for (let i = 0; i < count; i++) {
+        const k = i - (count - 1) / 2;
+        out.push({ x: k * s, z: Math.abs(k) * s * 0.45 });
+      }
+      return out;
+    }
+    // 散兵线 / 火炮横队 / 工事线：单排优先，超过 6 个双排交错
+    const cols = count <= 6 ? count : Math.ceil(count / 2);
+    for (let i = 0; i < count; i++) {
+      const row = Math.floor(i / cols);
+      const col = i % cols;
+      const inRow = Math.min(cols, count - row * cols);
+      out.push({
+        x: (col - (inRow - 1) / 2) * s + (row % 2 ? s * 0.5 : 0),
+        z: row * s * 0.85,
+      });
+    }
+    return out;
+  }
+
+  /** 部署计划：全部落点 + 逐点合法性 + 可负担标记（非法/超额点预览标红、部署时跳过不扣费） */
+  planDeploy(def: UnitDef, cx: number, cz: number, count = this.requestedCount(def)): DeployPlanPoint[] {
+    const affordable = this.affordableCount(def);
+    let budget = affordable;
+    return this.formationOffsets(def, count).map(o => {
+      const x = cx + o.x, z = cz + o.z;
+      const legal = this.canDeployAt('blue', x, z);
+      const afford = legal && budget > 0;
+      if (afford) budget--;
+      return { x, z, legal, affordable: afford };
+    });
+  }
+
+  private planLine(def: UnitDef, x0: number, z0: number, x1: number, z1: number): DeployPlanPoint[] {
+    const s = this.formationSpacing(def);
+    const len = Math.hypot(x1 - x0, z1 - z0);
+    const count = Math.max(1, Math.min(BATCH_MAX, Math.round(len / s) + 1));
+    let budget = this.affordableCount(def);
+    const pts: DeployPlanPoint[] = [];
+    for (let i = 0; i < count; i++) {
+      const k = count === 1 ? 0 : i / (count - 1);
+      const x = x0 + (x1 - x0) * k, z = z0 + (z1 - z0) * k;
+      const legal = this.canDeployAt('blue', x, z);
+      const afford = legal && budget > 0;
+      if (afford) budget--;
+      pts.push({ x, z, legal, affordable: afford });
+    }
+    return pts;
+  }
+
+  /** 按计划批量部署：只放合法且可负担的点，逐个走 deploy()（PVP 逐个广播旧协议，不破坏旧端） */
+  deployPlan(def: UnitDef, plan: DeployPlanPoint[]): number {
+    let done = 0;
+    for (const pt of plan) {
+      if (!pt.legal || !pt.affordable) continue;
+      if (this.deploy(def, pt.x, pt.z, 'blue')) done++;
+    }
+    if (done === 0) {
+      const anyLegal = plan.some(p => p.legal);
+      this.ui.toast(!anyLegal
+        ? '此处不能部署（需己方半场/已占补给点）'
+        : this.unitCount('blue') >= this.unitCap
+          ? `部队已达上限（${this.unitCap}）`
+          : `指挥点不足（单个需要 ${this.unitCost(def)}）`, 'warn');
+    } else if (done < plan.length) {
+      const skipped = plan.filter(p => !p.legal).length;
+      this.ui.toast(`已部署 ${def.name} ×${done}` +
+        (skipped ? `，${skipped} 个非法点已跳过` : '') +
+        (done + skipped < plan.length ? '，指挥点不足已自动降数量' : ''), 'good');
+    } else if (done > 1) {
+      this.ui.toast(`编队部署完成：${def.name} ×${done}（◈${this.unitCost(def) * done}）`, 'good');
+    }
+    this.ui?.syncDeployQty?.();
+    return done;
+  }
+
+  deployBatch(def: UnitDef, cx: number, cz: number): number {
+    return this.deployPlan(def, this.planDeploy(def, cx, cz));
+  }
+
+  private refreshDeployAimLabel() {
+    const p = this.pendingAim;
+    if (!p || p.kind !== 'deploy' || !this.selectedCard) return;
+    const plan = this.planDeploy(this.selectedCard, p.x, p.z);
+    const ok = plan.filter(q => q.legal && q.affordable).length;
+    const total = this.unitCost(this.selectedCard) * ok;
+    this.ui.showAimConfirm(
+      ok > 0
+        ? `${this.selectedCard.name}编队 ×${ok}（总价 ◈${total}）落点已定，可拖动改中心`
+        : '此处不能部署（需己方半场/已占补给点），请改点位置',
+      ok > 1 ? `确认部署 ×${ok}` : '确认部署');
+  }
 
   // ===== 军事指挥 =====
   setDoctrine(d: Doctrine) {
@@ -476,6 +753,7 @@ export class Game {
   setContinuousDeploy(v: boolean) {
     this.continuousDeploy = v;
     this.ui.syncTransport();
+    this.ui.syncDeployQty?.();
   }
 
   /** Esc 逐级取消：技能瞄准 → 进攻区域标定 → 部署卡 → 选中编队 */
@@ -845,6 +1123,10 @@ export class Game {
         this.drawBoxEl();
       }
     }
+    if (this.deployDrag && this.deployDrag.id === e.pointerId) {
+      const hit = this.groundHit();
+      if (hit) { this.deployDrag.x1 = hit.x; this.deployDrag.z1 = hit.z; }
+    }
     if (this.selectedCard) this.updateDeployPreview();
     if (this.aimingSkill) this.updateSkillPreview();
   }
@@ -873,10 +1155,16 @@ export class Game {
       // 第二指落下 = 双指手势，取消点按/框选，避免捏合后误部署、误选
       this.tapStart = null;
       this.boxState = null;
+      this.deployDrag = null;
       if (this.boxEl) this.boxEl.style.display = 'none';
       return;
     }
     this.tapStart = { id: e.pointerId, x: e.clientX, y: e.clientY, t: performance.now(), type: e.pointerType };
+    // PC 拖线部署：选卡后按住拖动拉线，松手沿线均布（点按仍是编队落点部署）
+    if (this.selectedCard && e.pointerType !== 'touch' && !this.paused) {
+      const hit = this.groundHit();
+      if (hit) this.deployDrag = { id: e.pointerId, x0: hit.x, z0: hit.z, x1: hit.x, z1: hit.z, sx: e.clientX, sy: e.clientY };
+    }
     // 框选：PC 左键拖动；移动端需先开启框选模式。部署/技能/标定状态下不拉框。
     const canBox = !this.selectedCard && !this.aimingSkill && !this.command.placingFocus &&
       (e.pointerType !== 'touch' || this.boxSelectMode);
@@ -893,11 +1181,26 @@ export class Game {
       this.rightDown = null;
       if (rd && Math.hypot(e.clientX - rd.x, e.clientY - rd.y) <= 7 && !this.gameOver && !this.paused) {
         this.updatePointer(e);
+        if (this.selectedCard) { this.selectCard(null); return; } // 右键点按取消部署卡
         if (this.aimingSkill) { this.cancelSkill(); return; }
         const hit = this.groundHit();
         if (hit && this.selectedUnits.length) this.orderFormationMove(hit.x, hit.z);
       }
       return;
+    }
+    // 拖线部署完成：拖动距离足够才算拉线，否则落回点按编队部署
+    if (this.deployDrag && this.deployDrag.id === e.pointerId) {
+      const d = this.deployDrag;
+      this.deployDrag = null;
+      const screenDist = Math.hypot(e.clientX - d.sx, e.clientY - d.sy);
+      const worldLen = Math.hypot(d.x1 - d.x0, d.z1 - d.z0);
+      if (this.selectedCard && screenDist > 12 && worldLen > 6 && !this.gameOver && !this.paused) {
+        this.tapStart = null;
+        const done = this.deployPlan(this.selectedCard, this.planLine(this.selectedCard, d.x0, d.z0, d.x1, d.z1));
+        if (done > 0 && !this.continuousDeploy && !e.shiftKey) this.selectCard(null);
+        else this.updateDeployPreview();
+        return;
+      }
     }
     // 框选完成
     if (this.boxState && this.boxState.id === e.pointerId && this.boxState.active) {
@@ -931,6 +1234,7 @@ export class Game {
   private onPointerCancel(e: PointerEvent) {
     this.pointerCount = Math.max(0, this.pointerCount - 1);
     if (this.tapStart?.id === e.pointerId) this.tapStart = null;
+    if (this.deployDrag?.id === e.pointerId) this.deployDrag = null;
     if (this.boxState?.id === e.pointerId) this.boxState = null;
     if (this.boxEl) this.boxEl.style.display = 'none';
     this.rightDown = null;
@@ -947,11 +1251,8 @@ export class Game {
       this.pendingAim = { kind: 'focus', x: hit.x, z: hit.z };
       this.ui.showAimConfirm('进攻区域已定，可再点地图改位置', '确认进攻');
     } else if (this.selectedCard) {
-      const ok = this.canDeployAt('blue', hit.x, hit.z) && this.canDeploy(this.selectedCard);
       this.pendingAim = { kind: 'deploy', x: hit.x, z: hit.z };
-      this.ui.showAimConfirm(
-        ok ? `${this.selectedCard.name}部署点已定，可再点地图改位置` : '此处不能部署（需己方半场/已占补给点），请改点位置',
-        '确认部署');
+      this.refreshDeployAimLabel();
     }
     this.updateDeployPreview();
     this.updateSkillPreview();
@@ -1011,8 +1312,8 @@ export class Game {
       if (this.aimingSkill) this.fireSkill(this.aimingSkill, hit.x, hit.z);
       else if (this.command.placingFocus) this.applyFocusPoint(hit.x, hit.z);
       else if (this.selectedCard) {
-        const u = this.deploy(this.selectedCard, hit.x, hit.z, 'blue');
-        if (u && !this.continuousDeploy && !shift) this.selectCard(null);
+        const done = this.deployBatch(this.selectedCard, hit.x, hit.z);
+        if (done > 0 && !this.continuousDeploy && !shift) this.selectCard(null);
       }
       return;
     }
@@ -1068,52 +1369,109 @@ export class Game {
 
   private updateDeployPreview() {
     if (!this.selectedCard) return;
-    const hit = this.pendingAim?.kind === 'deploy'
-      ? new THREE.Vector3(this.pendingAim.x, 0, this.pendingAim.z)
-      : this.groundHit();
-    if (!hit) { if (this.deployPreview) this.deployPreview.visible = false; return; }
-    const x = hit.x, z = hit.z;
-    if (!this.deployPreview || (this.deployPreview as any).defId !== this.selectedCard.id) {
+    const def = this.selectedCard;
+    // 落点计划来源：拖线中=线均布；触屏已定中心=编队阵型；PC 悬停=编队阵型
+    let plan: DeployPlanPoint[] | null = null;
+    let cx = 0, cz = 0;
+    if (this.deployDrag && Math.hypot(this.deployDrag.x1 - this.deployDrag.x0, this.deployDrag.z1 - this.deployDrag.z0) > 6) {
+      plan = this.planLine(def, this.deployDrag.x0, this.deployDrag.z0, this.deployDrag.x1, this.deployDrag.z1);
+      cx = (this.deployDrag.x0 + this.deployDrag.x1) / 2;
+      cz = (this.deployDrag.z0 + this.deployDrag.z1) / 2;
+    } else {
+      const hit = this.pendingAim?.kind === 'deploy'
+        ? { x: this.pendingAim.x, z: this.pendingAim.z }
+        : this.groundHit();
+      if (!hit) { if (this.deployPreview) this.deployPreview.visible = false; return; }
+      cx = hit.x; cz = hit.z;
+      plan = this.planDeploy(def, cx, cz);
+    }
+    if (!this.deployPreview || (this.deployPreview as any).defId !== def.id) {
       this.clearDeployPreview();
-      const def = this.selectedCard;
       const g = new THREE.Group();
-      const ring = new THREE.Mesh(new THREE.RingGeometry(2.2, 2.5, 32),
-        new THREE.MeshBasicMaterial({ color: 0x6fd0ff, transparent: true, opacity: 0.85, side: THREE.DoubleSide, depthWrite: false }));
-      ring.rotation.x = -Math.PI / 2; ring.position.y = 0.1; g.add(ring);
-      const ghost = new THREE.Mesh(new THREE.CylinderGeometry(0.9, 0.9, 2.4, 8),
-        new THREE.MeshBasicMaterial({ color: 0x6fd0ff, transparent: true, opacity: 0.2, depthWrite: false }));
-      ghost.position.y = 1.2; g.add(ghost);
+      // 每点一个落点环 + 幽灵柱（池化 BATCH_MAX 个，按计划显隐/染色）
+      for (let i = 0; i < BATCH_MAX; i++) {
+        const ring = new THREE.Mesh(new THREE.RingGeometry(2.2, 2.5, 32),
+          new THREE.MeshBasicMaterial({ color: 0x7fd08a, transparent: true, opacity: 0.9, side: THREE.DoubleSide, depthWrite: false }));
+        ring.rotation.x = -Math.PI / 2; ring.name = `pt-ring-${i}`; g.add(ring);
+        const ghost = new THREE.Mesh(new THREE.CylinderGeometry(0.9, 0.9, 2.4, 8),
+          new THREE.MeshBasicMaterial({ color: 0x7fd08a, transparent: true, opacity: 0.2, depthWrite: false }));
+        ghost.name = `pt-ghost-${i}`; g.add(ghost);
+      }
       if (def.range > 0) {
         const rangeRing = new THREE.Mesh(new THREE.RingGeometry(def.range - 0.7, def.range, 72),
           new THREE.MeshBasicMaterial({ color: 0xffd27a, transparent: true, opacity: 0.4, side: THREE.DoubleSide, depthWrite: false }));
-        rangeRing.rotation.x = -Math.PI / 2; rangeRing.position.y = 0.12;
-        rangeRing.name = 'range-ring';
-        g.add(rangeRing);
+        rangeRing.rotation.x = -Math.PI / 2; rangeRing.name = 'range-ring'; g.add(rangeRing);
         const rangeFill = new THREE.Mesh(new THREE.CircleGeometry(def.range, 72),
           new THREE.MeshBasicMaterial({ color: 0xffd27a, transparent: true, opacity: 0.045, depthWrite: false, side: THREE.DoubleSide }));
-        rangeFill.rotation.x = -Math.PI / 2; rangeFill.position.y = 0.08;
-        g.add(rangeFill);
+        rangeFill.rotation.x = -Math.PI / 2; rangeFill.name = 'range-fill'; g.add(rangeFill);
       }
+      // 总价标签（canvas sprite，内容变化才重绘）
+      const labelCanvas = document.createElement('canvas');
+      labelCanvas.width = 512; labelCanvas.height = 96;
+      const labelTex = new THREE.CanvasTexture(labelCanvas);
+      const label = new THREE.Sprite(new THREE.SpriteMaterial({ map: labelTex, transparent: true, depthWrite: false }));
+      label.scale.set(34, 6.4, 1); label.name = 'deploy-label';
+      (label as any).canvas = labelCanvas; (label as any).tex = labelTex;
+      g.add(label);
       (g as any).defId = def.id;
       this.deployPreview = g;
       this.scene.add(g);
+      this.previewLabel = '';
     }
-    this.deployPreview.visible = true;
-    this.deployPreview.position.set(x, this.terrain.heightAt(x, z), z);
-    const legal = this.canDeployAt('blue', x, z);
-    const afford = this.credit.blue >= this.unitCost(this.selectedCard) && this.unitCount('blue') < this.unitCap;
-    const color = legal && afford ? 0x7fd08a : 0xff5a5a;
-    const ring = this.deployPreview.children[0] as THREE.Mesh;
-    (ring.material as THREE.MeshBasicMaterial).color.setHex(color);
-    const ghost = this.deployPreview.children[1] as THREE.Mesh;
-    (ghost.material as THREE.MeshBasicMaterial).color.setHex(color);
+    const g = this.deployPreview;
+    g.visible = true;
+    let okCount = 0;
+    for (let i = 0; i < BATCH_MAX; i++) {
+      const ring = g.getObjectByName(`pt-ring-${i}`) as THREE.Mesh;
+      const ghost = g.getObjectByName(`pt-ghost-${i}`) as THREE.Mesh;
+      const pt = plan[i];
+      if (!pt) { ring.visible = false; ghost.visible = false; continue; }
+      const ok = pt.legal && pt.affordable;
+      if (ok) okCount++;
+      const y = this.terrain.heightAt(pt.x, pt.z);
+      ring.visible = true; ghost.visible = true;
+      ring.position.set(pt.x, y + 0.15, pt.z);
+      ghost.position.set(pt.x, y + 1.2, pt.z);
+      const color = ok ? 0x7fd08a : 0xff5a5a;
+      (ring.material as THREE.MeshBasicMaterial).color.setHex(color);
+      (ghost.material as THREE.MeshBasicMaterial).color.setHex(color);
+    }
+    const cy = this.terrain.heightAt(cx, cz);
+    const rangeRing = g.getObjectByName('range-ring');
+    if (rangeRing) rangeRing.position.set(cx, cy + 0.18, cz);
+    const rangeFill = g.getObjectByName('range-fill');
+    if (rangeFill) rangeFill.position.set(cx, cy + 0.1, cz);
+    const label = g.getObjectByName('deploy-label') as THREE.Sprite;
+    label.position.set(cx, cy + 9, cz);
+    const total = this.unitCost(def) * okCount;
+    const text = okCount > 0
+      ? `${def.name} ×${okCount} · 总价 ◈${total}`
+      : `${def.name} · 此处不可部署`;
+    if (text !== this.previewLabel) {
+      this.previewLabel = text;
+      const canvas = (label as any).canvas as HTMLCanvasElement;
+      const ctx = canvas.getContext('2d')!;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = 'rgba(8,12,10,0.82)';
+      ctx.beginPath(); ctx.roundRect(56, 14, 400, 68, 10); ctx.fill();
+      ctx.strokeStyle = okCount > 0 ? 'rgba(185,209,106,0.8)' : 'rgba(255,90,90,0.8)';
+      ctx.lineWidth = 2; ctx.stroke();
+      ctx.fillStyle = okCount > 0 ? '#e6f0d8' : '#ffb3ab';
+      ctx.font = '700 34px "Noto Sans SC", sans-serif';
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(text, 256, 50);
+      ((label as any).tex as THREE.CanvasTexture).needsUpdate = true;
+    }
   }
 
   private clearDeployPreview() {
     if (this.deployPreview) {
+      const label = this.deployPreview.getObjectByName('deploy-label') as any;
+      label?.tex?.dispose?.();
       this.scene.remove(this.deployPreview);
       disposeGroup(this.deployPreview);
       this.deployPreview = null;
+      this.previewLabel = '';
     }
     if (this.deployZoneGroup) {
       this.scene.remove(this.deployZoneGroup);

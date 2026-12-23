@@ -59,6 +59,7 @@ export class PostFX {
   private width: number;
   private height: number;
   private bundle: ComposerBundle | null = null;
+  private bundleSamples = 0; // 当前 composer 渲染目标的 MSAA 采样数
   private loading = false;
   enabled = true;
   // 桌面默认 medium（Bloom+分级），移动端默认 low 直渲保帧率；外部 setQuality 可覆盖
@@ -74,12 +75,26 @@ export class PostFX {
     if (this.quality !== 'low') this.ensureComposer();
   }
 
+  // 动态切换：low = 直渲（composer 保留缓存，升回 medium/high 零重建、零重编译）；
+  // medium/high 间切换只改参数，MSAA 采样数不同时用 composer.reset 换渲染目标，不重建整链。
   setQuality(q: 'low' | 'medium' | 'high') {
+    if (q === this.quality && (q === 'low' || this.bundle || this.loading)) return;
     this.quality = q;
-    if (q === 'low') {
-      this.bundle?.composer.dispose();
-      this.bundle = null;
-    } else if (this.bundle) {
+    if (q === 'low') return; // render() 直接走直渲分支
+    if (this.bundle) {
+      const wantSamples = q === 'high' ? 4 : 2;
+      if (wantSamples !== this.bundleSamples) {
+        const pr = this.renderer.getPixelRatio();
+        const rt = new THREE.WebGLRenderTarget(this.width * pr, this.height * pr, {
+          type: THREE.HalfFloatType,
+          samples: wantSamples,
+        });
+        this.bundle.composer.reset(rt);
+        this.bundleSamples = wantSamples;
+      }
+      // low 期间可能改过分辨率/DPR，升回时同步一次
+      this.bundle.composer.setPixelRatio(this.renderer.getPixelRatio());
+      this.bundle.composer.setSize(this.width, this.height);
       this.applyQualityParams();
     } else {
       this.ensureComposer();
@@ -126,6 +141,7 @@ export class PostFX {
       composer.addPass(new OutputPass());
       composer.setSize(this.width, this.height);
       this.bundle = { composer, bloom, grade };
+      this.bundleSamples = this.quality === 'high' ? 4 : 2;
       this.applyQualityParams();
     } catch {
       this.quality = 'low';
@@ -145,7 +161,7 @@ export class PostFX {
   }
 
   render(dt: number) {
-    if (this.enabled && this.bundle) {
+    if (this.enabled && this.quality !== 'low' && this.bundle) {
       this.bundle.grade.uniforms.uTime.value = performance.now() * 0.001;
       this.bundle.composer.render(dt);
     }
@@ -155,5 +171,6 @@ export class PostFX {
   dispose() {
     this.bundle?.composer.dispose();
     this.bundle = null;
+    this.bundleSamples = 0;
   }
 }

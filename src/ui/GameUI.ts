@@ -1,12 +1,36 @@
 // UI 系统：菜单、HUD、兵种卡片、小地图、选中面板、提示、结算
 import { roleMeta, statBar } from '../units/roles';
 import { PHASE_LABEL } from '../systems/Tactical';
-import { Game, SKILL_DEFS, SkillId } from '../core/Game';
+import { Game, SKILL_DEFS, SkillId, DeployQtyChoice } from '../core/Game';
+import type { QualityMode } from '../core/Quality';
 import { DEPLOYABLES, CATEGORY_LABEL, Category, UnitDef, DEF_BY_ID, TEAM_COLOR_CSS } from '../units/types';
 import { Difficulty } from '../systems/AI';
 import { Doctrine } from '../systems/Command';
 
+export interface TechItem { id: string; name: string; desc?: string; cost?: number; level?: number; maxLevel?: number; disabled?: boolean; }
+export interface ObjectiveItem { id: string; text: string; done?: boolean; progress?: string; }
+
+const QUALITY_OPTIONS: { mode: QualityMode; label: string }[] = [
+  { mode: 'auto' as QualityMode, label: '自动' },
+  { mode: 'clarity' as QualityMode, label: '清晰优先' },
+  { mode: 'balanced' as QualityMode, label: '均衡' },
+  { mode: 'smooth' as QualityMode, label: '流畅优先' },
+];
+
+/** 画质选项区块（菜单/暂停/指挥面板共用）：按钮 data-quality + .quality-info 显示 FPS/分辨率 */
+export function qualityBlockHtml(): string {
+  return `<div class="quality-block">
+    <div class="quality-row" role="group" aria-label="画质">
+      <span class="quality-label">画质</span>
+      ${QUALITY_OPTIONS.map(o => `<button class="quality-btn" data-quality="${o.mode}">${o.label}</button>`).join('')}
+    </div>
+    <div class="quality-info">— FPS</div>
+  </div>`;
+}
+
 export class GameUI {
+  /** 科技升级回调钩子（父级整合时赋值；未赋值时走 game.onTechUpgrade，再未接则占位提示） */
+  onTechUpgrade?: (id: string) => void;
   private game: Game;
   private root: HTMLElement;
   private hud!: HTMLElement;
@@ -135,6 +159,22 @@ export class GameUI {
           <div class="alloc-row"><span class="al">科技</span><input type="range" id="alloc-tech" min="0" max="100" value="33"><span class="av" id="val-tech">33</span></div>
           <div class="alloc-eff" id="alloc-eff"></div>
         </div>
+        <div class="cmd-sec" id="tech-panel">
+          <div class="cmd-sec-t"><span>科技升级</span><b>TECH</b></div>
+          <div class="tech-list" id="tech-list"></div>
+        </div>
+        <div class="cmd-sec" id="objectives-panel">
+          <div class="cmd-sec-t"><span>作战目标</span><b>OBJECTIVES</b></div>
+          <ul class="obj-list objectives-list" id="objectives-list">
+            <li>争夺补给点，积累指挥点</li>
+            <li>打崩敌方司令部防线</li>
+            <li>进驻敌方 HQ 争夺圈完成占领</li>
+          </ul>
+        </div>
+        <div class="cmd-sec" id="quality-panel">
+          <div class="cmd-sec-t"><span>画质设置</span><b>QUALITY</b></div>
+          ${qualityBlockHtml()}
+        </div>
         <div class="cmd-sec">
           <div class="cmd-sec-t"><span>战区补给点</span><b id="cap-count">0 / 5</b></div>
           <div class="cap-list" id="cap-list"></div>
@@ -182,7 +222,8 @@ export class GameUI {
             <li><b>左键点选</b>单位，<b>左键拖动框选</b>编队（Shift 追加/取消）</li>
             <li><b>右键点地</b>编队移动，<b>右键点敌</b>集火；右键拖动平移视角</li>
             <li><b>Alt+左键拖动</b>旋转，滚轮缩放，<b>WASD 按住</b>平移，Q/E 旋转</li>
-            <li>选卡后点地部署（绿色合法/红色非法，黄色圈为射程）；Shift 或「连续部署」连放</li>
+            <li>选卡后选数量（×1/×3/×5/MAX）点地<b>编队一次部署</b>，或<b>按住拖动拉线</b>沿线均布；绿色合法/红色非法点自动跳过，黄色圈为射程，标签显示总价</li>
+            <li>连放默认开：部署后保持选中继续放，<kbd>Esc</kbd>/右键/再点卡取消</li>
             <li><kbd>1/2/3</kbd> 学说，<kbd>F</kbd> 进攻推进，<kbd>H</kbd> 固守，<kbd>R</kbd> 撤退，<kbd>G</kbd> 集火</li>
             <li><kbd>Z/X/C</kbd> 炮火/烟幕/空袭后点地图落点；<kbd>空格</kbd> 暂停，<kbd>Esc</kbd> 取消</li>
             <li>小地图点击/拖动跳视角；顶栏 1×/2× 变速</li>
@@ -191,7 +232,7 @@ export class GameUI {
             <li><b>单指拖动</b>平移地图（手指往哪滑、视角往哪走），<b>点按</b>选单位/部署/下达移动</li>
             <li><b>双指捏合</b>缩放，<b>双指扭转</b>旋转，双指拖动平移</li>
             <li>点「框选」后单指拖动拉框选编队，选完自动恢复平移</li>
-            <li>技能/部署：点地图或拖动定落点，再点「确认」执行，防误触</li>
+            <li>部署：点卡→选数量→点地图定编队中心（可拖动改）→确认条一次放出；技能同理先定落点再确认，防误触</li>
             <li>左下「指令」打开指挥抽屉（编队指令/学说/调配/框选）；小地图点按跳视角，⤢ 放大；部署栏可收起到把手</li>
             <li>部署预览射程圈与合法区颜色同电脑端</li>
           </ul></div>
@@ -206,7 +247,17 @@ export class GameUI {
         </div>
       </div>
       <div id="aimbar"><span id="aim-label"></span><button class="btn primary" id="aim-confirm">确认</button><button class="btn" id="aim-cancel">取消</button></div>
-      <div id="cardbar"><button id="card-toggle" aria-label="收起/展开部署栏">部署 ▾</button><div class="cat-tabs" id="cat-tabs"></div><div class="cards" id="cards"></div></div>
+      <div id="cardbar"><button id="card-toggle" aria-label="收起/展开部署栏">部署 ▾</button>
+        <div id="deploy-qty" aria-label="部署数量">
+          <span class="dq-label">数量</span>
+          <button class="dq-chip" data-qty="1">×1</button>
+          <button class="dq-chip" data-qty="3">×3</button>
+          <button class="dq-chip" data-qty="5">×5</button>
+          <button class="dq-chip" data-qty="max">MAX</button>
+          <button class="dq-chip dq-cont" id="deploy-cont" title="连放：部署后保持卡片选中（Esc/右键/再点卡取消）">连放</button>
+          <span class="dq-info" id="deploy-qty-info"></span>
+        </div>
+        <div class="cat-tabs" id="cat-tabs"></div><div class="cards" id="cards"></div></div>
     `;
     this.root.appendChild(hud);
     this.hud = hud;
@@ -312,6 +363,34 @@ export class GameUI {
       else if (o === 'retreat') this.game.orderRetreat();
     });
 
+    // 部署数量 chips + 连放开关
+    hud.querySelectorAll('[data-qty]').forEach(b => b.addEventListener('click', () => {
+      const v = (b as HTMLElement).dataset.qty!;
+      this.game.setDeployQty(v === 'max' ? 'max' : (parseInt(v, 10) as DeployQtyChoice));
+    }));
+    hud.querySelector('#deploy-cont')!.addEventListener('click', () =>
+      this.game.setContinuousDeploy(!this.game.continuousDeploy));
+    // 画质选项（菜单/暂停/指挥面板三处，事件委托统一处理）
+    this.root.addEventListener('click', (e) => {
+      const qb = (e.target as HTMLElement).closest('[data-quality]') as HTMLElement | null;
+      if (qb) { this.game.setQualityMode(qb.dataset.quality as QualityMode); return; }
+      const tb = (e.target as HTMLElement).closest('[data-tech]') as HTMLElement | null;
+      if (tb && !(tb as HTMLButtonElement).disabled) {
+        const id = tb.dataset.tech!;
+        const handler = this.onTechUpgrade ?? this.game.onTechUpgrade;
+        if (handler) handler(id);
+        else this.toast('科技系统即将上线', 'warn');
+      }
+    });
+    this.renderTech([
+      { id: 'armor', name: '复合装甲', desc: '全军护甲提升' },
+      { id: 'firepower', name: '火力强化', desc: '全军伤害提升' },
+      { id: 'mobility', name: '机动升级', desc: '全军移速提升' },
+      { id: 'recon', name: '侦察网络', desc: '视野与指示范围提升' },
+    ]);
+    this.syncQuality();
+    this.syncDeployQty();
+
     // 落点确认条
     hud.querySelector('#aim-confirm')!.addEventListener('click', () => this.game.confirmAim());
     hud.querySelector('#aim-cancel')!.addEventListener('click', () => this.game.cancelAimPoint());
@@ -353,6 +432,7 @@ export class GameUI {
     this.pauseEl.id = 'pause';
     this.pauseEl.innerHTML = `<div class="pause-box panel corner">
       <h2>已暂停</h2>
+      ${qualityBlockHtml()}
       <button class="btn primary" id="pz-resume">继续作战</button>
       <button class="btn" id="pz-restart">重新开始</button>
       <button class="btn ghost" id="pz-menu">返回主菜单</button>
@@ -415,7 +495,8 @@ export class GameUI {
             <button class="btn primary" data-diff="veteran">老兵</button>
             <button class="btn" data-diff="elite">精英</button>
           </div>
-          <div style="height:12px"></div>
+          ${qualityBlockHtml()}
+          <div style="height:4px"></div>
           <button class="btn primary" id="start-btn" style="padding:14px;font-size:15px">进入战场 →</button>
           <div class="menu-foot">
             <span><span class="dot" id="online-dot"></span><span id="online-txt">离线模式（平台未连接）</span></span>
@@ -689,8 +770,14 @@ export class GameUI {
 
   private cardInfoTimer = 0;
   private onCardClick(def: UnitDef) {
+    // 再点已选卡 = 取消（即使点数不足也要能取消）
+    if (this.game.getActiveCard()?.id === def.id) {
+      this.game.selectCard(null);
+      this.hideCardInfo();
+      return;
+    }
     if (!this.game.canDeploy(def)) { this.toast(`指挥点不足（需要 ${def.cost}）`, 'warn'); return; }
-    const selecting = this.game.getActiveCard()?.id !== def.id;
+    const selecting = true;
     this.game.selectCard(selecting ? def : null);
     if (selecting && this.coarse) {
       this.setCardCollapsed(true); // 收起部署栏，露出战场定落点
@@ -732,6 +819,61 @@ export class GameUI {
 
   setActiveCard(id: string | null) {
     this.hud.querySelectorAll('.card').forEach(c => c.classList.toggle('active', (c as HTMLElement).dataset.id === id));
+    this.hud.querySelector('#deploy-qty')?.classList.toggle('show', !!id);
+    if (id) this.syncDeployQty();
+  }
+
+  /** 同步部署数量 chips：选中态、MAX 可负担数、总价、连放开关 */
+  syncDeployQty() {
+    if (!this.hud) return;
+    const info = this.game.getDeployQtyInfo();
+    const choice = info?.choice ?? this.game.deployQtyChoice;
+    this.hud.querySelectorAll('[data-qty]').forEach(b => {
+      const v = (b as HTMLElement).dataset.qty!;
+      b.classList.toggle('active', String(choice) === v);
+      if (v === 'max') b.textContent = info ? `MAX ×${info.deployable || info.affordable}` : 'MAX';
+      const n = v === 'max' ? 0 : parseInt(v, 10);
+      b.classList.toggle('over', !!info && n > info.affordable);
+    });
+    const cont = this.hud.querySelector('#deploy-cont');
+    cont?.classList.toggle('active', this.game.continuousDeploy);
+    const el = this.hud.querySelector('#deploy-qty-info');
+    if (el) {
+      el.textContent = info
+        ? `编队 ×${info.deployable} · 总价 ◈${info.totalCost}` +
+          (info.deployable < info.requested ? `（点数只够 ×${info.affordable}）` : '')
+        : '';
+    }
+  }
+
+  /** 同步画质按钮选中态 + FPS/分辨率小字（三处区块统一） */
+  syncQuality() {
+    const info = this.game.getQualityInfo();
+    this.root.querySelectorAll('[data-quality]').forEach(b =>
+      b.classList.toggle('active', (b as HTMLElement).dataset.quality === info.mode));
+    const postfxLabel = info.postfx === 'high' ? '后期·高' : info.postfx === 'medium' ? '后期·中' : '直渲';
+    const text = `${info.fps} FPS · ${info.width}×${info.height} @${info.pixelRatio.toFixed(2)}x · ${postfxLabel}${info.shadows ? ' · 阴影开' : ' · 阴影关'}`;
+    this.root.querySelectorAll('.quality-info').forEach(el => { el.textContent = text; });
+  }
+
+  /** 科技列表渲染（父级整合时用真实数据调用；按钮点击走 onTechUpgrade 钩子） */
+  renderTech(items: TechItem[]) {
+    const list = this.hud?.querySelector('#tech-list');
+    if (!list) return;
+    list.innerHTML = items.map(it => `
+      <button class="tech-btn" data-tech="${it.id}" ${it.disabled ? 'disabled' : ''}>
+        <span class="tech-name">${it.name}${it.level != null ? ` <b>Lv.${it.level}${it.maxLevel ? '/' + it.maxLevel : ''}</b>` : ''}</span>
+        ${it.desc ? `<span class="tech-desc">${it.desc}</span>` : ''}
+        ${it.cost != null ? `<span class="tech-cost">◈${it.cost}</span>` : ''}
+      </button>`).join('');
+  }
+
+  /** 目标列表渲染（父级整合时用真实目标状态调用） */
+  renderObjectives(items: ObjectiveItem[]) {
+    const list = this.hud?.querySelector('#objectives-list');
+    if (!list) return;
+    list.innerHTML = items.map(it =>
+      `<li class="${it.done ? 'done' : ''}">${it.text}${it.progress ? ` <b>${it.progress}</b>` : ''}</li>`).join('');
   }
 
   setSelectedUnits(list: import('../units/Unit').Unit[]) {
@@ -891,6 +1033,7 @@ export class GameUI {
     if (ds) ds.textContent = `速度 ${this.game.speedMult}×`;
     this.hud.querySelector('#tool-box')?.classList.toggle('active', this.game.boxSelectMode);
     this.hud.querySelector('#tool-cont')?.classList.toggle('active', this.game.continuousDeploy);
+    this.syncDeployQty();
     this.hud.querySelector('#tool-edge')?.classList.toggle('active', this.game.rig.edgeScrollEnabled);
     if (this.pauseEl) this.pauseEl.style.display = this.game.paused ? 'flex' : 'none';
   }
@@ -917,7 +1060,11 @@ export class GameUI {
   };
 
   private uiT = 1;
+  private qualityT = 0;
   update(_dt: number) {
+    // FPS/分辨率小字在菜单/暂停也要刷新（画质切换即时可见）
+    this.qualityT += _dt;
+    if (this.qualityT > 0.5) { this.qualityT = 0; this.syncQuality(); }
     if (this.hud.style.display === 'none') return;
     // DOM 更新节流到 10Hz：每帧写 textContent/querySelectorAll 是移动端掉帧源
     this.uiT += _dt;
@@ -928,6 +1075,7 @@ export class GameUI {
     _dt = this.uiT;
     this.uiT = 0;
     const game = this.game;
+    if (game.getActiveCard()) this.syncDeployQty();
     this.creditEl.textContent = String(game.getCredit());
     const t = game.getElapsed();
     this.timeEl.textContent = `${Math.floor(t/60).toString().padStart(2,'0')}:${Math.floor(t%60).toString().padStart(2,'0')}`;

@@ -17,6 +17,8 @@ export interface CombatDeps {
   damageMult: (team: Team) => number;
   armorBonus: (team: Team) => number;
   tactical?: TacticalSystem;
+  aaDamageFactor?: (team: Team) => number;
+  mobilityFactor?: (team: Team) => number;
   onUnitKilled: (u: Unit, by: Unit | null) => void;
   onHqBreached: (team: Team) => void;
   onAbility: (text: string, team: Team) => void;
@@ -389,7 +391,7 @@ export class Combat {
     _v1.add(sep).normalize();
 
     const jamSlow = this.d.now() < u.slowUntil ? 0.55 : 1;
-    const speed = u.def.speed * jamSlow;
+    const speed = u.def.speed * jamSlow * (this.d.mobilityFactor?.(u.team) ?? 1);
     u.position.addScaledVector(_v1, speed * dt);
     u.faceTowards(goal, dt);
     if (u.state !== 'attacking') u.state = 'moving';
@@ -419,8 +421,9 @@ export class Combat {
     }
     const jam = now < u.jammedUntil;
     const fs = target ? this.d.tactical?.fireSupportFactor(u, target, now) : undefined;
-    const accuracy = (jam ? 0.4 : 0.92) * (fs?.accuracy ?? 1);
-    const dmg = u.def.damage * this.d.damageMult(u.team);
+    const accuracy = (jam ? 0.4 : 0.92) * (fs?.accuracy ?? 1) * (this.d.tactical?.accuracyFactor(u) ?? 1);
+    const dmg = u.def.damage * this.d.damageMult(u.team) * (this.d.tactical?.damageFactor(u) ?? 1)
+      * (target.def.air ? (this.d.aaDamageFactor?.(u.team) ?? 1) : 1);
     const scale = u.def.category === 'infantry' ? 0.7 : u.def.category === 'vehicle' ? 1.1 : 1;
 
     // 武器质感类型：决定炮口焰/曳光/尾迹/爆炸的美术表现
@@ -543,6 +546,11 @@ function weaponKindOf(u: Unit): WeaponKind {
     case 'mlrs': return 'rocket';
     case 'missile_launcher': return 'missile';
     case 'bomber': return 'bomb';
+    case 'mortar': return 'artillery';
+    case 'tos': return 'rocket';
+    case 'ifv': return 'autocannon';
+    case 'recon': case 'command': case 'minelayer': return 'mg';
+    case 'loitering': return 'missile';
     default: return 'generic';
   }
 }
@@ -558,5 +566,6 @@ function isStructure(u: Unit) { return u.def.category === 'structure'; }
 function isHighValueSoft(t: Unit): boolean {
   const id = t.def.id;
   return id === 'artillery' || id === 'mlrs' || id === 'missile_launcher' ||
-    id === 'ew_vehicle' || id === 'radar' || id === 'aa_vehicle';
+    id === 'ew_vehicle' || id === 'radar' || id === 'aa_vehicle' ||
+    id === 'command' || id === 'supply_truck' || id === 'tos';
 }

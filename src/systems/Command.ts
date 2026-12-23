@@ -23,8 +23,23 @@ const DOCTRINE_LABEL: Record<Doctrine, string> = {
   defend: '固守防御',
 };
 
+// ===== 科技升级：5 线 × 3 级，指挥点购买 =====
+// 装甲/火力/后勤经既有 damageMultiplier/armorBonus/income/cost 通道立即生效；
+// 机动/防空/补给半径经 mobilityFactor/aaDamageFactor/supplyRadiusFactor 供父级接线。
+export type TechId = 'armor' | 'firepower' | 'mobility' | 'aa' | 'logistics';
+export interface TechDef { id: TechId; label: string; desc: string; costs: [number, number, number]; }
+export const TECH_DEFS: TechDef[] = [
+  { id: 'armor',     label: '复合装甲', desc: '全军减伤 +3%/级',            costs: [220, 380, 600] },
+  { id: 'firepower', label: '火力强化', desc: '全军伤害 +6%/级',            costs: [240, 420, 650] },
+  { id: 'mobility',  label: '机动升级', desc: '地面移速 +5%/级（需接线）',  costs: [180, 320, 520] },
+  { id: 'aa',        label: '防空网络', desc: '对空伤害 +10%/级（需接线）', costs: [180, 320, 520] },
+  { id: 'logistics', label: '后勤体系', desc: '收入 +5%、部署 -3%、补给半径 +18%/级', costs: [200, 340, 560] },
+];
+export interface TechStateEntry extends TechDef { level: number; maxLevel: number; nextCost: number | null; }
+
 export class CommandSystem {
   doctrine: Doctrine = 'assault';
+  private tech: Record<TechId, number> = { armor: 0, firepower: 0, mobility: 0, aa: 0, logistics: 0 };
   allocation: Allocation = { industry: 34, finance: 33, tech: 33 };
   focus: FocusZone | null = null;
   placingFocus = false;
@@ -56,17 +71,47 @@ export class CommandSystem {
   // 三轴边际递减：均衡分配不吃亏，极端单轴收益封顶，避免无脑拉满一轴
   private eff(v: number): number { return Math.sqrt(Math.max(0, v)); }
   incomeMultiplier(): number {
-    return 0.62 + this.eff(this.normalized().industry) * 1.25;  // 均衡≈1.34x，拉满≈1.87x
+    return (0.62 + this.eff(this.normalized().industry) * 1.25) * (1 + this.tech.logistics * 0.05);
   }
   costMultiplier(): number {
-    return 1.28 - this.eff(this.normalized().finance) * 0.52;   // 均衡≈0.98x，拉满≈0.76x
+    return (1.28 - this.eff(this.normalized().finance) * 0.52) * (1 - this.tech.logistics * 0.03);
   }
   damageMultiplier(): number {
-    return 0.88 + this.eff(this.normalized().tech) * 0.34;      // 均衡≈1.08x，拉满≈1.22x
+    return (0.88 + this.eff(this.normalized().tech) * 0.34) * (1 + this.tech.firepower * 0.06);
   }
   armorBonus(): number {
-    return this.eff(this.normalized().tech) * 0.085;            // 均衡≈+0.05，拉满≈+0.085
+    return this.eff(this.normalized().tech) * 0.085 + this.tech.armor * 0.03;
   }
+
+  // ===== 科技升级接口（UI 抽屉科技区块接线） =====
+  techLevel(id: TechId): number { return this.tech[id]; }
+  techState(): TechStateEntry[] {
+    return TECH_DEFS.map(d => ({
+      ...d, level: this.tech[d.id], maxLevel: 3,
+      nextCost: this.tech[d.id] >= 3 ? null : d.costs[this.tech[d.id]],
+    }));
+  }
+  /**
+   * 购买一级科技。points 为当前可用指挥点余额；成功时返回 ok 与 cost，
+   * 父级负责扣除 cost（本层不持有钱包）。失败原因见 reason。
+   */
+  buyTech(id: TechId, points: number): { ok: boolean; cost: number; level: number; reason?: string } {
+    const def = TECH_DEFS.find(d => d.id === id);
+    if (!def) return { ok: false, cost: 0, level: 0, reason: '未知科技' };
+    const level = this.tech[id];
+    if (level >= 3) return { ok: false, cost: 0, level, reason: '已满级' };
+    const cost = def.costs[level];
+    if (points < cost) return { ok: false, cost, level, reason: '指挥点不足' };
+    this.tech[id] = level + 1;
+    this.onOrder(`科技升级：${def.label} Lv.${level + 1}`);
+    return { ok: true, cost, level: level + 1 };
+  }
+  /** 机动系数（Combat 移动速度接线：speed *= 本系数，仅蓝方） */
+  mobilityFactor(): number { return 1 + this.tech.mobility * 0.05; }
+  /** 防空系数（Combat 对空伤害接线：目标为空中时 dmg *= 本系数，仅蓝方） */
+  aaDamageFactor(): number { return 1 + this.tech.aa * 0.10; }
+  /** 补给半径倍率（TacticalContext.supplyRadiusMul 接线） */
+  supplyRadiusFactor(): number { return 1 + this.tech.logistics * 0.18; }
 
   // ===== 战术预案 =====
   setDoctrine(d: Doctrine) {
@@ -213,6 +258,7 @@ export class CommandSystem {
   }
 
   reset() {
+    this.tech = { armor: 0, firepower: 0, mobility: 0, aa: 0, logistics: 0 };
     this.clearFocus();
     this.doctrine = 'assault';
     this.allocation = { industry: 34, finance: 33, tech: 33 };

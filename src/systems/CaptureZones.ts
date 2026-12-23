@@ -16,6 +16,7 @@ export interface CaptureZone {
   owner: Team | null;
   progress: number;        // -1=红军满占 .. 0=中立 .. +1=蓝军满占
   contested: boolean;
+  outpost: number;         // 前哨成熟度 0..1：占领越久维修越强、补给圈越大
   group: THREE.Group;
   flag: THREE.Mesh;        // 旗面（换色）
   pole: THREE.Object3D;
@@ -110,7 +111,7 @@ export class CaptureZones {
 
     this.scene.add(group);
     return {
-      ...def, owner: null, progress: 0, contested: false,
+      ...def, owner: null, progress: 0, contested: false, outpost: 0,
       group, flag, pole, groundRing, progressArc, beam, beacon,
     };
   }
@@ -144,16 +145,21 @@ export class CaptureZones {
         // 无人驻守：缓慢向中立回落（保留一定占领惯性）
         z.progress *= (1 - dt * 0.012);
       }
-      // 补给点补给：己方独占且未争夺时，圈内地面单位缓慢维修/补给（上限 85%），
-      // 让补给点成为前线推进的支点而非纯收入数字；争夺中补给中断
+      // 前哨建设：占领后自动建前哨，60 秒成熟；易手/中立后衰减
+      z.outpost = z.owner
+        ? Math.min(1, z.outpost + dt / 60)
+        : Math.max(0, z.outpost - dt / 30);
+      // 补给点补给：己方独占且未争夺时，圈内地面单位缓慢维修/补给；
+      // 前哨越成熟维修越快、上限越高（85%→92%）；争夺中补给中断
       if (z.owner && !z.contested) {
         for (const u of units) {
           if (!u.alive() || u.team !== z.owner || u.def.air || u.def.id === 'hq'
               || u.def.category === 'structure' || u.state === 'deploying') continue;
           const dx = u.position.x - z.x, dz = u.position.z - z.z;
           if (dx * dx + dz * dz > z.radius * z.radius) continue;
-          const cap = u.maxHp * 0.85;
-          if (u.hp < cap) u.healBy(Math.min(cap - u.hp, dt * (u.def.category === 'vehicle' ? 3.2 : 1.6)));
+          const cap = u.maxHp * (0.85 + z.outpost * 0.07);
+          const rate = (u.def.category === 'vehicle' ? 3.2 : 1.6) * (1 + z.outpost * 0.8);
+          if (u.hp < cap) u.healBy(Math.min(cap - u.hp, dt * rate));
         }
       }
       z.progress = THREE.MathUtils.clamp(z.progress, -1, 1);
@@ -188,7 +194,7 @@ export class CaptureZones {
 
     const bm = z.beam.material as THREE.MeshBasicMaterial;
     bm.color.setHex(color);
-    bm.opacity = z.owner ? 0.07 + Math.sin(now*1.5 + z.z)*0.02 : 0;
+    bm.opacity = z.owner ? 0.07 + z.outpost * 0.06 + Math.sin(now*1.5 + z.z)*0.02 : 0;
     const beaconMat = z.beacon.material as THREE.MeshBasicMaterial;
     beaconMat.color.setHex(z.contested ? 0xffd24a : color);
     z.beacon.rotation.y += 0.02;
@@ -210,7 +216,13 @@ export class CaptureZones {
   /** 某点是否处于己方补给圈内（供 Tactical/UI 接线 supplied 状态） */
   isSupplied(team: Team, x: number, z: number): boolean {
     return this.zones.some(zn => zn.owner === team && !zn.contested
-      && (x - zn.x) ** 2 + (z - zn.z) ** 2 <= zn.radius * zn.radius);
+      && (x - zn.x) ** 2 + (z - zn.z) ** 2 <= (zn.radius + 20) ** 2);
+  }
+  /** 后勤补给源列表（供 TacticalContext.supplyPointsFor 接线；前哨成熟扩大补给半径） */
+  supplyPoints(team: Team): { x: number; z: number; radius: number }[] {
+    return this.zones
+      .filter(zn => zn.owner === team && !zn.contested)
+      .map(zn => ({ x: zn.x, z: zn.z, radius: zn.radius + 48 + zn.outpost * 30 }));
   }
 
   ownedCount(team: Team): number { return this.zones.filter(z => z.owner === team).length; }
@@ -249,7 +261,7 @@ export class CaptureZones {
   reset() {
     this.captureT = 0;
     for (const z of this.zones) {
-      z.owner = null; z.progress = 0; z.contested = false;
+      z.owner = null; z.progress = 0; z.contested = false; z.outpost = 0;
     }
   }
 

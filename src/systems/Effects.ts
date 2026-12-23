@@ -297,7 +297,9 @@ export class Effects {
   readonly coarse = typeof window !== 'undefined' &&
     (window.matchMedia?.('(pointer: coarse)').matches || window.innerWidth < 820);
   private fxScale = this.coarse ? 0.55 : 1;
-  private n(count: number): number { return Math.max(1, Math.round(count * this.fxScale)); }
+  /** 画质调度器写入的粒子量系数（1=全量） */
+  particleScale = 1;
+  private n(count: number): number { return Math.max(1, Math.round(count * this.fxScale * this.particleScale)); }
   private flashLight(pos: THREE.Vector3, color: number, peak: number, distance: number, life: number) {
     if (this.coarse || peak <= 0) return;
     let slot = this.lights.find(l => l.life <= 0);

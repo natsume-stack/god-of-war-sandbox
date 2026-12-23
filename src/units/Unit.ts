@@ -225,7 +225,7 @@ export class Unit {
     let diff = desired - this.group.rotation.y;
     while (diff > Math.PI) diff -= Math.PI * 2;
     while (diff < -Math.PI) diff += Math.PI * 2;
-    const turnRate = this.def.air ? 2.6 : this.def.category === 'vehicle' ? 1.5 : 4.2;
+    const turnRate = this.def.air ? 2.6 : (this.def.category === 'vehicle' || this.def.category === 'support') ? 1.5 : 4.2;
     this.group.rotation.y += THREE.MathUtils.clamp(diff, -turnRate * dt, turnRate * dt);
   }
 
@@ -247,7 +247,7 @@ export class Unit {
     if (this.parts.recoil) {
       const dy = (point.y + 1.2) - (this.group.position.y + this.modelHeight() * 0.75 * this.def.scale);
       const elev = THREE.MathUtils.clamp(Math.atan2(dy, dist), -0.09, 0.34);
-      const targetRot = this.gunBaseRotX - elev * (this.def.id === 'artillery' ? 0.35 : 1);
+      const targetRot = this.gunBaseRotX - elev * (this.def.indirect ? 0.35 : 1); // 间瞄武器保留仰角基准
       this.parts.recoil.rotation.x += (targetRot - this.parts.recoil.rotation.x) * Math.min(1, dt * 5);
     }
   }

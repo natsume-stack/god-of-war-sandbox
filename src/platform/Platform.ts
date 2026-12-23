@@ -180,3 +180,43 @@ export class Platform {
 
   dispose() { this.stopPolling(); }
 }
+
+// ---------- 设备能力判定（画质调度用，与联机平台无关） ----------
+export function isCoarsePointer(): boolean {
+  return typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(pointer: coarse)').matches;
+}
+
+export function hardwareConcurrency(): number {
+  return (typeof navigator !== 'undefined' && navigator.hardwareConcurrency) || 4;
+}
+
+/** 设备内存 GB（Chromium 系才有，取不到返回 0 表示未知） */
+export function deviceMemoryGB(): number {
+  const m = (navigator as any)?.deviceMemory;
+  return typeof m === 'number' ? m : 0;
+}
+
+/** 屏幕物理像素总量（百万），越大渲染压力越大 */
+export function screenMegapixels(): number {
+  if (typeof window === 'undefined') return 2;
+  const dpr = window.devicePixelRatio || 1;
+  return (window.innerWidth * window.innerHeight * dpr * dpr) / 1e6;
+}
+
+/**
+ * 设备能力综合评分 0~1：核数、内存、粗指针、屏幕像素总量。
+ * 仅用于画质起始档初判，运行中由帧率自适应纠正，估错无大碍。
+ */
+export function deviceCapability(isMobile: boolean): number {
+  let score = 0.55;
+  const cores = hardwareConcurrency();
+  score += cores >= 8 ? 0.2 : cores >= 6 ? 0.12 : cores >= 4 ? 0.04 : -0.12;
+  const mem = deviceMemoryGB();
+  score += mem === 0 ? 0.05 : mem >= 8 ? 0.15 : mem >= 4 ? 0.05 : -0.12; // 未知按中档假设，靠帧率纠正
+  if (isCoarsePointer() || isMobile) score -= 0.1;
+  const mp = screenMegapixels();
+  score += mp > 8 ? -0.15 : mp > 5 ? -0.07 : mp < 2.5 ? 0.06 : 0;
+  return Math.max(0, Math.min(1, score));
+}

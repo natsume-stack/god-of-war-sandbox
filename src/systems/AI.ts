@@ -148,6 +148,11 @@ export class AiCommander {
         z = -(112 + this.rng() * 58);
         hold = 2;
       }
+      // 新兵种站位修正（红方朝 +z 进攻，后方为 -z）：支援车辆靠后伴随，
+      // 迫击炮在步兵纵深，布雷车回防时前出到 HQ 前沿布雷
+      if (def.id === 'supply_truck' || def.id === 'command') z -= 46;
+      else if (def.id === 'mortar' || def.id === 'tos') z -= 24;
+      else if (def.id === 'minelayer' && kind === 'counter' && ownHq) z = ownHq.z + 78;
       x = Math.max(-half + 14, Math.min(half - 14, x));
       z = Math.max(-half + 14, Math.min(half - 14, z));
       const u = this.d.spawn(def, this.d.team, x, z);
@@ -169,7 +174,10 @@ export class AiCommander {
     const r = this.rng;
     const stage = this.waveIndex;
     const pick = (id: string) => DEF_BY_ID[id];
-    const add = (id: string, n = 1) => { for (let i = 0; i < n; i++) w.push(pick(id)); };
+    const add = (id: string, n = 1) => {
+      const def = pick(id);
+      if (def) for (let i = 0; i < n; i++) w.push(def);
+    };
     const ownCount = (pred: (u: Unit) => boolean) => own.filter(pred).length;
 
     // ===== 针对构成出克制（有接线时精确，无接线时按密度/深度推断）=====
@@ -193,42 +201,56 @@ export class AiCommander {
     const counterRoll = () => r() < this.diff.counter;
 
     if (kind === 'screen') {
-      add('drone'); add('tank_light'); add('rifle', 2);
+      // 侦察幕：侦察车前出指示 + 无人机 + 步兵抢点，巡飞弹猎杀软目标
+      add('recon'); add('drone'); add('rifle', 2);
       if (stage > 1) add('sniper');
+      if (stage > 2 && r() < 0.5) add('loitering');
       if (enemyArmor >= 3 && counterRoll()) add('at');
     } else if (kind === 'preparation') {
-      // 炮火准备：曲射火力 + 电子战 + 防空掩护 + 侦察指示，缺一不可
+      // 炮火准备：曲射火力（含迫击炮/TOS 温压）+ 电子战 + 防空 + 侦察指示 + 补给伴随
       add(r() < 0.55 ? 'artillery' : 'mlrs', stage > 3 && r() < 0.5 ? 2 : 1);
+      add('mortar', stage > 2 ? 2 : 1);
+      if (stage >= 5 && r() < 0.4) add('tos');
       if (stage >= 3) add('ew_vehicle');
       if (stage >= 5 && r() < 0.45) add('missile_launcher');
       add('aa_vehicle');
       if (ownCount(u => u.def.id === 'drone') === 0) add('drone');
+      if (ownCount(u => u.def.id === 'supply_truck') === 0) add('supply_truck');
       add('rifle', 1);
     } else if (kind === 'counter') {
-      // 反冲击：反坦克 + 主战坦克 + 工兵抢修，先稳住司令部
+      // 反冲击：布雷车前出布雷迟滞 + 迫击炮压制 + 反坦克 + 主战坦克稳住司令部
+      add('minelayer'); add('mortar');
       add('at', enemyArmor >= 3 ? 3 : 2);
       add('tank_mbt'); add('rifle', 2); add('engineer');
       if (enemyAir >= 2 && counterRoll()) add('aa_vehicle');
       if (r() < 0.5) add('bunker');
     } else if (kind === 'reserve') {
-      add('tank_mbt'); add('apc'); add('rifle', 2); add('engineer');
+      // 预备队：装甲 + 步战车 + 补给/指挥伴随，集结后整建制投入
+      add('tank_mbt'); add('ifv'); add('rifle', 2); add('engineer');
+      if (ownCount(u => u.def.id === 'supply_truck') < 2) add('supply_truck');
+      if (stage >= 5 && ownCount(u => u.def.id === 'command') === 0) add('command');
       if (stage >= 4 && r() < 0.4) add('tank_heavy');
     } else if (kind === 'exploitation') {
-      add('tank_light', 2); add('heli');
+      add('tank_light', 2); add('recon'); add('heli');
+      if (stage > 2 && r() < 0.6) add('loitering');
       if (enemyAir >= 2 && counterRoll()) add('fighter');
       else if (stage >= 5 && r() < 0.4) add('bomber');
       add('smg', 2);
     } else {
-      // 突击梯队：步坦协同成建制（步兵+步战车+坦克+工兵+伴随防空）
+      // 突击梯队：步坦协同成建制（步兵+IFV+坦克+迫击炮+工兵+补给伴随+伴随防空）
       add('rifle', 2); add('smg', 1);
       if (enemyArmor >= 3 && counterRoll()) add('at', 2); else add('at', 1);
-      add('apc');
+      add(r() < 0.65 ? 'ifv' : 'apc');
       add(stage >= 2 && r() < 0.75 ? 'tank_mbt' : 'tank_light');
       if (stage >= 4 && credit > 620 && r() < 0.45) add('tank_heavy');
+      add('mortar');
       add('engineer');
+      // 护送补给：突击集群带补给卡车维持后勤，指挥车后期坐镇
+      if (stage >= 3 && ownCount(u => u.def.id === 'supply_truck') < 2 && r() < 0.65) add('supply_truck');
+      if (stage >= 7 && ownCount(u => u.def.id === 'command') === 0 && r() < 0.5) add('command');
       if (enemyAir >= 1 && counterRoll()) add('aa_inf');
       if (clustered && counterRoll()) add('mlrs');
-      if (enemyArty >= 2 && counterRoll()) add('sniper');
+      if (enemyArty >= 2 && counterRoll()) { add('sniper'); add('loitering'); }
       if (enemyInf >= 8 && counterRoll()) add('heli');
     }
     // 新兵构成噪声：随机换掉一个单位，体现指挥失误

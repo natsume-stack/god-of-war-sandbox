@@ -323,6 +323,17 @@ function buildSoldier(def: UnitDef, team: Team, p: Parts): THREE.Group {
     aa.add(box(0.28, 0.28, 1.1, metal, 0, 0, 0.3));
     for (const s of [-1,1]) aa.add(zcyl(0.07,0.07,0.6,8,gear,s*0.12,0.1,0.6));
     g.add(aa);
+  } else if (def.id === 'mortar') {
+    // 抱着待装填的迫击炮弹
+    const shell = new THREE.Group(); shell.position.set(0.3, 1.25, 0.42); shell.rotation.x = 0.5;
+    shell.add(cyl(0.11, 0.13, 0.55, 10, flat(0x5c6248, 0.6, 0.3), 0, 0, 0));
+    shell.add(cone(0.11, 0.22, 10, flat(0x7a3a2a, 0.6, 0.2), 0, 0.38, 0));
+    for (let i = 0; i < 4; i++) {
+      const fin = box(0.02, 0.16, 0.14, metal, Math.sin(i * Math.PI / 2) * 0.1, -0.32, Math.cos(i * Math.PI / 2) * 0.1);
+      fin.rotation.y = i * Math.PI / 2; shell.add(fin);
+    }
+    g.add(shell);
+    g.add(rbox(0.45, 0.4, 0.3, flat(0x6a5a3a, 0.9, 0), -0.42, 1.1, -0.1, 2, 0.05)); // 弹药箱
   } else if (def.id === 'engineer') {
     g.add(box(0.12, 0.12, 1.1, metal, 0.32, 1.4, 0.45));
     g.add(rbox(0.4, 0.35, 0.3, flat(0x8a6a3a,0.8,0.1), -0.42, 1.15, -0.1, 2, 0.05)); // 工具箱
@@ -339,6 +350,7 @@ function buildSoldier(def: UnitDef, team: Team, p: Parts): THREE.Group {
 // 步兵班组：主射手 + 4 名散开的伴随士兵（简化同模），不再是孤零零一个人
 function buildInfantry(def: UnitDef, team: Team, p: Parts): THREE.Group {
   const squad = new THREE.Group();
+  const a = accent(team);
   const main = buildSoldier(def, team, p);
   squad.add(main);
   const offsets: [number, number, number][] = [
@@ -350,6 +362,26 @@ function buildInfantry(def: UnitDef, team: Team, p: Parts): THREE.Group {
     mate.rotation.y = ry;
     mate.scale.setScalar(0.97);
     squad.add(mate);
+  }
+  if (def.id === 'mortar') {
+    const mortar = new THREE.Group(); mortar.position.set(0, 0, 1.15);
+    const tubeMat = material('metal', 0x3c4140, 0.55);
+    mortar.add(cyl(0.55, 0.62, 0.1, 14, tubeMat, 0, 0.06, -0.25)); // 座钣
+    const tube = cyl(0.13, 0.16, 1.7, 12, tubeMat, 0, 0.78, 0.05);
+    tube.rotation.x = 0.62; mortar.add(tube); // 炮管高仰角
+    const muzzleRing = cyl(0.17, 0.17, 0.16, 12, flat(0x2a2d2a, 0.7, 0.3), 0, 1.42, 0.52);
+    muzzleRing.rotation.x = 0.62; mortar.add(muzzleRing);
+    for (const s of [-1, 1]) { // 两脚架
+      const leg = cyl(0.035, 0.035, 1.05, 6, tubeMat, s * 0.42, 0.42, 0.42);
+      leg.rotation.z = s * 0.55; leg.rotation.x = -0.3; mortar.add(leg);
+    }
+    mortar.add(rbox(0.7, 0.32, 0.5, flat(0x6a5a3a, 0.9, 0), 0.95, 0.16, -0.2, 2, 0.04)); // 弹药箱
+    for (let i = 0; i < 3; i++) {
+      mortar.add(cyl(0.09, 0.11, 0.5, 8, flat(0x5c6248, 0.6, 0.3), -0.85 + i * 0.24, 0.25, -0.35));
+      mortar.add(cone(0.09, 0.18, 8, flat(0x7a3a2a, 0.6, 0.2), -0.85 + i * 0.24, 0.58, -0.35));
+    }
+    mortar.add(box(0.4, 0.06, 0.28, flat(a, 0.5, 0.1, a), 0, 0.14, -0.25));
+    squad.add(mortar);
   }
   p.squad = squad;
   const g = new THREE.Group();
@@ -434,6 +466,24 @@ function buildSupportVehicle(def: UnitDef, team: Team, p: Parts): THREE.Group {
       new THREE.MeshBasicMaterial({color:a,transparent:true,opacity:0.1,side:THREE.DoubleSide,depthWrite:false})
     );
     ring.rotation.x=-Math.PI/2; ring.position.y=0.06; ring.scale.setScalar(def.jam||40); g.add(ring);
+  } else if (def.id === 'tos') {
+    // 温压火箭炮：24 管大发射箱（4×6），短粗管口一目了然
+    turret.add(rbox(2.5, 0.45, 2.7, camo, 0, 0.28, -0.1, 3, 0.15));
+    const pod = new THREE.Group(); pod.position.set(0, 0.95, -0.15); pod.rotation.x = -0.42;
+    pod.add(rbox(2.5, 1.35, 1.9, dark, 0, 0, 0, 2, 0.08));
+    for (let r = 0; r < 4; r++) for (let c = 0; c < 6; c++) {
+      const tube = cyl(0.165, 0.165, 1.95, 10, flat(0x3a3e3a, 0.6, 0.45), -1.02 + c * 0.41, -0.5 + r * 0.34, 0.1);
+      tube.rotation.x = Math.PI / 2; pod.add(tube);
+      pod.add(cyl(0.13, 0.13, 0.05, 10, flat(0x141614, 0.95, 0), -1.02 + c * 0.41, -0.5 + r * 0.34, 1.08).rotateX(Math.PI / 2));
+    }
+    // 发射箱侧面加强筋 + 液压举升臂
+    for (const s of [-1, 1]) {
+      pod.add(box(0.08, 1.3, 1.7, camo, s * 1.28, 0, 0));
+      const arm = rbox(0.16, 1.1, 0.3, rust, s * 1.05, -0.85, -0.5, 2, 0.04);
+      arm.rotation.x = 0.5; turret.add(arm);
+    }
+    turret.add(pod); p.mainGun = pod; p.recoil = pod;
+    turret.add(box(0.5, 0.08, 0.4, flat(a, 0.5, 0.1, a), 0, 0.55, 1.0));
   } else if (def.id === 'missile_launcher') {
     turret.add(rbox(2.3, 0.55, 2.7, camo, 0, 0.32, 0, 3, 0.18));
     const rack = new THREE.Group(); rack.position.set(0, 0.72, 0.2); rack.rotation.x = -0.72;
@@ -451,6 +501,208 @@ function buildSupportVehicle(def: UnitDef, team: Team, p: Parts): THREE.Group {
   // 车灯
   const lm = new THREE.MeshStandardMaterial({color:0xfff4d0,emissive:0xffeeb0,emissiveIntensity:1.7});
   for (const s of [-1,1]) g.add(sph(0.11,lm,s*1.1,1.5,2.4,10,8));
+  return g;
+}
+
+
+// 步兵战车：履带底盘 + 机关炮炮塔 + 侧挂反坦克导弹箱
+function buildIFV(team: Team, p: Parts): THREE.Group {
+  const g = new THREE.Group();
+  const a = accent(team);
+  const camo = material('camoGreen', 0xc9cec0, 0.3);
+  const dark = material('metal', 0x343a37, 0.55);
+  g.add(rbox(3.2, 0.95, 5.0, camo, 0, 1.3, 0, 2, 0.08));
+  const glacis = rbox(3.0, 0.6, 1.4, camo, 0, 1.55, 2.15, 2, 0.08);
+  glacis.rotation.x = -0.28; g.add(glacis);
+  for (const s of [-1, 1]) {
+    g.add(rbox(0.12, 0.75, 4.8, camo, s * 2.05, 1.05, 0, 2, 0.05)); // 侧裙
+    for (let i = 0; i < 3; i++) g.add(box(0.06, 0.22, 0.4, flat(0x1b2b33, 0.25, 0.6), s * 1.63, 1.62, -1.4 + i * 1.1)); // 载员舱观察窗
+  }
+  addRealTracks(g, 1.72, 5.3, 0.72, p);
+  const turret = new THREE.Group(); turret.position.set(0, 1.95, 0.35);
+  turret.add(rbox(1.9, 0.65, 2.2, camo, 0, 0.32, 0, 3, 0.14));
+  const gun = new THREE.Group(); gun.position.set(0, 0.45, 0.9);
+  gun.add(zcyl(0.2, 0.24, 0.35, 12, dark, 0, 0, 0.1)); // 炮盾
+  gun.add(zcyl(0.055, 0.075, 2.9, 10, material('metal', 0x4a4e4b, 0.65), 0, 0, 1.6)); // 机关炮长身管
+  gun.add(zcyl(0.1, 0.1, 0.4, 10, dark, 0, 0, 2.85)); // 炮口制退器
+  turret.add(gun); p.mainGun = gun; p.recoil = gun;
+  // 双联反坦克导弹箱（炮塔右侧）
+  const atgm = new THREE.Group(); atgm.position.set(1.25, 0.55, 0.1);
+  for (const dy of [-0.18, 0.18]) {
+    atgm.add(rbox(0.42, 0.32, 1.5, dark, 0, dy, 0, 2, 0.05));
+    atgm.add(cyl(0.12, 0.12, 0.06, 10, flat(0x141614, 0.95, 0), 0, dy, 0.78).rotateX(Math.PI / 2));
+  }
+  turret.add(atgm);
+  turret.add(cyl(0.34, 0.38, 0.3, 12, dark, -0.55, 0.8, -0.5)); // 车长周视镜
+  turret.add(box(0.3, 0.22, 0.45, flat(0x1a2428, 0.2, 0.7), 0.55, 0.78, 0.55)); // 炮长瞄准镜
+  for (const s of [-1, 1]) for (let i = 0; i < 3; i++) {
+    const tube = cyl(0.06, 0.06, 0.38, 8, dark, s * 0.98, 0.55, 0.85 - i * 0.2);
+    tube.rotation.x = 0.85; tube.rotation.z = s * 0.3; turret.add(tube); // 烟幕弹
+  }
+  turret.add(box(0.45, 0.06, 0.3, flat(a, 0.5, 0.1, a), 0, 0.7, -0.7));
+  turret.add(cyl(0.015, 0.02, 1.5, 6, flat(0x222524), -0.8, 1.3, -0.9));
+  g.add(turret); p.turret = turret;
+  const lm = new THREE.MeshStandardMaterial({ color: 0xfff4d0, emissive: 0xffeeb0, emissiveIntensity: 1.7 });
+  p.lights = [];
+  for (const s of [-1, 1]) { const l = sph(0.11, lm, s * 1.05, 1.7, 2.55, 10, 8); g.add(l); p.lights.push(l); }
+  return g;
+}
+
+// 侦察车：轻型轮式 + 高桅杆传感器球 + 小口径遥控武器站
+function buildRecon(team: Team, p: Parts): THREE.Group {
+  const g = new THREE.Group();
+  const a = accent(team);
+  const camo = material('camoDesert', 0xd3cbb8, 0.24);
+  const dark = material('metal', 0x343936, 0.5);
+  const tire = flat(0x242622, 0.95, 0.05);
+  const glass = flat(0x1b2b33, 0.18, 0.65);
+  g.add(rbox(2.5, 0.95, 4.6, camo, 0, 1.25, 0, 3, 0.12));
+  const nose = rbox(2.3, 0.7, 1.3, camo, 0, 1.35, 2.2, 3, 0.12);
+  nose.rotation.x = -0.2; g.add(nose);
+  g.add(rbox(2.2, 0.75, 1.9, camo, 0, 2.05, 0.75, 3, 0.14)); // 驾驶舱
+  g.add(box(1.9, 0.5, 0.08, glass, 0, 2.12, 1.72)); // 风挡
+  for (const s of [-1, 1]) g.add(box(0.06, 0.42, 1.5, glass, s * 1.12, 2.12, 0.75));
+  p.wheelSpin = [];
+  for (const s of [-1, 1]) for (const wz of [-1.55, 1.55]) {
+    const w = cyl(0.66, 0.66, 0.45, 18, tire, s * 1.32, 0.72, wz);
+    w.rotation.z = Math.PI / 2; g.add(w); p.wheelSpin.push(w);
+    const rim = cyl(0.34, 0.34, 0.47, 12, material('metal', 0x5a605c, 0.6), s * 1.33, 0.72, wz);
+    rim.rotation.z = Math.PI / 2; g.add(rim);
+  }
+  // 传感器桅杆（可升降侦察桅杆 + 光电球 + 小雷达板）
+  const mast = new THREE.Group(); mast.position.set(-0.7, 1.75, -1.5);
+  mast.add(cyl(0.07, 0.09, 2.6, 8, dark, 0, 1.3, 0));
+  mast.add(sph(0.34, flat(0x22282c, 0.25, 0.55), 0, 2.75, 0, 14, 10));
+  mast.add(sph(0.16, flat(0x2e5a6e, 0.12, 0.4, 0x1d4256), 0, 2.72, 0.26, 10, 8));
+  const plate = rbox(0.85, 0.6, 0.08, flat(0x4a4e4a, 0.5, 0.4), 0.55, 2.35, 0, 2, 0.03);
+  mast.add(plate); p.radar = plate;
+  g.add(mast);
+  // 遥控武器站（小机枪）
+  const turret = new THREE.Group(); turret.position.set(0.55, 2.5, 0.55);
+  turret.add(rbox(0.7, 0.45, 0.9, dark, 0, 0.22, 0, 2, 0.08));
+  const gun = new THREE.Group(); gun.position.set(0, 0.38, 0.4);
+  gun.add(zcyl(0.04, 0.05, 1.3, 8, dark, 0, 0, 0.65));
+  turret.add(gun); p.mainGun = gun; p.recoil = gun;
+  turret.add(box(0.3, 0.05, 0.24, flat(a, 0.5, 0.1, a), 0, 0.48, -0.2));
+  g.add(turret); p.turret = turret;
+  g.add(cyl(0.012, 0.018, 2.2, 6, flat(0x222524), 1.05, 2.6, -1.9)); // 鞭状天线
+  g.add(rbox(1.6, 0.4, 0.9, material('rust', 0x7a6a52, 0.3), 0, 1.85, -1.85, 2, 0.06)); // 尾部备品箱
+  const lm = new THREE.MeshStandardMaterial({ color: 0xfff4d0, emissive: 0xffeeb0, emissiveIntensity: 1.7 });
+  p.lights = [];
+  for (const s of [-1, 1]) { const l = sph(0.1, lm, s * 0.85, 1.55, 2.8, 10, 8); g.add(l); p.lights.push(l); }
+  return g;
+}
+
+// 卡车底盘（补给/指挥/布雷共用）：驾驶室 + 六轮 + 货厢基座
+function truckBase(team: Team, p: Parts, armored: boolean): { g: THREE.Group; a: number; camo: THREE.Material; dark: THREE.Material } {
+  const g = new THREE.Group();
+  const a = accent(team);
+  const camo = material(armored ? 'camoGreen' : 'camoDesert', armored ? 0xc9cec0 : 0xd3cbb8, 0.26);
+  const dark = material('metal', 0x343936, 0.5);
+  const tire = flat(0x242622, 0.95, 0.05);
+  g.add(rbox(2.6, 0.5, 6.2, dark, 0, 1.0, 0, 2, 0.06)); // 车架
+  g.add(rbox(2.6, 1.5, 1.9, camo, 0, 2.0, 2.15, 3, 0.14)); // 驾驶室
+  g.add(box(2.2, 0.65, 0.08, flat(0x1b2b33, 0.18, 0.65), 0, 2.35, 3.12)); // 风挡
+  for (const s of [-1, 1]) {
+    g.add(box(0.06, 0.55, 1.2, flat(0x1b2b33, 0.18, 0.65), s * 1.32, 2.35, 2.15));
+    g.add(rbox(0.5, 0.7, 0.9, dark, s * 1.15, 1.15, 0.9, 2, 0.06)); // 油箱/工具箱
+  }
+  g.add(rbox(2.5, 0.35, 0.5, dark, 0, 1.15, 3.15, 2, 0.06)); // 前保险杠
+  p.wheelSpin = [];
+  for (const s of [-1, 1]) for (const wz of [2.05, -1.15, -2.35]) {
+    const w = cyl(0.68, 0.68, 0.48, 18, tire, s * 1.35, 0.74, wz);
+    w.rotation.z = Math.PI / 2; g.add(w); p.wheelSpin.push(w);
+    const rim = cyl(0.36, 0.36, 0.5, 12, material('metal', 0x5a605c, 0.6), s * 1.36, 0.74, wz);
+    rim.rotation.z = Math.PI / 2; g.add(rim);
+  }
+  const lm = new THREE.MeshStandardMaterial({ color: 0xfff4d0, emissive: 0xffeeb0, emissiveIntensity: 1.7 });
+  p.lights = [];
+  for (const s of [-1, 1]) { const l = sph(0.11, lm, s * 0.95, 1.75, 3.18, 10, 8); g.add(l); p.lights.push(l); }
+  return { g, a, camo, dark };
+}
+
+function buildSupplyTruck(team: Team, p: Parts): THREE.Group {
+  const { g, a, camo, dark } = truckBase(team, p, false);
+  // 篷布货厢（弧顶近似：盒体 + 顶部圆柱段）
+  g.add(rbox(2.7, 1.7, 3.9, material('fabric', 0x6d7458, 0.03), 0, 2.15, -1.15, 3, 0.18));
+  const roof = cyl(1.35, 1.35, 3.9, 14, material('fabric', 0x5c6248, 0.03), 0, 2.95, -1.15);
+  roof.rotation.x = Math.PI / 2; roof.scale.z = 0.38; g.add(roof); // 压扁成弧顶
+  for (let i = 0; i < 4; i++) g.add(box(2.76, 0.08, 0.1, dark, 0, 2.5, -2.75 + i * 1.05)); // 篷布绑带
+  // 尾部敞开的补给物资：板条箱 + 油桶
+  g.add(rbox(1.1, 0.8, 0.7, flat(0x8a6a3a, 0.9, 0), -0.65, 1.65, -3.25, 2, 0.04));
+  g.add(rbox(0.9, 0.6, 0.6, flat(0x7a5c32, 0.9, 0), 0.55, 1.55, -3.3, 2, 0.04));
+  for (const s of [-1, 1]) g.add(cyl(0.3, 0.3, 0.85, 12, material('rust', 0x6a5a42, 0.35), s * 1.05, 1.68, -0.4));
+  // 补给标识牌（队伍色 + 白十字感）
+  for (const s of [-1, 1]) {
+    g.add(box(0.05, 0.7, 0.7, flat(0xd8d4c4, 0.8, 0), s * 1.38, 2.2, -1.15));
+    g.add(box(0.06, 0.5, 0.16, flat(a, 0.6, 0.05, a), s * 1.38, 2.2, -1.15));
+    g.add(box(0.06, 0.16, 0.5, flat(a, 0.6, 0.05, a), s * 1.38, 2.2, -1.15));
+  }
+  g.add(box(0.5, 0.06, 0.35, flat(a, 0.5, 0.1, a), 0, 2.82, 2.15));
+  return g;
+}
+
+function buildCommand(team: Team, p: Parts): THREE.Group {
+  const { g, a, camo, dark } = truckBase(team, p, true);
+  // 装甲指挥舱
+  g.add(rbox(2.8, 1.9, 4.0, camo, 0, 2.2, -1.1, 3, 0.12));
+  for (const s of [-1, 1]) {
+    for (let i = 0; i < 3; i++) g.add(box(0.06, 0.3, 0.5, flat(0x1b2b33, 0.2, 0.6), s * 1.42, 2.55, -2.4 + i * 1.2));
+    g.add(rbox(0.7, 0.55, 0.3, dark, s * 0.85, 3.35, -2.6, 2, 0.05)); // 空调外机
+  }
+  // 天线阵：多根鞭状天线 + 旋转小雷达碟 + 卫星天线罩
+  for (const [x, z, h] of [[-1.15, -2.85, 3.0], [1.15, -2.85, 2.6], [-1.15, 0.55, 2.2], [1.15, 0.55, 2.8]] as const) {
+    g.add(cyl(0.014, 0.022, h, 6, flat(0x222524), x, 3.15 + h / 2, z));
+    g.add(sph(0.05, flat(a, 0.4, 0.2, a), x, 3.15 + h, z, 8, 6));
+  }
+  const dish = cyl(0.75, 0.3, 0.14, 18, material('metal', 0x8a8e88, 0.6), 0, 3.75, -1.5);
+  dish.rotation.x = -0.5; g.add(dish); p.radar = dish;
+  g.add(cyl(0.06, 0.06, 0.55, 8, dark, 0, 3.4, -1.5));
+  const dome = sph(0.55, flat(0xb8b4a4, 0.7, 0.1), 0.75, 3.35, 0.35, 14, 10);
+  dome.scale.y = 0.75; g.add(dome); // 卫星天线罩
+  // 车顶遥控机枪
+  const turret = new THREE.Group(); turret.position.set(-0.75, 3.15, 0.45);
+  turret.add(rbox(0.65, 0.4, 0.85, dark, 0, 0.2, 0, 2, 0.08));
+  const gun = new THREE.Group(); gun.position.set(0, 0.34, 0.38);
+  gun.add(zcyl(0.04, 0.05, 1.25, 8, dark, 0, 0, 0.62));
+  turret.add(gun); p.mainGun = gun; p.recoil = gun;
+  g.add(turret); p.turret = turret;
+  g.add(box(0.55, 0.06, 0.4, flat(a, 0.5, 0.1, a), 0, 3.2, -0.6));
+  return g;
+}
+
+function buildMinelayer(team: Team, p: Parts): THREE.Group {
+  const { g, a, camo, dark } = truckBase(team, p, true);
+  // 装甲货舱 + 尾部布雷器（斜槽 + 撒布管 + 雷堆）
+  g.add(rbox(2.8, 1.6, 3.4, camo, 0, 2.05, -0.75, 3, 0.12));
+  for (const s of [-1, 1]) for (let i = 0; i < 2; i++)
+    g.add(box(0.06, 0.28, 0.45, flat(0x1b2b33, 0.2, 0.6), s * 1.42, 2.4, -1.6 + i * 1.3));
+  // 尾部倾斜布雷滑槽
+  const chute = rbox(2.3, 0.18, 1.7, dark, 0, 1.55, -3.15, 2, 0.04);
+  chute.rotation.x = 0.42; g.add(chute);
+  for (const s of [-1, 1]) {
+    const rail = box(0.1, 0.4, 1.7, dark, s * 1.15, 1.72, -3.15);
+    rail.rotation.x = 0.42; g.add(rail);
+    // 撒布管组
+    for (let i = 0; i < 3; i++) {
+      const tube = cyl(0.11, 0.13, 0.8, 10, dark, s * (0.45 + i * 0.38), 2.15, -2.6);
+      tube.rotation.x = 0.9; g.add(tube);
+    }
+  }
+  // 车上待布的反坦克雷（圆盘堆叠）
+  for (let r = 0; r < 2; r++) for (let c = 0; c < 4; c++) {
+    g.add(cyl(0.34, 0.38, 0.16, 14, flat(0x4a4f3c, 0.8, 0.15), -0.95 + c * 0.64, 2.95 + r * 0.18, -1.55));
+    g.add(cyl(0.1, 0.1, 0.08, 8, flat(0x2a2d2a, 0.7, 0.2), -0.95 + c * 0.64, 3.06 + r * 0.18, -1.55));
+  }
+  // 车顶遥控机枪
+  const turret = new THREE.Group(); turret.position.set(0, 2.85, 0.55);
+  turret.add(rbox(0.65, 0.4, 0.85, dark, 0, 0.2, 0, 2, 0.08));
+  const gun = new THREE.Group(); gun.position.set(0, 0.34, 0.38);
+  gun.add(zcyl(0.04, 0.05, 1.25, 8, dark, 0, 0, 0.62));
+  turret.add(gun); p.mainGun = gun; p.recoil = gun;
+  turret.add(box(0.35, 0.05, 0.28, flat(a, 0.5, 0.1, a), 0, 0.44, -0.2));
+  g.add(turret); p.turret = turret;
+  g.add(cyl(0.014, 0.02, 1.9, 6, flat(0x222524), -1.2, 3.6, -2.2));
   return g;
 }
 
@@ -525,6 +777,28 @@ function buildAircraft(def: UnitDef, team: Team, p: Parts): THREE.Group {
     g.add(sph(0.22,flat(0x1a2428,0.15,0.6),0,-0.25,0.85,12,10));
     g.add(sph(0.1,flat(0x3a7a9a,0.2,0.4,0x2a6a8a),0,-0.32,0.98,8,6));
     g.add(box(0.3,0.06,0.3,flat(a,0.5,0.1,a),0,0.18,0.7));
+  } else if (def.id === 'loitering') {
+    // 巡飞弹：X 型翼 + 筒状弹体 + 尾部推进螺旋桨 + 头部战斗部/光电头
+    const fus = cyl(0.3, 0.34, 3.4, 14, material('metal', 0x7a7d72, 0.45), 0, 0, 0);
+    fus.rotation.x = Math.PI / 2; g.add(fus);
+    g.add(cone(0.3, 0.8, 14, flat(0x8a4a3a, 0.55, 0.25), 0, 0, 2.05).rotateX(Math.PI / 2)); // 战斗部
+    g.add(sph(0.17, flat(0x1a2428, 0.15, 0.6), 0, -0.28, 1.45, 12, 10)); // 光电头
+    g.add(sph(0.08, flat(0x3a7a9a, 0.2, 0.4, 0x2a6a8a), 0, -0.36, 1.56, 8, 6));
+    // X 翼（前后两组，45° 斜置）
+    for (const zz of [0.55, -1.15]) for (let i = 0; i < 4; i++) {
+      const ang = Math.PI / 4 + i * Math.PI / 2;
+      const wing = rbox(1.7, 0.05, 0.42, bodyMat, Math.cos(ang) * 0.95, Math.sin(ang) * 0.95, zz, 2, 0.02);
+      wing.rotation.z = ang; g.add(wing);
+      g.add(box(0.16, 0.06, 0.3, flat(a, 0.5, 0.1, a), Math.cos(ang) * 1.72, Math.sin(ang) * 1.72, zz));
+    }
+    // 尾部推进桨模糊盘
+    const prop = new THREE.Mesh(
+      cacheGeo('lmProp', () => new THREE.CircleGeometry(0.85, 24)),
+      new THREE.MeshBasicMaterial({ color: 0x2c2f2e, transparent: true, opacity: 0.3, side: THREE.DoubleSide, depthWrite: false })
+    );
+    prop.position.z = -1.85; g.add(prop);
+    g.add(cyl(0.09, 0.12, 0.3, 8, dark, 0, 0, -1.78).rotateX(Math.PI / 2));
+    g.add(box(0.34, 0.05, 0.5, flat(a, 0.5, 0.1, a), 0, 0.33, 0.2));
   } else {
     // 固定翼：战斗机 / 轰炸机
     const bomber = def.id==='bomber';
@@ -752,6 +1026,16 @@ export function buildModel(def: UnitDef, team: Team): BuiltModel {
     group = buildTank(def, team, p);
   } else if (def.id === 'apc') {
     group = buildAPC(team, p);
+  } else if (def.id === 'ifv') {
+    group = buildIFV(team, p);
+  } else if (def.id === 'recon') {
+    group = buildRecon(team, p);
+  } else if (def.id === 'supply_truck') {
+    group = buildSupplyTruck(team, p);
+  } else if (def.id === 'command') {
+    group = buildCommand(team, p);
+  } else if (def.id === 'minelayer') {
+    group = buildMinelayer(team, p);
   } else {
     group = buildSupportVehicle(def, team, p);
   }
