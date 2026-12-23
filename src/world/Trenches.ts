@@ -112,8 +112,8 @@ export function buildTrenchVisuals(group: THREE.Group, heightAt: (x:number,z:num
 
   // --- 沙袋胸墙与背墙 ---
   const bagGeo = new RoundedBoxGeometry(1.25, 0.52, 0.78, 2, 0.22);
-  const bagMat = pbrMaterial('fabric', { seed: seed + 12, repeat: 1, color: 0xa89a6e, roughness: 0.98 });
-  const bagMatAlt = pbrMaterial('camoDesert', { seed: seed + 18, repeat: 1, color: 0x9a8f6c, roughness: 0.98 });
+  const bagMat = pbrMaterial('fabric', { seed: seed + 12, repeat: 1, color: 0x8e8060, roughness: 0.98 });
+  const bagMatAlt = pbrMaterial('camoDesert', { seed: seed + 18, repeat: 1, color: 0x847a5c, roughness: 0.98 });
   const bagPositions: { x:number;y:number;z:number;rx:number;ry:number;s:number;alt:boolean }[] = [];
 
   const step = 2.3;
@@ -176,7 +176,7 @@ export function buildTrenchVisuals(group: THREE.Group, heightAt: (x:number,z:num
   group.add(bagA, bagB);
 
   // --- 铁丝网（无人区蛇腹 coil） ---
-  const wireMat = new THREE.MeshStandardMaterial({ color: 0x6b6a5e, roughness: 0.55, metalness: 0.75 });
+  const wireMat = new THREE.MeshStandardMaterial({ color: 0x59584e, roughness: 0.45, metalness: 0.8, envMapIntensity: 1.0 });
   const coilGeo = new THREE.TorusGeometry(1.15, 0.055, 5, 18);
   const COILS = 34;
   const wire = new THREE.InstancedMesh(coilGeo, wireMat, COILS * 3);
@@ -200,7 +200,7 @@ export function buildTrenchVisuals(group: THREE.Group, heightAt: (x:number,z:num
 
   // --- 木桩（铁丝网支撑） ---
   const stakeGeo = new THREE.CylinderGeometry(0.09, 0.12, 1.5, 6);
-  const stakeMat = pbrMaterial('dirt', { seed: seed + 31, repeat: 1, color: 0x5a4630, roughness: 1 });
+  const stakeMat = pbrMaterial('dirt', { seed: seed + 31, repeat: 1, color: 0x4b3c2a, roughness: 1 });
   const stakes = new THREE.InstancedMesh(stakeGeo, stakeMat, COILS * 2);
   let si = 0;
   for (let i = 0; i < COILS; i++) {
@@ -222,7 +222,7 @@ export function buildTrenchVisuals(group: THREE.Group, heightAt: (x:number,z:num
 
   // --- 壕底木板步道（暗色，沿前沿壕稀疏铺设） ---
   const plankGeo = new THREE.BoxGeometry(2.0, 0.09, lineWidth());
-  const plankMat = pbrMaterial('dirt', { seed: seed + 44, repeat: 1, color: 0x4a3826, roughness: 1 });
+  const plankMat = pbrMaterial('dirt', { seed: seed + 44, repeat: 1, color: 0x3f3120, roughness: 1 });
   const planks: number[] = [];
   function lineWidth() { return 2.2; }
   for (const line of TRENCH_LINES) {

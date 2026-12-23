@@ -1,7 +1,7 @@
 // UI 系统：菜单、HUD、兵种卡片、小地图、选中面板、提示、结算
 import { roleMeta, statBar } from '../units/roles';
 import { PHASE_LABEL } from '../systems/Tactical';
-import { Game } from '../core/Game';
+import { Game, SKILL_DEFS, SkillId } from '../core/Game';
 import { DEPLOYABLES, CATEGORY_LABEL, Category, UnitDef, DEF_BY_ID, TEAM_COLOR_CSS } from '../units/types';
 import { Difficulty } from '../systems/AI';
 import { Doctrine } from '../systems/Command';
@@ -47,7 +47,7 @@ export class GameUI {
     hud.innerHTML = `
       <div id="topbar">
         <div class="top-left">
-          <div class="brand-mini">⚔ <span>战争沙盘</span> <span style="color:#6f7d6d;font-size:11px">/ GOD OF WAR</span></div>
+          <div class="brand-mini">◆ <span>战争沙盘</span> <span style="color:#6f7d6d;font-size:11px">/ GOD OF WAR</span></div>
           <div class="vs-badge" id="mode-badge">模式</div>
         </div>
         <div class="top-right">
@@ -55,7 +55,12 @@ export class GameUI {
           <div class="stat"><span class="l">击毁</span><span class="v" id="kill">0</span></div>
           <div class="stat"><span class="l">损失</span><span class="v" id="loss">0</span></div>
           <div class="stat"><span class="l">作战时长</span><span class="v" id="time">00:00</span></div>
-          <button class="icon-btn" id="btn-pause" title="暂停 (Esc)">⏸</button>
+          <div class="speed-group" role="group" aria-label="游戏速度">
+            <button class="speed-btn active" data-speed="1" title="正常速度">1×</button>
+            <button class="speed-btn" data-speed="2" title="两倍速度">2×</button>
+          </div>
+          <button class="icon-btn" id="btn-pause" title="暂停/继续 (空格)">❚❚</button>
+          <button class="icon-btn" id="btn-help" title="操作帮助">?</button>
         </div>
       </div>
 
@@ -91,7 +96,7 @@ export class GameUI {
 
       <div id="rightpanel">
         <div class="pnl corner panel" id="minimap-wrap">
-          <div class="pnl-title"><span>战术地图</span><b>◉ LIVE</b></div>
+          <div class="pnl-title"><span>战术地图</span><span class="map-tools"><b>◉ LIVE</b><button class="btn-mini" id="btn-map-size" title="放大/缩小小地图">⤢</button></span></div>
           <div id="minimap"><canvas width="380" height="380"></canvas></div>
         </div>
         <div class="pnl corner panel">
@@ -102,7 +107,7 @@ export class GameUI {
             <button class="btn" data-cam="red">红军</button>
             <button class="btn" data-cam="tactical">战术</button>
           </div>
-          <div class="hint" style="margin-top:8px">左键拖动旋转 · 右键平移 · 滚轮缩放 · WASD 移动视角</div>
+          <div class="hint" style="margin-top:8px">左键框选 · 右键移动/拖动平移 · Alt+左键旋转 · 滚轮缩放 · WASD 平移 · Q/E 旋转</div>
         </div>
       </div>
 
@@ -113,9 +118,9 @@ export class GameUI {
         <div class="cmd-sec">
           <div class="cmd-sec-t"><span>战术预案</span><b id="doc-label">全线进攻</b></div>
           <div class="doctrine-row" id="doctrine-row">
-            <button class="doc-btn active" data-doc="assault"><span class="di">⚔</span>全线进攻</button>
-            <button class="doc-btn" data-doc="breakthrough"><span class="di">🎯</span>重点突破</button>
-            <button class="doc-btn" data-doc="defend"><span class="di">🛡</span>固守防御</button>
+            <button class="doc-btn active" data-doc="assault"><span class="di">▲</span>全线进攻<kbd>1</kbd></button>
+            <button class="doc-btn" data-doc="breakthrough"><span class="di">◎</span>重点突破<kbd>2</kbd></button>
+            <button class="doc-btn" data-doc="defend"><span class="di">■</span>固守防御<kbd>3</kbd></button>
           </div>
           <button class="focus-btn" id="btn-focus">◎ 指定进攻区域</button>
         </div>
@@ -134,6 +139,59 @@ export class GameUI {
             <div class="strat-txt" id="strat-txt">控制多数据点赢取战略胜利</div>
           </div>
         </div>
+      </div>
+      <div id="skillbar" class="panel corner">
+        <div class="skill-title">战术支援</div>
+        ${(['artillery','smoke','airstrike'] as SkillId[]).map((id, i) => {
+          const d = SKILL_DEFS[id];
+          return `<button class="skill-btn" data-skill="${id}" title="${d.desc}">
+            <span class="sk-code">${d.code}</span><span class="sk-name">${d.name}</span>
+            <span class="sk-cost">◈${d.cost}</span><kbd>${'ZXC'[i]}</kbd>
+            <span class="sk-cd"></span></button>`;
+        }).join('')}
+      </div>
+      <div id="orderbar" class="panel corner">
+        <div class="order-title"><span>编队指令</span><b id="sel-count">未选中 · 指令作用于全军</b></div>
+        <div class="order-grid">
+          <button class="order-btn" data-order="advance">进攻推进<kbd>F</kbd></button>
+          <button class="order-btn" data-order="hold">固守<kbd>H</kbd></button>
+          <button class="order-btn" data-order="retreat">撤退回防<kbd>R</kbd></button>
+          <button class="order-btn" data-order="focus">集火<kbd>G</kbd></button>
+          <button class="order-btn wide" data-order="all">选中全军<kbd>Ctrl+A</kbd></button>
+        </div>
+        <div class="order-doc-row">
+          <button class="order-doc active" data-doc2="assault">全线进攻</button>
+          <button class="order-doc" data-doc2="breakthrough">重点突破</button>
+          <button class="order-doc" data-doc2="defend">固守防御</button>
+        </div>
+      </div>
+      <div id="toolrow">
+        <button class="tool-btn" id="tool-box" title="框选模式：移动端单指拖动拉框选兵 (B)">框选</button>
+        <button class="tool-btn" id="tool-cont" title="连续部署：部署后保持卡片选中（或按住 Shift）">连续部署</button>
+        <button class="tool-btn" id="tool-edge" title="边缘滚动：鼠标贴屏幕边缘平移视角">边缘滚动</button>
+      </div>
+      <div id="help-panel" class="panel corner" style="display:none">
+        <button class="net-x" id="help-x">✕</button>
+        <h3>指挥操作手册</h3>
+        <div class="help-cols">
+          <div><h4>电脑</h4><ul>
+            <li><b>左键点选</b>单位，<b>左键拖动框选</b>编队（Shift 追加/取消）</li>
+            <li><b>右键点地</b>编队移动，<b>右键点敌</b>集火；右键拖动平移视角</li>
+            <li><b>Alt+左键拖动</b>旋转，滚轮缩放，<b>WASD 按住</b>平移，Q/E 旋转</li>
+            <li>选卡后点地部署（绿色合法/红色非法，黄色圈为射程）；Shift 或「连续部署」连放</li>
+            <li><kbd>1/2/3</kbd> 学说，<kbd>F</kbd> 进攻推进，<kbd>H</kbd> 固守，<kbd>R</kbd> 撤退，<kbd>G</kbd> 集火</li>
+            <li><kbd>Z/X/C</kbd> 炮火/烟幕/空袭后点地图落点；<kbd>空格</kbd> 暂停，<kbd>Esc</kbd> 取消</li>
+            <li>小地图点击/拖动跳视角；顶栏 1×/2× 变速</li>
+          </ul></div>
+          <div><h4>移动端</h4><ul>
+            <li><b>单指拖动</b>平移地图，<b>点按</b>选单位/部署/下达移动</li>
+            <li><b>双指捏合</b>缩放，<b>双指扭转</b>旋转，双指拖动平移</li>
+            <li>点「框选」后单指拖动拉框选编队，选完自动恢复平移</li>
+            <li>技能/指令按钮均可点按；小地图点按跳视角，⤢ 放大</li>
+            <li>部署预览射程圈与合法区颜色同电脑端</li>
+          </ul></div>
+        </div>
+        <p class="help-note">炮火与空袭有预警圈和落弹延迟，并会造成友军伤害（35%），落点避开己方部队。烟幕可压制区域内敌军命中与射速，适合掩护推进与撤退。</p>
       </div>
       <div id="cardbar"><div class="cat-tabs" id="cat-tabs"></div><div class="cards" id="cards"></div></div>
     `;
@@ -155,6 +213,54 @@ export class GameUI {
     this.mapCanvas = bc; this.mapCtx = bc.getContext('2d')!;
 
     hud.querySelector('#btn-pause')!.addEventListener('click', () => this.togglePause());
+    hud.querySelectorAll('[data-speed]').forEach(b => b.addEventListener('click', () => {
+      this.game.setSpeed(parseInt((b as HTMLElement).dataset.speed!, 10) as 1 | 2);
+    }));
+    const help = hud.querySelector('#help-panel') as HTMLElement;
+    hud.querySelector('#btn-help')!.addEventListener('click', () => {
+      help.style.display = help.style.display === 'none' ? 'block' : 'none';
+    });
+    hud.querySelector('#help-x')!.addEventListener('click', () => { help.style.display = 'none'; });
+    // 战术技能
+    hud.querySelectorAll('[data-skill]').forEach(b => b.addEventListener('click', () => {
+      this.game.beginSkill((b as HTMLElement).dataset.skill as SkillId);
+    }));
+    // 编队指令
+    hud.querySelectorAll('[data-order]').forEach(b => b.addEventListener('click', () => {
+      const o = (b as HTMLElement).dataset.order;
+      if (o === 'advance') this.game.orderAdvance();
+      else if (o === 'hold') this.game.orderHold();
+      else if (o === 'retreat') this.game.orderRetreat();
+      else if (o === 'focus') this.game.orderFocusFire();
+      else if (o === 'all') this.game.selectAllArmy();
+    }));
+    hud.querySelectorAll('[data-doc2]').forEach(b => b.addEventListener('click', () => {
+      this.game.setDoctrine((b as HTMLElement).dataset.doc2 as Doctrine);
+    }));
+    // 工具开关
+    hud.querySelector('#tool-box')!.addEventListener('click', () => this.game.setBoxSelectMode(!this.game.boxSelectMode));
+    hud.querySelector('#tool-cont')!.addEventListener('click', () => this.game.setContinuousDeploy(!this.game.continuousDeploy));
+    hud.querySelector('#tool-edge')!.addEventListener('click', () => {
+      this.game.rig.edgeScrollEnabled = !this.game.rig.edgeScrollEnabled;
+      this.syncTransport();
+    });
+    // 小地图：点击/拖动跳视角 + 放大切换
+    const mapEl = hud.querySelector('#minimap') as HTMLElement;
+    let mapDrag = false;
+    const mapJump = (e: PointerEvent) => {
+      const r = mapEl.getBoundingClientRect();
+      const half = this.game.fieldHalf;
+      const x = ((e.clientX - r.left) / r.width) * half * 2 - half;
+      const z = ((e.clientY - r.top) / r.height) * half * 2 - half;
+      this.game.rig.focusOn(x, z);
+    };
+    mapEl.addEventListener('pointerdown', (e) => { mapDrag = true; mapEl.setPointerCapture?.(e.pointerId); mapJump(e); });
+    mapEl.addEventListener('pointermove', (e) => { if (mapDrag) mapJump(e); });
+    mapEl.addEventListener('pointerup', () => { mapDrag = false; });
+    mapEl.addEventListener('pointercancel', () => { mapDrag = false; });
+    hud.querySelector('#btn-map-size')!.addEventListener('click', () => {
+      hud.querySelector('#rightpanel')!.classList.toggle('map-large');
+    });
     hud.querySelectorAll('[data-cam]').forEach(b => {
       b.addEventListener('click', () => {
         this.game.rig.preset((b as HTMLElement).dataset.cam as any);
@@ -217,20 +323,20 @@ export class GameUI {
             采用真实<b>攻坚战</b>：先打崩敌方司令部防线，再<b>派部队进驻争夺圈完成占领</b>——先打仗，后占领。
           </div>
           <div class="tips">
-            <kbd>左键</kbd> 选卡部署 · <kbd>右键</kbd> 移动指令 · <kbd>1-9</kbd> 快速选卡 ·
-            右下<b>军事面板</b>切换战术预案/指定进攻区域/调配资源 · <kbd>空格</kbd> 暂停
+            <kbd>左键拖动</kbd> 框选编队 · <kbd>右键</kbd> 移动/集火 · <kbd>1/2/3</kbd> 学说 ·
+            <kbd>F</kbd> 进攻推进 · <kbd>Z/X/C</kbd> 炮火/烟幕/空袭 · <kbd>空格</kbd> 暂停 · 移动端单指平移、双指缩放旋转
           </div>
         </div>
         <div class="mode-card panel corner">
           <h3>选择作战模式</h3>
           <button class="mode-btn active" data-mode="pve">
-            <span class="ic">🤖</span><span><span class="t">人机对战 · PVE</span><span class="d">对抗 AI 指挥官，三档难度，无限波次</span></span><span class="tag">推荐</span>
+            <span class="ic mono-ic">PVE</span><span><span class="t">人机对战 · PVE</span><span class="d">对抗 AI 指挥官，三档难度，无限波次</span></span><span class="tag">推荐</span>
           </button>
           <button class="mode-btn" data-mode="pvp">
-            <span class="ic">⚔</span><span><span class="t">实时对战 · PVP</span><span class="d">创建或加入房间，与真人玩家实时对战</span></span><span class="tag">在线</span>
+            <span class="ic mono-ic">PVP</span><span><span class="t">实时对战 · PVP</span><span class="d">创建或加入房间，与真人玩家实时对战</span></span><span class="tag">在线</span>
           </button>
           <button class="mode-btn" id="lb-btn" style="margin-top:6px">
-            <span class="ic">🏆</span><span><span class="t">战争功勋榜</span><span class="d">查看全球指挥官战绩排名</span></span><span class="tag">TiDB</span>
+            <span class="ic mono-ic">LB</span><span><span class="t">战争功勋榜</span><span class="d">查看全球指挥官战绩排名</span></span><span class="tag">TiDB</span>
           </button>
           <h3 style="margin-top:8px">AI 难度</h3>
           <div class="diff-row">
@@ -374,7 +480,7 @@ export class GameUI {
   private async openLeaderboard() {
     const online = await this.game.platform.health();
     if (!online) { this.toast('排行榜服务暂不可用', 'warn'); return; }
-    const m = this.makeModal('🏆 战争功勋榜', `
+    const m = this.makeModal('战争功勋榜', `
       <div class="lb-tabs"><button class="lb-tab active" data-m="pve">PVE 战绩</button><button class="lb-tab" data-m="pvp">PVP 战绩</button></div>
       <div id="lb-body" class="lb-body">加载中…</div>
     `);
@@ -447,6 +553,8 @@ export class GameUI {
   setActiveDoctrine(d: Doctrine) {
     this.hud.querySelectorAll('.doc-btn').forEach(b =>
       b.classList.toggle('active', (b as HTMLElement).dataset.doc === d));
+    this.hud.querySelectorAll('[data-doc2]').forEach(b =>
+      b.classList.toggle('active', (b as HTMLElement).dataset.doc2 === d));
     const label = d === 'assault' ? '全线进攻' : d === 'breakthrough' ? '重点突破' : '固守防御';
     this.hud.querySelector('#doc-label')!.textContent = label;
     if (d !== 'breakthrough') this.hud.querySelector('#btn-focus')!.classList.remove('placing');
@@ -479,7 +587,7 @@ export class GameUI {
     const wrap = this.hud.querySelector('#cards')!;
     wrap.innerHTML = '';
     const list = DEPLOYABLES.filter(d => d.category === this.activeCat);
-    list.forEach((def, i) => {
+    list.forEach((def) => {
       const card = document.createElement('div');
       card.className = 'card';
       card.dataset.id = def.id;
@@ -487,7 +595,6 @@ export class GameUI {
       const meta = roleMeta(def);
       card.innerHTML = `
         <span class="code">${def.code}</span>
-        ${i < 9 ? `<span class="key">${i + 1}</span>` : ''}
         <div class="ico"></div>
         <div class="nm">${def.name}</div>
         <div class="role-chip" style="--hue:${meta.hue}">${meta.role}</div>
@@ -540,30 +647,54 @@ export class GameUI {
     this.hud.querySelectorAll('.card').forEach(c => c.classList.toggle('active', (c as HTMLElement).dataset.id === id));
   }
 
-  setSelectedUnit(u: import('../units/Unit').Unit | null) {
+  setSelectedUnits(list: import('../units/Unit').Unit[]) {
     const p = this.selPanel;
-    if (!u) { p.style.display = 'none'; return; }
+    const countEl = this.hud.querySelector('#sel-count');
+    if (countEl) countEl.textContent = list.length ? `已选 ${list.length} 个单位` : '未选中 · 指令作用于全军';
+    if (!list.length) { p.style.display = 'none'; return; }
     p.style.display = 'block';
-    const hp = Math.round(u.hp / u.maxHp * 100);
-    const m = roleMeta(u.def);
-    const task = u.assaultMode ? '突入占领'
-      : u.siegeTarget ? '攻坚司令部'
-      : u.state === 'attacking' ? '交战中'
-      : u.state === 'moving' ? '行进中' : '待命';
+    if (list.length === 1) {
+      const u = list[0];
+      const hp = Math.round(u.hp / u.maxHp * 100);
+      const m = roleMeta(u.def);
+      const task = u.orderKind === 'attackMove' ? '进攻推进'
+        : u.orderKind === 'hold' ? '固守驻防'
+        : u.orderKind === 'retreat' ? '撤退回防'
+        : u.orderKind === 'focus' ? '集火目标'
+        : u.assaultMode ? '突入占领'
+        : u.state === 'attacking' ? '交战中'
+        : u.state === 'moving' ? '行进中' : '待命';
+      p.innerHTML = `
+        <div class="code">${u.def.code} · ${u.team === 'blue' ? '蓝军' : '红军'}</div>
+        <div class="nm">${u.def.name}</div>
+        <div class="role-chip" style="--hue:${m.hue}">${m.role}</div>
+        <div class="hp-row"><span>完整度</span><b>${hp}%</b></div>
+        <div class="bar"><i style="width:${hp}%"></i></div>
+        <div class="stats">
+          <div><span>伤害</span><b>${u.def.damage || '—'}</b></div>
+          <div><span>射程</span><b>${u.def.range || '—'}</b></div>
+          <div><span>速度</span><b>${u.def.speed}</b></div>
+          <div><span>任务</span><b style="font-size:11px">${task}</b></div>
+        </div>
+        <div class="sel-meta"><span>站位</span>${m.where}</div>`;
+      return;
+    }
+    // 编队汇总：构成 + 平均完整度
+    const byName = new Map<string, number>();
+    let hpSum = 0;
+    for (const u of list) {
+      byName.set(u.def.name, (byName.get(u.def.name) || 0) + 1);
+      hpSum += u.hp / u.maxHp;
+    }
+    const comp = [...byName.entries()].map(([n, c]) => `${n}×${c}`).join(' · ');
+    const avgHp = Math.round(hpSum / list.length * 100);
     p.innerHTML = `
-      <div class="code">${u.def.code} · ${u.team === 'blue' ? '蓝军' : '红军'}</div>
-      <div class="nm">${u.def.name}</div>
-      <div class="role-chip" style="--hue:${m.hue}">${m.role}</div>
-      <div class="hp-row"><span>完整度</span><b>${hp}%</b></div>
-      <div class="bar"><i style="width:${hp}%"></i></div>
-      <div class="stats">
-        <div><span>伤害</span><b>${u.def.damage || '—'}</b></div>
-        <div><span>射程</span><b>${u.def.range || '—'}</b></div>
-        <div><span>速度</span><b>${u.def.speed}</b></div>
-        <div><span>任务</span><b style="font-size:11px">${task}</b></div>
-      </div>
-      <div class="sel-meta"><span>站位</span>${m.where}</div>
-      <div class="hint" style="margin-top:8px">右键点击地形下达移动指令（12 秒内不被阵型覆盖）</div>`;
+      <div class="code">TASK FORCE · 蓝军编队</div>
+      <div class="nm">${list.length} 个单位</div>
+      <div class="hp-row"><span>平均完整度</span><b>${avgHp}%</b></div>
+      <div class="bar"><i style="width:${avgHp}%"></i></div>
+      <div class="sel-meta" style="margin-top:8px"><span>构成</span>${comp}</div>
+      <div class="hint" style="margin-top:6px;display:block">右键/点地编队移动 · F 推进 · H 固守 · R 撤退 · G 集火</div>`;
   }
 
   // 击杀播报：谁击毁了谁
@@ -622,26 +753,49 @@ export class GameUI {
   showMenu() { const m = this.root.querySelector('#menu') as HTMLElement; if (m) m.style.display = 'flex'; this.hud.style.display = 'none'; }
 
   private togglePause() {
-    this.game.pause(!this.game.paused);
+    this.game.togglePause();
     this.pauseEl.style.display = this.game.paused ? 'flex' : 'none';
+  }
+
+  /** 同步速度/暂停/技能瞄准/工具开关的按钮状态（Game 状态变化时调用） */
+  syncTransport() {
+    if (!this.hud) return;
+    const pauseBtn = this.hud.querySelector('#btn-pause');
+    if (pauseBtn) {
+      pauseBtn.textContent = this.game.paused ? '▶' : '❚❚';
+      pauseBtn.classList.toggle('active', this.game.paused);
+    }
+    this.hud.querySelectorAll('[data-speed]').forEach(b =>
+      b.classList.toggle('active', parseInt((b as HTMLElement).dataset.speed!, 10) === this.game.speedMult));
+    this.hud.querySelectorAll('[data-skill]').forEach(b => {
+      const id = (b as HTMLElement).dataset.skill as SkillId;
+      b.classList.toggle('aiming', this.game.skillState(id).aiming);
+    });
+    this.hud.querySelector('#tool-box')?.classList.toggle('active', this.game.boxSelectMode);
+    this.hud.querySelector('#tool-cont')?.classList.toggle('active', this.game.continuousDeploy);
+    this.hud.querySelector('#tool-edge')?.classList.toggle('active', this.game.rig.edgeScrollEnabled);
+    if (this.pauseEl) this.pauseEl.style.display = this.game.paused ? 'flex' : 'none';
   }
 
   private onKey = (e: KeyboardEvent) => {
     const tag = (e.target as HTMLElement)?.tagName;
-    if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if (this.hud.style.display === 'none') return;
+    const k = e.key.toLowerCase();
+    if ((e.ctrlKey || e.metaKey) && k === 'a') { e.preventDefault(); this.game.selectAllArmy(); return; }
     if (e.key === ' ') { e.preventDefault(); this.togglePause(); return; }
-    if (e.key === 'Escape') { this.game.clearSelection(); return; }
-    if (/^[1-9]$/.test(e.key)) {
-      const idx = parseInt(e.key) - 1;
-      const cards = this.hud.querySelectorAll('.card');
-      if (cards[idx]) {
-        const def = DEF_BY_ID[(cards[idx] as HTMLElement).dataset.id!];
-        if (def) {
-          if (!this.game.canDeploy(def)) this.toast(`指挥点不足（需要 ${def.cost}）`, 'warn');
-          else this.game.selectCard(this.game.getActiveCard()?.id === def.id ? null : def);
-        }
-      }
-    }
+    if (e.key === 'Escape') { this.game.cancelCurrent(); return; }
+    if (k === '1') { this.game.setDoctrine('assault'); return; }
+    if (k === '2') { this.game.setDoctrine('breakthrough'); return; }
+    if (k === '3') { this.game.setDoctrine('defend'); return; }
+    if (k === 'f') { this.game.orderAdvance(); return; }
+    if (k === 'h') { this.game.orderHold(); return; }
+    if (k === 'r') { this.game.orderRetreat(); return; }
+    if (k === 'g') { this.game.orderFocusFire(); return; }
+    if (k === 'z') { this.game.beginSkill('artillery'); return; }
+    if (k === 'x') { this.game.beginSkill('smoke'); return; }
+    if (k === 'c') { this.game.beginSkill('airstrike'); return; }
+    if (k === 'b') { this.game.setBoxSelectMode(!this.game.boxSelectMode); return; }
   };
 
   update(_dt: number) {
@@ -677,7 +831,7 @@ export class GameUI {
 
     // 占领区面板（节流）
     this.capT = (this.capT || 0) + _dt;
-    if (this.capT > 0.25) { this.capT = 0; this.updateCapturePanel(); }
+    if (this.capT > 0.25) { this.capT = 0; this.updateCapturePanel(); this.updateSkillButtons(); }
 
     // 攻坚目标进度
     // 战役态势：兵力对比 + 双方阶段
@@ -714,6 +868,18 @@ export class GameUI {
 
     this.mapT += _dt;
     if (this.mapT > 0.08) { this.mapT = 0; this.drawMinimap(); }
+  }
+
+  private updateSkillButtons() {
+    this.hud.querySelectorAll('[data-skill]').forEach(b => {
+      const id = (b as HTMLElement).dataset.skill as SkillId;
+      const st = this.game.skillState(id);
+      const cd = b.querySelector('.sk-cd') as HTMLElement;
+      b.classList.toggle('cooling', st.cdLeft > 0);
+      b.classList.toggle('unaffordable', !st.affordable && st.cdLeft <= 0);
+      b.classList.toggle('aiming', st.aiming);
+      if (cd) cd.textContent = st.cdLeft > 0 ? `${Math.ceil(st.cdLeft)}s` : st.aiming ? '瞄准中' : '';
+    });
   }
 
   private updateCapturePanel() {
@@ -761,28 +927,87 @@ export class GameUI {
     }
   }
 
+  private terrainLayer: HTMLCanvasElement | null = null;
+
+  /** 地形底图只预渲染一次：高程分层设色 + 等高线，之后每帧 drawImage */
+  private buildTerrainLayer() {
+    const N = 96;
+    const c = document.createElement('canvas');
+    c.width = N; c.height = N;
+    const ctx = c.getContext('2d')!;
+    const half = this.game.fieldHalf;
+    const img = ctx.createImageData(N, N);
+    const heights = new Float32Array(N * N);
+    let min = Infinity, max = -Infinity;
+    for (let j = 0; j < N; j++) {
+      for (let i = 0; i < N; i++) {
+        const x = (i / (N - 1)) * half * 2 - half;
+        const z = (j / (N - 1)) * half * 2 - half;
+        const h = this.game.terrain.heightAt(x, z);
+        heights[j * N + i] = h;
+        if (h < min) min = h;
+        if (h > max) max = h;
+      }
+    }
+    const span = Math.max(1, max - min);
+    for (let j = 0; j < N; j++) {
+      for (let i = 0; i < N; i++) {
+        const h = heights[j * N + i];
+        const k = (h - min) / span;
+        // 低地深绿 → 高地土黄灰，等高线在高程带边界压暗
+        let r = 26 + k * 92, g = 38 + k * 74, b = 28 + k * 44;
+        const band = Math.abs(((h / 4) % 1 + 1) % 1 - 0.5);
+        if (band > 0.44) { r *= 0.72; g *= 0.72; b *= 0.72; }
+        // 山体阴影：与西侧高程差
+        const west = i > 0 ? heights[j * N + i - 1] : h;
+        const shade = Math.max(-0.25, Math.min(0.25, (h - west) * 0.08));
+        const o = (j * N + i) * 4;
+        img.data[o] = Math.max(0, Math.min(255, r * (1 + shade)));
+        img.data[o + 1] = Math.max(0, Math.min(255, g * (1 + shade)));
+        img.data[o + 2] = Math.max(0, Math.min(255, b * (1 + shade)));
+        img.data[o + 3] = 255;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+    this.terrainLayer = c;
+  }
+
   private drawMinimap() {
     const ctx = this.mapCtx;
     const W = this.mapCanvas.width, H = this.mapCanvas.height;
-    const half = 320; // FIELD_SIZE / 2
-    ctx.fillStyle = '#1b231b'; ctx.fillRect(0, 0, W, H);
+    const half = this.game.fieldHalf;
+    if (!this.terrainLayer) this.buildTerrainLayer();
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(this.terrainLayer!, 0, 0, W, H);
+    ctx.fillStyle = 'rgba(8,12,9,.28)'; ctx.fillRect(0, 0, W, H);
     // 网格
-    ctx.strokeStyle = 'rgba(150,180,140,.08)'; ctx.lineWidth = 1;
+    ctx.strokeStyle = 'rgba(170,200,160,.1)'; ctx.lineWidth = 1;
     for (let i = 1; i < 8; i++) {
       ctx.beginPath(); ctx.moveTo(i*W/8, 0); ctx.lineTo(i*W/8, H); ctx.stroke();
       ctx.beginPath(); ctx.moveTo(0, i*H/8); ctx.lineTo(W, i*H/8); ctx.stroke();
     }
     const toX = (x:number) => (x+half)/(half*2)*W;
     const toY = (z:number) => (z+half)/(half*2)*H;
-    // 战壕带（前沿壕大致位置）
-    ctx.strokeStyle = 'rgba(150,130,90,.28)'; ctx.lineWidth = 3; ctx.setLineDash([4,4]);
+    const scale = W / (half * 2);
+    // 部署分界线（己方半场）
+    ctx.strokeStyle = 'rgba(127,208,138,.4)'; ctx.lineWidth = 1.5; ctx.setLineDash([6,4]);
+    ctx.beginPath(); ctx.moveTo(0, toY(34)); ctx.lineTo(W, toY(34)); ctx.stroke();
+    ctx.setLineDash([]);
+    // 战壕带
+    ctx.strokeStyle = 'rgba(170,150,105,.3)'; ctx.lineWidth = 3; ctx.setLineDash([4,4]);
     for (const bz of [104,160,216,-104,-160,-216]) {
       ctx.beginPath(); ctx.moveTo(0, toY(bz)); ctx.lineTo(W, toY(bz)); ctx.stroke();
     }
     ctx.setLineDash([]);
+    // 烟幕区
+    for (const z of this.game.getSmokeZones()) {
+      ctx.beginPath(); ctx.arc(toX(z.x), toY(z.z), z.radius * scale, 0, Math.PI*2);
+      ctx.fillStyle = 'rgba(180,190,184,.3)'; ctx.fill();
+      ctx.strokeStyle = 'rgba(200,212,206,.6)'; ctx.lineWidth = 1; ctx.stroke();
+    }
     // 占领区
     for (const z of this.game.capture.zones) {
-      const cx = toX(z.x), cy = toY(z.z), rr = z.radius/(half*2)*W;
+      const cx = toX(z.x), cy = toY(z.z), rr = z.radius * scale;
       const col = z.contested ? '#ffd24a' : z.owner === 'blue' ? '#3f8fd6' : z.owner === 'red' ? '#d6453f' : '#8a8f86';
       ctx.beginPath(); ctx.arc(cx, cy, rr, 0, Math.PI*2);
       ctx.fillStyle = col + '22'; ctx.fill();
@@ -791,16 +1016,14 @@ export class GameUI {
       ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
       ctx.fillText(z.id, cx, cy);
     }
-    // 司令部攻坚圈（争夺圈 + 占领进度）
+    // 司令部攻坚圈
     for (const s of this.game.siege.states) {
-      const hz = s.group.position.z;
-      const cx = toX(s.group.position.x), cy = toY(hz);
-      const rr = 40 / (half*2) * W;
+      const cx = toX(s.group.position.x), cy = toY(s.group.position.z);
+      const rr = 40 * scale;
       const stCol = s.contested ? '#ffd24a' : s.breached ? '#ff9a6a' : TEAM_COLOR_CSS[s.team];
       ctx.beginPath(); ctx.arc(cx, cy, rr, 0, Math.PI*2);
       ctx.strokeStyle = stCol; ctx.lineWidth = s.breached ? 2.5 : 1.5;
       ctx.setLineDash(s.breached ? [] : [4,3]); ctx.stroke(); ctx.setLineDash([]);
-      // 占领进度环
       if (s.progress > 0.01) {
         ctx.beginPath();
         ctx.arc(cx, cy, rr, -Math.PI/2, -Math.PI/2 + s.progress * Math.PI*2);
@@ -813,13 +1036,26 @@ export class GameUI {
     // 进攻区域标记
     const focus = this.game.command.focus;
     if (focus) {
-      const cx = toX(focus.x), cy = toY(focus.z), rr = focus.radius/(half*2)*W;
+      const cx = toX(focus.x), cy = toY(focus.z), rr = focus.radius * scale;
       ctx.beginPath(); ctx.arc(cx, cy, rr, 0, Math.PI*2);
       ctx.strokeStyle = '#ff8a5a'; ctx.lineWidth = 2; ctx.setLineDash([5,3]); ctx.stroke(); ctx.setLineDash([]);
       ctx.fillStyle = '#ff8a5a'; ctx.font = 'bold 12px ui-monospace, monospace';
       ctx.textAlign = 'center'; ctx.fillText('◎', cx, cy);
     }
-    // 单位
+    // 待落打击预警
+    for (const s of this.game.getPendingStrikes()) {
+      const cx = toX(s.x), cy = toY(s.z);
+      const rr = (s.kind === 'smoke' ? 38 : s.kind === 'artillery' ? 34 : 28) * scale;
+      ctx.beginPath(); ctx.arc(cx, cy, rr, 0, Math.PI*2);
+      ctx.strokeStyle = s.kind === 'smoke' ? '#c8d4ce' : '#ff6a4a';
+      ctx.lineWidth = 2; ctx.setLineDash([3,3]); ctx.stroke(); ctx.setLineDash([]);
+      ctx.beginPath();
+      ctx.moveTo(cx - 5, cy); ctx.lineTo(cx + 5, cy);
+      ctx.moveTo(cx, cy - 5); ctx.lineTo(cx, cy + 5);
+      ctx.stroke();
+    }
+    // 单位（选中单位白圈）
+    const selected = new Set(this.game.getSelectedUnits());
     for (const u of this.game.units) {
       if (!u.alive()) continue;
       const x = toX(u.position.x), y = toY(u.position.z);
@@ -830,11 +1066,27 @@ export class GameUI {
       ctx.globalAlpha = u.def.stealth ? 0.4 : 1;
       ctx.fill(); ctx.globalAlpha = 1;
       if (isHq) { ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5; ctx.stroke(); }
+      if (selected.has(u)) {
+        ctx.beginPath(); ctx.arc(x, y, r + 3, 0, Math.PI*2);
+        ctx.strokeStyle = '#e8f4ff'; ctx.lineWidth = 1.4; ctx.stroke();
+      }
     }
-    // 相机视野中心
+    // 相机视野框（按视距与朝向旋转的矩形）
     const tgt = this.game.rig.target;
-    ctx.strokeStyle = 'rgba(255,255,255,.5)'; ctx.lineWidth = 1;
-    ctx.strokeRect(toX(tgt.x)-8, toY(tgt.z)-8, 16, 16);
+    const vr = this.game.rig.viewRadius();
+    const vw = Math.min(W, vr * 1.15 * scale * 2) / 2;
+    const vh = Math.min(H, vr * 0.8 * scale * 2) / 2;
+    ctx.save();
+    ctx.translate(toX(tgt.x), toY(tgt.z));
+    ctx.rotate(-this.game.rig.heading());
+    ctx.strokeStyle = 'rgba(235,245,230,.75)'; ctx.lineWidth = 1.4;
+    ctx.strokeRect(-vw, -vh, vw * 2, vh * 2);
+    ctx.restore();
+    // 指北
+    ctx.fillStyle = 'rgba(223,231,220,.85)';
+    ctx.font = 'bold 11px ui-monospace, monospace';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText('N▲', W - 18, 13);
   }
 
   dispose() {

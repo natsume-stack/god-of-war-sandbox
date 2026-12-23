@@ -3,7 +3,7 @@
 import * as THREE from 'three';
 import { Unit } from '../units/Unit';
 import { Team } from '../units/types';
-import { Effects } from './Effects';
+import { Effects, WeaponKind } from './Effects';
 import { roleOf } from './Tactical';
 
 export interface CombatDeps {
@@ -128,6 +128,7 @@ export class Combat {
           u.faceTowards(target.position, dt);
                 u.flashMuzzle();
           const dest = target.position.clone();
+          effects.muzzle(u.muzzleWorld(_v3.clone()), _dirTo.set(0, 0.55, 0.84).applyQuaternion(u.group.quaternion), 1.5, 'missile');
           effects.missile(u.muzzleWorld(_v3.clone()), dest, () => {
             this.applyDamageAt(dest, u.def.damage * 1.3 * this.d.damageMult(u.team), u.team, u.def.splash, 'missile');
           }, 0xffb07a);
@@ -387,9 +388,11 @@ export class Combat {
     const dmg = u.def.damage * this.d.damageMult(u.team);
     const scale = u.def.category === 'infantry' ? 0.7 : u.def.category === 'vehicle' ? 1.1 : 1;
 
+    // 武器质感类型：决定炮口焰/曳光/尾迹/爆炸的美术表现
+    const wk = weaponKindOf(u);
     // 炮口焰带方向
     _dirTo.set(0, 0, 1).applyQuaternion(u.group.quaternion);
-    this.d.effects.muzzle(from, _dirTo.clone(), scale);
+    this.d.effects.muzzle(from, _dirTo.clone(), scale, wk);
 
     if (u.def.damageType === 'missile' || (u.def.missiles && u.def.missiles > 1 && u.def.damageType !== 'explosive')) {
       const count = Math.min(u.def.missiles || 1, 6);
@@ -398,34 +401,54 @@ export class Combat {
         const dest = to.clone().add(new THREE.Vector3(spread, Math.random() * 2, spread * 0.5));
         const fd = dmg / count;
         setTimeout(() => this.d.effects.missile(from.clone(), dest, () => {
-          this.applyDamageAt(dest, fd, u.team, u.def.splash, 'missile');
+          this.applyDamageAt(dest, fd, u.team, u.def.splash, 'missile', wk);
         }, 0xe8e2d0), i * 90);
       }
     } else if (u.def.damageType === 'explosive' || u.def.splash >= 8) {
       // 曲射炮弹：抛物线飞行，落点爆炸
       this.d.effects.shell(from, to, () => {
-        if (Math.random() < accuracy) this.applyDamageAt(to, dmg, u.team, u.def.splash, 'explosive');
-      }, 0xffd9a0);
+        if (Math.random() < accuracy) this.applyDamageAt(to, dmg, u.team, u.def.splash, 'explosive', wk);
+        else {
+          // 脱靶落点：偏离目标的地面爆炸，留下弹坑
+          const miss = to.clone(); miss.x += (Math.random() - 0.5) * 14; miss.z += (Math.random() - 0.5) * 14;
+          miss.y = this.d.heightAt(miss.x, miss.z);
+          this.d.effects.explosion(miss, Math.min(2.2, 0.6 + u.def.splash / 15),
+            { ground: true, groundY: miss.y, caliber: caliberOf(wk, u.def.splash) });
+          this.d.sound?.('explosion', miss, 0.55);
+        }
+      }, 0xffd9a0, wk);
     } else if (u.def.damageType === 'energy') {
       this.d.effects.jamPulse(from, 6, 0x9a7ae0);
     } else {
       // 直射曳光弹：飞行到目标后命中结算（目标可能在飞行途中已被其他火力消灭）
       const hit = Math.random() < accuracy;
-      this.d.effects.tracer(from, to, 0xffe3a0, 95, () => {
-        if (!hit) { this.d.effects.impact(to, 0x9a8f7a, 0.6); return; }
-        if (u.def.splash > 0) { this.applyDamageAt(to, dmg, u.team, u.def.splash, u.def.damageType); return; }
-        if (!target.alive()) { this.d.effects.impact(to, 0x9a8f7a, 0.6); return; }
+      const speed = wk === 'sniper' ? 230 : wk === 'mg' ? 155 : wk === 'autocannon' ? 140 : 135;
+      const shotDir = to.clone().sub(from).normalize();
+      const groundY = this.d.heightAt(to.x, to.z);
+      this.d.effects.tracer(from, to, wk === 'autocannon' ? 0xffc46a : 0xffe3a0, speed, () => {
+        if (!hit) {
+          // 脱靶打进地面：土柱
+          const gp = to.clone(); gp.y = groundY + 0.15;
+          this.d.effects.impact(gp, 0x9a8f7a, 0.75, { surface: 'ground', groundY });
+          return;
+        }
+        if (u.def.splash > 0) { this.applyDamageAt(to, dmg, u.team, u.def.splash, u.def.damageType, wk); return; }
+        if (!target.alive()) { this.d.effects.impact(to, 0x9a8f7a, 0.6, { surface: 'ground', groundY }); return; }
         const cover = this.d.coverAt(target.position.x, target.position.z);
         const killed = target.applyDamage(dmg * (1 - cover * 0.65), this.d.now());
-        this.d.effects.impact(to, 0xffd08a, 0.8);
+        const surface = target.def.air ? 'air' : target.def.armor >= 0.28 ? 'armor' : 'soft';
+        this.d.effects.impact(to, 0xffd08a, wk === 'autocannon' ? 1.15 : 0.8,
+          { surface, dir: shotDir, groundY });
         if (killed) this.onKill(target, u);
-      });
+      }, wk);
     }
   }
 
-  private applyDamageAt(pos: THREE.Vector3, dmg: number, team: Team, splash: number, type: string) {
+  private applyDamageAt(pos: THREE.Vector3, dmg: number, team: Team, splash: number, type: string, wk: WeaponKind = 'generic') {
     if (splash > 0) {
-      this.d.effects.explosion(pos, Math.min(2.4, 0.7 + splash / 14));
+      const gy = this.d.heightAt(pos.x, pos.z);
+      this.d.effects.explosion(pos, Math.min(2.6, 0.7 + splash / 13),
+        { ground: pos.y - gy < 9, groundY: gy, caliber: caliberOf(wk, splash) });
       this.d.sound?.('explosion', pos, Math.min(1.4, 0.4 + splash / 22));
       // 注意：弹道/导弹命中是跨帧异步回调，此时 grid 可能已过期、units 已 splice。
       // 爆炸为低频事件，直接遍历 units 更稳妥（避免索引错位导致的 undefined.team 崩溃）。
@@ -445,7 +468,7 @@ export class Combat {
         if (killed) this.onKill(t, null);
       }
     } else {
-      this.d.effects.impact(pos);
+      this.d.effects.impact(pos, 0xffcf7a, 1, { surface: 'armor', groundY: this.d.heightAt(pos.x, pos.z) });
     }
   }
 
@@ -453,13 +476,40 @@ export class Combat {
     this.d.onUnitKilled(u, by);
     this.d.sound?.('explosion', u.position, 0.9);
     const isHq = u.def.id === 'hq';
-    this.d.effects.explosion(u.position, isStructure(u) ? 2.6 : u.def.air ? 1.9 : 1.3);
+    const gy = this.d.heightAt(u.position.x, u.position.z);
+    this.d.effects.explosion(u.position, isStructure(u) ? 2.6 : u.def.air ? 1.9 : 1.35,
+      { ground: !u.def.air, groundY: gy, caliber: isStructure(u) ? 2.2 : 1.3 });
     this.d.effects.wreck(u.position, isStructure(u) ? 1.8 : 1);
     if (isHq) this.d.onHqBreached(u.team);
   }
 }
 
 const _dirTo = new THREE.Vector3();
+// 兵种 → 武器美术类型
+function weaponKindOf(u: Unit): WeaponKind {
+  switch (u.def.id) {
+    case 'rifle': case 'engineer': return 'rifle';
+    case 'smg': case 'bunker': return 'mg';
+    case 'sniper': return 'sniper';
+    case 'at': return 'at';
+    case 'aa_inf': case 'aa_vehicle': case 'fighter': return 'aa';
+    case 'apc': case 'heli': return 'autocannon';
+    case 'tank_light': case 'tank_mbt': case 'tank_heavy': return 'tank';
+    case 'artillery': return 'artillery';
+    case 'mlrs': return 'rocket';
+    case 'missile_launcher': return 'missile';
+    case 'bomber': return 'bomb';
+    default: return 'generic';
+  }
+}
+// 口径系数：决定弹坑大小与持续时间（火炮/导弹/航弹最明显）
+function caliberOf(wk: WeaponKind, splash: number): number {
+  const base = wk === 'artillery' || wk === 'bomb' ? 2.1
+    : wk === 'missile' || wk === 'rocket' ? 1.8
+    : wk === 'tank' ? 1.35
+    : wk === 'at' || wk === 'aa' ? 0.9 : 0.7;
+  return base + splash / 42;
+}
 function isStructure(u: Unit) { return u.def.category === 'structure'; }
 function isHighValueSoft(t: Unit): boolean {
   const id = t.def.id;

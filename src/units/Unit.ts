@@ -5,6 +5,10 @@ import { buildModel, BuiltModel } from './UnitModels';
 
 export type UnitState = 'deploying' | 'idle' | 'moving' | 'attacking' | 'dead';
 
+// 当前指令来源/类型：玩家手动令（move/attackMove/hold/retreat/focus）在 manualUntil 内
+// 不被学说常驻令与战术阵型覆盖；doctrine 为学说推进令，可被周期刷新。
+export type OrderKind = 'none' | 'move' | 'attackMove' | 'hold' | 'retreat' | 'focus' | 'doctrine';
+
 export interface SpawnOpts {
   def: UnitDef;
   team: Team;
@@ -38,6 +42,11 @@ export class Unit {
   // 状态效果
   jammedUntil = 0;
   slowUntil = 0;
+  // 处于烟幕遮蔽的截止时间（Game 层维护：期间持续刷新 jammedUntil/slowUntil，
+  // 借 Combat 现有干扰逻辑降低命中率与射速，无需改 Combat）
+  smokeUntil = 0;
+  // 当前指令类型（见 OrderKind）
+  orderKind: OrderKind = 'none';
   // HQ 结构完整度下限（攻坚阈值）：降到该比例后被钳制，必须靠占领而非摧毁
   minHpRatio = 0;
   // 受击反馈计时
@@ -113,13 +122,13 @@ export class Unit {
     // 图标精灵（卡片实体图标一致）
     this.iconSprite = makeIconSprite(opts.def.icon);
     this.iconSprite.position.set(-1.5, this.modelHeight() + 0.6, 0);
-    this.iconSprite.scale.setScalar(0.95);
+    this.iconSprite.scale.setScalar(0.78);
     this.group.add(this.iconSprite);
 
     // 选中光环
     this.ring = new THREE.Mesh(
       new THREE.RingGeometry(2.3, 2.6, 32),
-      new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.5, side: THREE.DoubleSide, depthWrite: false })
+      new THREE.MeshBasicMaterial({ color: 0x9fd8e8, transparent: true, opacity: 0.75, side: THREE.DoubleSide, depthWrite: false })
     );
     this.ring.rotation.x = -Math.PI / 2;
     this.ring.position.y = 0.05;
@@ -331,6 +340,7 @@ function makeIconSprite(icon: string): THREE.Sprite {
     c.width = c.height = 96;
     const ctx = c.getContext('2d')!;
     ctx.clearRect(0, 0, 96, 96);
+    try { (ctx as any).filter = 'grayscale(0.8) contrast(1.1) brightness(1.05)'; } catch {}
     ctx.font = '64px system-ui';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
@@ -339,7 +349,7 @@ function makeIconSprite(icon: string): THREE.Sprite {
     tex.colorSpace = THREE.SRGBColorSpace;
     iconCache.set(icon, tex);
   }
-  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false }));
+  const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false, opacity: 0.82 }));
   sprite.renderOrder = 30;
   return sprite;
 }

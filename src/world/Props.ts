@@ -9,7 +9,7 @@ import { trenchCoverAt, trenchMudAt } from './Trenches';
 type H = (x: number, z: number) => number;
 
 function mat(kind: Parameters<typeof pbrMaterial>[0], seed: number, color: number, metalness = 0.1): THREE.MeshStandardMaterial {
-  return pbrMaterial(kind, { seed, repeat: 1, color, metalness, roughness: 0.86 });
+  return pbrMaterial(kind, { seed, repeat: 1, color, metalness, roughness: 0.9 });
 }
 
 // 通用：把位置数组批量塞进一个 InstancedMesh
@@ -50,7 +50,7 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
       }
     }
   }
-  instanced(p, new THREE.ConeGeometry(1.0, 1.5, 4), mat('concrete', seed+1, 0x8a887e), dragon.map(d => ({
+  instanced(p, new THREE.ConeGeometry(1.0, 1.5, 4), mat('concrete', seed+1, 0x7d7b71), dragon.map(d => ({
     x:d.x,y:d.y,z:d.z,ry:d.ry+Math.PI/4,sx:d.s,sy:d.s,sz:d.s
   })));
 
@@ -71,17 +71,17 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
       markers.push({ x: cx + 11, y: heightAt(cx+11, cz) + 0.9, z: cz, rz: -0.15 });
     }
   }
-  instanced(p, new THREE.SphereGeometry(0.5, 8, 5), mat('dirt', seed+2, 0x6b5f4a), mines.map(m => ({
+  instanced(p, new THREE.SphereGeometry(0.5, 8, 5), mat('dirt', seed+2, 0x5c5142), mines.map(m => ({
     x:m.x,y:m.y,z:m.z,sx:m.s,sy:m.s*0.4,sz:m.s
   })), false);
-  instanced(p, new THREE.CylinderGeometry(0.08,0.1,1.9,6), mat('rust', seed+3, 0x9a5a3a), markers.map(m => ({
+  instanced(p, new THREE.CylinderGeometry(0.08,0.1,1.9,6), mat('rust', seed+3, 0x7c4e36), markers.map(m => ({
     x:m.x,y:m.y,z:m.z,rz:m.rz
   })));
 
   // ---------- 3. 废弃村落（残破墙体 + 屋顶碎片） ----------
   const wallGeo = new RoundedBoxGeometry(1,1,1,1,0.03);
-  const wallMat = mat('concrete', seed+4, 0x9a9488);
-  const rubbleMat = mat('concrete', seed+5, 0x7a746a);
+  const wallMat = mat('concrete', seed+4, 0x888276);
+  const rubbleMat = mat('concrete', seed+5, 0x6c665c);
   const walls: { x:number;y:number;z:number;ry:number;sx:number;sy:number;sz:number }[] = [];
   const rubble: { x:number;y:number;z:number;rx:number;ry:number;s:number }[] = [];
   const villages = [
@@ -128,11 +128,11 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
       tanks.push({ x, y: heightAt(x,z)+2.1, z, s: 0.9+rng()*0.25 });
     }
   }
-  instanced(p, new THREE.CylinderGeometry(3.4,3.4,4.2,16), mat('metal', seed+6, 0x8b8f88, 0.55), tanks.map(t => ({
+  instanced(p, new THREE.CylinderGeometry(3.4,3.4,4.2,16), mat('metal', seed+6, 0x73776f, 0.6), tanks.map(t => ({
     x:t.x,y:t.y,z:t.z,sx:t.s,sy:t.s,sz:t.s
   })));
   // 罐顶
-  instanced(p, new THREE.CylinderGeometry(3.5,3.5,0.3,16), mat('rust', seed+7, 0x6a6257, 0.4), tanks.map(t => ({
+  instanced(p, new THREE.CylinderGeometry(3.5,3.5,0.3,16), mat('rust', seed+7, 0x5b544a, 0.45), tanks.map(t => ({
     x:t.x,y:t.y+2.2*t.s,z:t.z,sx:t.s,sy:1,sz:t.s
   })));
 
@@ -143,7 +143,7 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
     if (trenchMudAt(x,z) > 0.5) continue;
     wrecks.push({ x, y: heightAt(x,z)+0.6, z, ry: rng()*6.28, rz: (rng()-.5)*0.35, s: 0.9+rng()*0.3 });
   }
-  instanced(p, new RoundedBoxGeometry(3.6,1.2,5.2,2,0.15), mat('rust', seed+8, 0x5a4b38, 0.5), wrecks.map(w => ({
+  instanced(p, new RoundedBoxGeometry(3.6,1.2,5.2,2,0.15), mat('rust', seed+8, 0x4d4132, 0.55), wrecks.map(w => ({
     x:w.x,y:w.y,z:w.z,ry:w.ry,rz:w.rz,sx:w.s,sy:w.s,sz:w.s
   })));
 
@@ -155,12 +155,12 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
     if (trenchCoverAt(x,z) > 0.1) continue;
     barricades.push({ x, y: heightAt(x,z)+0.55, z, ry: rng()*6.28, s: 0.8+rng()*0.5 });
   }
-  instanced(p, new RoundedBoxGeometry(1.8,1.1,1.0,1,0.08), mat('concrete', seed+9, 0x8d8779), barricades.map(b => ({
+  instanced(p, new RoundedBoxGeometry(1.8,1.1,1.0,1,0.08), mat('concrete', seed+9, 0x7e796b), barricades.map(b => ({
     x:b.x,y:b.y,z:b.z,ry:b.ry,sx:b.s,sy:b.s,sz:b.s
   })));
 
   // ---------- 7. 高压电线塔（远景纵深感） ----------
-  const towerMat = mat('metal', seed+10, 0x5a605c, 0.6);
+  const towerMat = mat('metal', seed+10, 0x4d534f, 0.65);
   for (const side of [1,-1]) {
     const zLine = side * (half*0.72);
     for (let x = -half+60; x < half-60; x += 62) {
@@ -189,7 +189,7 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
       }
     }
   }
-  instanced(p, new RoundedBoxGeometry(1.3,0.5,0.8,2,0.2), mat('fabric', seed+11, 0xa89a6e), sandbags.map(s => ({
+  instanced(p, new RoundedBoxGeometry(1.3,0.5,0.8,2,0.2), mat('fabric', seed+11, 0x93855f), sandbags.map(s => ({
     x:s.x,y:s.y,z:s.z,ry:s.ry,sx:s.s,sy:s.s,sz:s.s
   })));
 
@@ -253,10 +253,10 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
       }
     }
   }
-  instanced(p, wallGeo, mat('concrete', seed+12, 0x8c877d), townWalls);
-  instanced(p, wallGeo, mat('concrete', seed+14, 0x5d574d), townRoofs);
-  instanced(p, new THREE.BoxGeometry(1,1,1), new THREE.MeshStandardMaterial({ color: 0x14171a, roughness: 0.6, metalness: 0.2 }), townWins, false);
-  instanced(p, new THREE.DodecahedronGeometry(1,0), mat('concrete', seed+13, 0x6e695f), townRubble.map(r => ({
+  instanced(p, wallGeo, mat('concrete', seed+12, 0x7c776b), townWalls);
+  instanced(p, wallGeo, mat('concrete', seed+14, 0x514b42), townRoofs);
+  instanced(p, new THREE.BoxGeometry(1,1,1), new THREE.MeshStandardMaterial({ color: 0x10151a, roughness: 0.32, metalness: 0.35, envMapIntensity: 1.25 }), townWins, false);
+  instanced(p, new THREE.DodecahedronGeometry(1,0), mat('concrete', seed+13, 0x5f5a50), townRubble.map(r => ({
     x:r.x,y:r.y,z:r.z,rx:r.rx,ry:r.ry,sx:r.s,sy:r.s*0.6,sz:r.s
   })), false);
 

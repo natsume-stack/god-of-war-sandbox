@@ -59,6 +59,9 @@ export class AudioEngine {
     src.start(t, Math.random()); src.stop(t + dur + 0.02);
   }
 
+  // 延迟层：碎片/回声尾巴（setTimeout 级联，避免同帧堆叠破音）
+  private later(ms: number, fn: () => void) { setTimeout(fn, ms); }
+
   private tone(dur: number, f0: number, f1: number, gain: number, type: OscillatorType = 'sine') {
     const ctx = this.ctx!, t = ctx.currentTime;
     const o = ctx.createOscillator();
@@ -81,31 +84,45 @@ export class AudioEngine {
     switch (kind) {
       case 'rifle':
         if (!this.ok('rifle', 70)) return;
-        this.burst(0.07, 2400, 0.22 * att, 'bandpass');
+        this.burst(0.05, 3200, 0.2 * att, 'bandpass');           // 枪口爆震瞬态
+        this.burst(0.11, 900, 0.13 * att, 'lowpass', 320);       // 低频枪身共鸣
         break;
       case 'mg':
         if (!this.ok('mg', 90)) return;
-        this.burst(0.09, 1500, 0.26 * att, 'bandpass');
-        this.tone(0.05, 180, 90, 0.1 * att, 'square');
+        this.burst(0.06, 2100, 0.24 * att, 'bandpass');
+        this.tone(0.06, 170, 85, 0.12 * att, 'square');
+        this.burst(0.1, 700, 0.1 * att, 'lowpass', 260);
         break;
       case 'cannon':
         if (!this.ok('cannon', 130)) return;
-        this.tone(0.34, 120, 38, 0.75 * att);
-        this.burst(0.3, 900, 0.5 * att, 'lowpass', 180);
+        this.burst(0.09, 2600, 0.42 * att, 'highpass');          // 炮口冲击波脆响
+        this.tone(0.42, 118, 34, 0.85 * att);                    // 低频轰鸣
+        this.burst(0.38, 850, 0.55 * att, 'lowpass', 150);
+        this.later(90, () => this.burst(0.3, 420, 0.2 * att, 'lowpass', 110)); // 扬尘/回声尾
         break;
       case 'artillery':
         if (!this.ok('artillery', 200)) return;
-        this.tone(0.55, 95, 30, 0.8 * att);
-        this.burst(0.5, 600, 0.55 * att, 'lowpass', 120);
+        this.burst(0.1, 1900, 0.4 * att, 'highpass');
+        this.tone(0.7, 92, 27, 0.95 * att);
+        this.burst(0.65, 560, 0.62 * att, 'lowpass', 95);
+        this.later(140, () => this.burst(0.5, 320, 0.26 * att, 'lowpass', 80));
         break;
       case 'explosion':
         if (!this.ok('explosion', 150)) return;
-        this.tone(0.85, 80, 24, 1.0 * att);
-        this.burst(0.95, 700, 0.85 * att, 'lowpass', 90, 0.004);
+        this.burst(0.08, 3000, 0.5 * att, 'highpass');           // 爆轰瞬态
+        this.tone(1.05, 78, 21, 1.05 * att);                     // 地面传导低频
+        this.burst(1.0, 680, 0.9 * att, 'lowpass', 75, 0.004);   // 火球轰鸣
+        // 碎片散落尾巴：随机小爆点
+        for (let i = 0; i < 3; i++) {
+          this.later(160 + i * 130 + Math.random() * 90,
+            () => this.burst(0.09, 1500 + Math.random() * 1400, 0.1 * att, 'bandpass'));
+        }
+        this.later(320, () => this.burst(0.7, 260, 0.3 * att, 'lowpass', 65)); // 尘土沉降轰鸣
         break;
       case 'missile':
         if (!this.ok('missile', 220)) return;
-        this.burst(0.75, 500, 0.4 * att, 'bandpass', 2600, 0.05);
+        this.tone(0.4, 70, 42, 0.5 * att);                       // 点火轰鸣
+        this.burst(0.85, 460, 0.42 * att, 'bandpass', 2800, 0.06); // 尾焰呼啸渐远
         break;
       case 'ui':
         if (!this.ok('ui', 40)) return;

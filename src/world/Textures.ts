@@ -15,18 +15,19 @@ type TexKind = 'grass' | 'dirt' | 'mud' | 'concrete' | 'asphalt' | 'metal' | 'ca
 interface Palette { base: [number,number,number]; dark: [number,number,number]; light: [number,number,number]; accent?: [number,number,number]; }
 
 const PALETTES: Record<TexKind, Palette> = {
-  grass:      { base:[74,96,44],  dark:[46,64,30],  light:[112,138,64], accent:[138,150,78] },
-  dirt:       { base:[104,86,60], dark:[70,58,40],  light:[140,120,88], accent:[158,142,104] },
-  mud:        { base:[78,66,50],  dark:[50,42,32],  light:[110,96,74],  accent:[62,74,58] },
-  concrete:   { base:[138,138,132], dark:[100,100,96], light:[176,176,170], accent:[120,118,110] },
-  asphalt:    { base:[62,64,66],  dark:[42,44,46],  light:[88,90,92],   accent:[110,108,100] },
-  metal:      { base:[96,104,108], dark:[60,68,72], light:[140,148,152], accent:[72,78,82] },
-  camoGreen:  { base:[72,88,58],  dark:[48,60,40],  light:[104,112,72], accent:[122,104,72] },
-  camoDesert: { base:[162,142,102], dark:[120,104,70], light:[196,178,136], accent:[96,88,66] },
-  rust:       { base:[128,78,48], dark:[84,50,34],  light:[172,112,64], accent:[156,140,110] },
-  sand:       { base:[176,158,116], dark:[138,122,86], light:[210,194,152], accent:[150,138,104] },
-  rock:       { base:[112,110,104], dark:[78,76,72], light:[150,148,142], accent:[96,100,96] },
-  fabric:     { base:[64,74,58],  dark:[42,50,40],  light:[92,102,82],  accent:[110,116,92] },
+  // 真实战场色调：整体降饱和、偏冷灰，靠暖阳与冷阴影拉对比，避免卡通鲜艳色
+  grass:      { base:[70,84,48],  dark:[44,56,34],  light:[98,112,66], accent:[118,122,78] },
+  dirt:       { base:[96,82,62],  dark:[64,54,40],  light:[128,112,86], accent:[142,128,100] },
+  mud:        { base:[72,62,50],  dark:[46,40,32],  light:[100,90,72],  accent:[60,68,56] },
+  concrete:   { base:[128,128,124], dark:[92,92,90], light:[162,162,156], accent:[112,110,104] },
+  asphalt:    { base:[58,60,62],  dark:[40,42,44],  light:[82,84,86],   accent:[100,98,92] },
+  metal:      { base:[90,96,100], dark:[56,62,66],  light:[130,136,140], accent:[68,74,78] },
+  camoGreen:  { base:[68,80,56],  dark:[46,56,40],  light:[96,102,70], accent:[112,98,70] },
+  camoDesert: { base:[150,132,98], dark:[112,98,68], light:[182,164,128], accent:[92,84,64] },
+  rust:       { base:[116,74,50], dark:[78,50,36],  light:[156,104,66], accent:[142,128,104] },
+  sand:       { base:[162,146,110], dark:[128,112,82], light:[194,178,140], accent:[140,128,100] },
+  rock:       { base:[104,104,100], dark:[72,72,70], light:[140,140,134], accent:[90,94,90] },
+  fabric:     { base:[62,70,56],  dark:[42,48,40],  light:[88,96,78],  accent:[102,106,86] },
 };
 
 // 256px 足够战术视角平铺，相比 512px 减少 4 倍像素计算与显存
@@ -204,7 +205,7 @@ export function getPBR(kind: TexKind, seed = 1, repeat = 1): PBRSet {
     const t = new THREE.CanvasTexture(c);
     t.wrapS = t.wrapT = THREE.RepeatWrapping;
     t.repeat.set(repeat, repeat);
-    t.anisotropy = 4;
+    t.anisotropy = 8; // 掠射角下地形/道路纹理更锐利，开销可忽略
     if (srgb) t.colorSpace = THREE.SRGBColorSpace;
     t.needsUpdate = true;
     return t;
@@ -235,6 +236,8 @@ export function pbrMaterial(kind: TexKind, opts: {
     aoMapIntensity: opts.aoMapIntensity ?? 1,
     roughness: opts.roughness ?? 1,
     metalness: opts.metalness ?? 0,
+    // 环境反射强度：配合 scene.environment 给金属/混凝土一层真实天光反射，又不至于发亮
+    envMapIntensity: 0.55,
   });
 }
 

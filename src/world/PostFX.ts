@@ -1,11 +1,41 @@
-// 轻量渲染输出：默认直接渲染（保留 WebGL MSAA + ACES 色调映射），
-// 避免 GTAO 深度/法线预通道 + Bloom 多级模糊 + SMAA 造成的多倍 GPU 开销。
-// 高端设备可按需开启轻量 Bloom（动态加载，不影响首屏包体积）。
+// 渲染输出：low 直渲（保留 WebGL MSAA + ACES，移动端零额外开销）；
+// medium/high 走 EffectComposer：RenderPass → 轻量 Bloom → 色彩分级/暗角 → OutputPass。
+// Composer 渲染目标带 samples（WebGL2 MSAA），避免后期开启后边缘锯齿反而变差。
+// 全部动态加载，不进首屏包。
 import * as THREE from 'three';
 
 type ComposerBundle = {
   composer: import('three/examples/jsm/postprocessing/EffectComposer.js').EffectComposer;
   bloom: import('three/examples/jsm/postprocessing/UnrealBloomPass.js').UnrealBloomPass;
+  grade: import('three/examples/jsm/postprocessing/ShaderPass.js').ShaderPass;
+};
+
+// 色彩分级（线性 HDR 域，OutputPass 之前）：轻微去饱和 + 冷阴影/暖高光分离 + 暗角。
+// 这是“电影感战场”与“卡通鲜艳”的分水岭，成本只有一次全屏采样。
+const GradeShader = {
+  uniforms: {
+    tDiffuse: { value: null as THREE.Texture | null },
+    uAspect: { value: 1.6 },
+    uVignette: { value: 0.32 },
+    uSaturation: { value: 0.9 },
+  },
+  vertexShader: `varying vec2 vUv;
+    void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+  fragmentShader: `varying vec2 vUv;
+    uniform sampler2D tDiffuse;
+    uniform float uAspect; uniform float uVignette; uniform float uSaturation;
+    void main(){
+      vec4 c = texture2D(tDiffuse, vUv);
+      float lum = dot(c.rgb, vec3(0.2126, 0.7152, 0.0722));
+      c.rgb = mix(vec3(lum), c.rgb, uSaturation);
+      // 冷暖分离：暗部压向冷蓝灰，高光保留暖阳
+      c.rgb += (1.0 - smoothstep(0.0, 0.55, lum)) * vec3(-0.012, 0.0, 0.02);
+      c.rgb += smoothstep(0.55, 1.4, lum) * vec3(0.018, 0.006, -0.014);
+      // 暗角：把视线收回战场中央
+      vec2 d = (vUv - 0.5) * vec2(uAspect, 1.0);
+      c.rgb *= 1.0 - uVignette * smoothstep(0.45, 1.05, length(d));
+      gl_FragColor = c;
+    }`,
 };
 
 export class PostFX {
@@ -17,7 +47,9 @@ export class PostFX {
   private bundle: ComposerBundle | null = null;
   private loading = false;
   enabled = true;
-  quality: 'low' | 'medium' | 'high' = 'low';
+  // 桌面默认 medium（Bloom+分级），移动端默认 low 直渲保帧率；外部 setQuality 可覆盖
+  quality: 'low' | 'medium' | 'high' =
+    /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ? 'low' : 'medium';
   gtaoEnabled = false; // 兼容旧字段
 
   constructor(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.PerspectiveCamera, w: number, h: number) {
@@ -25,36 +57,61 @@ export class PostFX {
     this.scene = scene;
     this.camera = camera;
     this.width = w; this.height = h;
+    if (this.quality !== 'low') this.ensureComposer();
   }
 
   setQuality(q: 'low' | 'medium' | 'high') {
     this.quality = q;
-    if (q !== 'high') {
+    if (q === 'low') {
       this.bundle?.composer.dispose();
       this.bundle = null;
-    } else if (!this.bundle) {
-      this.ensureBloom();
+    } else if (this.bundle) {
+      this.applyQualityParams();
+    } else {
+      this.ensureComposer();
     }
   }
 
-  private async ensureBloom() {
+  private applyQualityParams() {
+    if (!this.bundle) return;
+    const high = this.quality === 'high';
+    // Bloom 只给炮火/爆炸/太阳高光留辉光，阈值压高避免整屏发雾
+    this.bundle.bloom.strength = high ? 0.3 : 0.16;
+    this.bundle.bloom.radius = high ? 0.55 : 0.42;
+    this.bundle.bloom.threshold = high ? 0.88 : 0.92;
+    this.bundle.grade.uniforms.uVignette.value = high ? 0.36 : 0.3;
+  }
+
+  private async ensureComposer() {
     if (this.bundle || this.loading) return;
     this.loading = true;
     try {
-      const [{ EffectComposer }, { RenderPass }, { UnrealBloomPass }, { OutputPass }] = await Promise.all([
+      const [{ EffectComposer }, { RenderPass }, { UnrealBloomPass }, { ShaderPass }, { OutputPass }] = await Promise.all([
         import('three/examples/jsm/postprocessing/EffectComposer.js'),
         import('three/examples/jsm/postprocessing/RenderPass.js'),
         import('three/examples/jsm/postprocessing/UnrealBloomPass.js'),
+        import('three/examples/jsm/postprocessing/ShaderPass.js'),
         import('three/examples/jsm/postprocessing/OutputPass.js'),
       ]);
-      const composer = new EffectComposer(this.renderer);
-      composer.setPixelRatio(this.renderer.getPixelRatio());
+      if (this.quality === 'low') return; // 加载期间被切回 low，放弃
+      // HalfFloat 保证 Bloom/分级在 HDR 域工作；samples 恢复 MSAA（medium 2x / high 4x）
+      const pr = this.renderer.getPixelRatio();
+      const rt = new THREE.WebGLRenderTarget(this.width * pr, this.height * pr, {
+        type: THREE.HalfFloatType,
+        samples: this.quality === 'high' ? 4 : 2,
+      });
+      const composer = new EffectComposer(this.renderer, rt);
+      composer.setPixelRatio(pr);
       composer.addPass(new RenderPass(this.scene, this.camera));
-      const bloom = new UnrealBloomPass(new THREE.Vector2(this.width, this.height), 0.22, 0.5, 0.94);
+      const bloom = new UnrealBloomPass(new THREE.Vector2(this.width, this.height), 0.16, 0.42, 0.92);
       composer.addPass(bloom);
+      const grade = new ShaderPass(GradeShader);
+      grade.uniforms.uAspect.value = this.width / Math.max(1, this.height);
+      composer.addPass(grade);
       composer.addPass(new OutputPass());
       composer.setSize(this.width, this.height);
-      this.bundle = { composer, bloom };
+      this.bundle = { composer, bloom, grade };
+      this.applyQualityParams();
     } catch {
       this.quality = 'low';
     } finally {
@@ -68,6 +125,7 @@ export class PostFX {
       this.bundle.composer.setPixelRatio(this.renderer.getPixelRatio());
       this.bundle.composer.setSize(w, h);
       this.bundle.bloom.setSize(w, h);
+      this.bundle.grade.uniforms.uAspect.value = w / Math.max(1, h);
     }
   }
 

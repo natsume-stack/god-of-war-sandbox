@@ -332,3 +332,122 @@ canvas{display:block;touch-action:none}
 .kf b.blue{color:#8cc6ff}
 .kf b.red{color:#ff8f80}
 @keyframes kfIn{from{opacity:0;transform:translateX(16px)}to{opacity:1;transform:none}}
+
+/* ===== 指挥终端化 + 编队/技能/小地图交互（去卡通） ===== */
+:root{
+  --accent:#a9bd6a; --panel:rgba(10,14,11,.93); --panel-2:rgba(15,20,16,.95);
+  --line:rgba(150,175,145,.2); --line-hot:rgba(175,200,160,.45);
+}
+.panel{border-radius:0;backdrop-filter:blur(6px);
+  background:linear-gradient(165deg,var(--panel-2),var(--panel)),
+  repeating-linear-gradient(0deg,rgba(255,255,255,.014) 0 1px,transparent 1px 3px)}
+.stat .v,.credit-num,.card .cost,.alloc-row .av{font-variant-numeric:tabular-nums;letter-spacing:.02em}
+.card{border-radius:0}
+.card .ico canvas{filter:saturate(.32) contrast(1.08) brightness(.92)}
+.mode-btn .mono-ic{font-family:var(--font-d);font-size:13px;font-weight:800;letter-spacing:.08em;
+  color:var(--accent);border:1px solid var(--line-hot);padding:6px 0;width:44px}
+.doc-btn kbd,.order-btn kbd,.skill-btn kbd{font-family:var(--font-d);font-size:9px;color:#93a58c;
+  border:1px solid var(--line);padding:0 3px;margin-left:4px;border-radius:1px}
+.doc-btn .di{font-size:12px;color:var(--accent)}
+
+/* 顶栏速度/暂停/帮助 */
+.speed-group{display:flex;border:1px solid var(--line)}
+.speed-btn{font-family:var(--font-d);font-size:13px;font-weight:700;padding:6px 10px;color:var(--dim);transition:.15s}
+.speed-btn.active{background:var(--accent);color:#0b100d}
+.icon-btn.active{border-color:var(--accent);color:var(--accent);background:rgba(169,189,106,.16)}
+
+/* 框选框 */
+.box-select{position:absolute;z-index:20;pointer-events:none;
+  border:1px solid rgba(159,216,232,.95);background:rgba(111,208,255,.13);
+  box-shadow:inset 0 0 0 1px rgba(10,20,24,.5)}
+
+/* 战术技能栏（左侧竖排） */
+#skillbar{position:absolute;left:14px;top:50%;transform:translateY(-58%);width:118px;padding:9px;z-index:12}
+.skill-title{font-family:var(--font-d);font-size:10px;letter-spacing:.22em;color:var(--dim);
+  text-transform:uppercase;margin-bottom:7px;border-bottom:1px solid var(--line);padding-bottom:4px}
+.skill-btn{position:relative;display:block;width:100%;text-align:left;padding:8px 8px 7px;margin-bottom:6px;
+  background:rgba(18,24,19,.88);border:1px solid var(--line);transition:.15s;overflow:hidden}
+.skill-btn:hover{border-color:var(--line-hot)}
+.skill-btn .sk-code{display:block;font-family:var(--font-d);font-size:9px;letter-spacing:.18em;color:#8fa58a}
+.skill-btn .sk-name{display:block;font-size:13px;font-weight:800;margin:1px 0}
+.skill-btn .sk-cost{font-family:var(--font-d);font-size:11px;color:var(--gold);font-variant-numeric:tabular-nums}
+.skill-btn kbd{position:absolute;top:7px;right:7px}
+.skill-btn .sk-cd{position:absolute;right:7px;bottom:6px;font-family:var(--font-d);font-size:12px;
+  font-weight:800;color:#ffb08a;font-variant-numeric:tabular-nums}
+.skill-btn.aiming{border-color:#ff8a5a;background:rgba(120,60,40,.32);box-shadow:inset 0 0 14px rgba(255,138,90,.25)}
+.skill-btn.cooling{opacity:.55}
+.skill-btn.unaffordable{opacity:.45;filter:saturate(.4)}
+
+/* 编队指令栏（左下，选中面板上方） */
+#orderbar{position:absolute;left:14px;bottom:18px;width:212px;padding:9px 10px;z-index:12}
+#selpanel{bottom:196px}
+.order-title{display:flex;justify-content:space-between;align-items:baseline;gap:6px;
+  font-family:var(--font-d);font-size:10px;letter-spacing:.18em;color:var(--dim);
+  text-transform:uppercase;border-bottom:1px solid var(--line);padding-bottom:4px;margin-bottom:7px}
+.order-title b{color:var(--accent);font-size:10px;letter-spacing:0;text-align:right}
+.order-grid{display:grid;grid-template-columns:1fr 1fr;gap:5px}
+.order-btn{font-size:12px;font-weight:700;padding:9px 4px;text-align:center;
+  background:rgba(20,27,21,.9);border:1px solid var(--line);transition:.14s}
+.order-btn:hover{border-color:var(--accent);background:rgba(169,189,106,.14)}
+.order-btn:active{transform:translateY(1px)}
+.order-btn.wide{grid-column:1/-1;padding:7px 4px;font-size:11px;color:var(--dim)}
+
+/* 工具开关行（卡片栏上方） */
+#toolrow{position:absolute;bottom:158px;left:50%;transform:translateX(-50%);display:flex;gap:5px;z-index:12}
+.tool-btn{font-size:11px;font-weight:700;padding:6px 12px;background:rgba(10,15,12,.9);
+  border:1px solid var(--line);color:var(--dim);transition:.15s}
+.tool-btn.active{color:#0b100d;background:var(--accent);border-color:var(--accent)}
+
+/* 帮助面板 */
+#help-panel{position:absolute;top:64px;left:50%;transform:translateX(-50%);z-index:40;
+  width:min(760px,94vw);max-height:calc(100vh - 90px);overflow-y:auto;padding:18px 22px}
+#help-panel h3{font-family:var(--font-d);letter-spacing:.14em;font-size:17px;color:var(--accent);margin-bottom:12px}
+.help-cols{display:grid;grid-template-columns:1fr 1fr;gap:20px}
+.help-cols h4{font-size:12px;letter-spacing:.14em;color:var(--gold);margin-bottom:7px}
+.help-cols ul{list-style:none;font-size:12px;line-height:1.95;color:#c3cfbc}
+.help-cols b{color:var(--txt)}
+.help-cols kbd{font-family:var(--font-d);background:rgba(255,255,255,.07);border:1px solid var(--line);
+  padding:0 4px;font-size:10px;color:var(--txt)}
+.help-note{margin-top:12px;padding-top:10px;border-top:1px solid var(--line);
+  font-size:11px;line-height:1.7;color:#e0b49a}
+
+/* 小地图交互 */
+#minimap{cursor:crosshair;touch-action:none}
+#minimap canvas{pointer-events:none}
+.map-tools{display:flex;align-items:center;gap:6px}
+#rightpanel.map-large{width:300px}
+#rightpanel.map-large #minimap-wrap{box-shadow:0 10px 34px rgba(0,0,0,.55)}
+
+/* ===== 移动端适配：不遮挡主要操作 ===== */
+@media(max-width:820px){
+  #leftpanel{display:none}
+  #rightpanel{width:124px;top:60px;right:8px;opacity:.94}
+  #rightpanel .pnl:last-child{display:none}
+  #rightpanel.map-large{width:min(280px,78vw)}
+  #cmdpanel{display:none}
+  #skillbar{left:8px;top:60px;bottom:auto;transform:none;width:104px;padding:7px;opacity:.95}
+  .skill-btn{padding:7px 7px 6px}
+  .skill-btn .sk-name{font-size:12px}
+  #orderbar{left:8px;bottom:150px;width:172px;padding:7px 8px}
+  .order-btn{padding:10px 2px;font-size:11px}
+  #selpanel{display:none!important}
+  #toolrow{bottom:150px;left:auto;right:8px;transform:none;flex-direction:column}
+  .tool-btn{padding:9px 10px;font-size:11px}
+  #cardbar{width:100vw}
+  .card{flex-basis:72px;height:112px}
+  .help-cols{grid-template-columns:1fr}
+  #killfeed{display:none}
+  .top-right{gap:10px}
+  .stat .v{font-size:16px}
+}
+@media(max-width:520px){
+  .vs-badge{display:none}
+  .brand-mini{font-size:14px}
+  #orderbar{bottom:150px;width:158px}
+}
+
+.order-doc-row{display:grid;grid-template-columns:1fr 1fr 1fr;gap:5px;margin-top:6px;
+  border-top:1px solid var(--line);padding-top:7px}
+.order-doc{font-size:11px;font-weight:700;padding:7px 2px;background:rgba(20,27,21,.9);
+  border:1px solid var(--line);color:#b9c4a8;transition:.14s}
+.order-doc.active{border-color:var(--accent);color:var(--accent);background:rgba(169,189,106,.16)}

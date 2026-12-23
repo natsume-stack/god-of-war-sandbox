@@ -1,5 +1,10 @@
 // 上帝视角相机：轨道旋转、缩放、平移，支持战术预设视角
-// 交互优化：拖拽/双指 1:1 跟手、指针捕获、多指抬手后无缝续接，消除视角卡顿与触控失灵
+// 操作方案（RTS 指挥向，与 Game 的框选/部署分工明确）：
+//   PC：左键点选/拖框选（相机不接管），右键点地移动指令、右键拖动平移，
+//       Alt+左键拖动 / 中键拖动旋转，滚轮缩放，WASD/方向键按住持续平移，
+//       Q/E 旋转，可选边缘滚动。
+//   移动端：单指拖动平移地图，点按选单位/部署/下令；双指捏合缩放、
+//       双指扭转旋转、双指拖动平移；框选模式开启时单指拖动改为拉框。
 import * as THREE from 'three';
 
 export type CameraPreset = 'overview' | 'blue' | 'red' | 'tactical';
@@ -12,24 +17,31 @@ const _up = new THREE.Vector3(0, 1, 0);
 export class CameraRig {
   camera: THREE.PerspectiveCamera;
   target = new THREE.Vector3(0, 0, 0);
+  /** 边缘滚动开关（UI 可切换，默认关，避免与面板操作冲突） */
+  edgeScrollEnabled = false;
   private dom: HTMLElement;
   private heightAt: (x: number, z: number) => number;
   private bound: number;
   private sph = new THREE.Spherical();
   private goalSph = new THREE.Spherical();
   private goalTarget = new THREE.Vector3();
-  private dragging = false;
-  private panning = false;
+  private dragging = false;   // 旋转拖动（Alt+左键 / 中键）
+  private panning = false;    // 平移拖动（右键 / 单指触摸）
   private lastX = 0;
   private lastY = 0;
-  private pointers = new Map<number, { x: number; y: number }>();
+  private pointers = new Map<number, { x: number; y: number; type: string }>();
   private pinchDist = 0;
   private pinchCx = 0;
   private pinchCy = 0;
+  private pinchAngle = 0;
   private keys = new Set<string>();
   private shakeT = 0;
   private shakeAmt = 0;
   private interacting = false;
+  private touchPanEnabled = true;
+  private mouseX = -1;
+  private mouseY = -1;
+  private mouseOnCanvas = false;
 
   constructor(camera: THREE.PerspectiveCamera, dom: HTMLElement, heightAt: (x:number,z:number)=>number, bound: number) {
     this.camera = camera;
@@ -49,24 +61,72 @@ export class CameraRig {
     dom.addEventListener('contextmenu', (e) => e.preventDefault());
     window.addEventListener('keydown', this.onKey);
     window.addEventListener('keyup', this.onKeyUp);
+    window.addEventListener('mousemove', this.onMouseTrack);
+    window.addEventListener('blur', this.onBlur);
   }
 
+  /** 框选模式下关闭单指平移，把单指拖动让给拉框 */
+  setTouchPanEnabled(v: boolean) {
+    this.touchPanEnabled = v;
+    if (!v) this.panning = false;
+  }
+
+  /** 小地图点击/拖动跳视角（保持当前高度与朝向） */
+  focusOn(x: number, z: number) {
+    this.goalTarget.set(x, this.heightAt(x, z), z);
+    this.clampTarget();
+  }
+
+  /** 当前视距（小地图视野框大小用） */
+  viewRadius(): number { return this.goalSph.radius; }
+  /** 当前朝向角（小地图视野框旋转用） */
+  heading(): number { return this.goalSph.theta; }
+
+  private onBlur = () => {
+    this.keys.clear();
+    this.pointers.clear();
+    this.dragging = false;
+    this.panning = false;
+    this.interacting = false;
+    this.mouseOnCanvas = false;
+  };
+
+  private onMouseTrack = (e: MouseEvent) => {
+    this.mouseX = e.clientX;
+    this.mouseY = e.clientY;
+    this.mouseOnCanvas = e.target === this.dom;
+  };
+
   private onDown = (e: PointerEvent) => {
-    try { this.dom.setPointerCapture?.(e.pointerId); } catch {}
-    this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    this.interacting = true;
+    this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType });
     if (this.pointers.size === 2) {
+      try { this.dom.setPointerCapture?.(e.pointerId); } catch {}
       const [a, b] = [...this.pointers.values()];
       this.pinchDist = Math.hypot(a.x - b.x, a.y - b.y) || 1;
       this.pinchCx = (a.x + b.x) / 2;
       this.pinchCy = (a.y + b.y) / 2;
+      this.pinchAngle = Math.atan2(b.y - a.y, b.x - a.x);
       this.dragging = false; this.panning = false;
+      this.interacting = true;
       return;
     }
     if (this.pointers.size > 2) return;
-    this.panning = e.button === 2 || e.button === 1 || e.shiftKey;
-    this.dragging = !this.panning;
     this.lastX = e.clientX; this.lastY = e.clientY;
+    if (e.pointerType === 'touch') {
+      // 单指拖动 = 平移地图（框选模式下让给 Game 拉框）
+      this.panning = this.touchPanEnabled;
+      this.dragging = false;
+    } else if (e.button === 2) {
+      this.panning = true; this.dragging = false;          // 右键拖动平移
+    } else if (e.button === 1 || (e.button === 0 && e.altKey)) {
+      this.dragging = true; this.panning = false;          // 中键 / Alt+左键旋转
+    } else {
+      // 左键留给点选 / 框选 / 部署，相机不接管
+      this.dragging = false; this.panning = false;
+      return;
+    }
+    try { this.dom.setPointerCapture?.(e.pointerId); } catch {}
+    this.interacting = true;
   };
 
   private panBy(dx: number, dy: number) {
@@ -84,19 +144,29 @@ export class CameraRig {
 
   private onMove = (e: PointerEvent) => {
     if (!this.pointers.has(e.pointerId)) return;
-    this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, type: e.pointerType });
     if (this.pointers.size >= 2) {
       const [a, b] = [...this.pointers.values()];
       const d = Math.hypot(a.x - b.x, a.y - b.y) || 1;
       const cx = (a.x + b.x) / 2, cy = (a.y + b.y) / 2;
+      const ang = Math.atan2(b.y - a.y, b.x - a.x);
       if (this.pinchDist > 0) {
         this.goalSph.radius = THREE.MathUtils.clamp(this.goalSph.radius * this.pinchDist / d, 28, 620);
         this.sph.radius = this.goalSph.radius;
       }
+      // 双指扭转旋转（带死区，避免捏合时误转）
+      let dAng = ang - this.pinchAngle;
+      while (dAng > Math.PI) dAng -= Math.PI * 2;
+      while (dAng < -Math.PI) dAng += Math.PI * 2;
+      if (Math.abs(dAng) > 0.004) {
+        this.goalSph.theta -= dAng;
+        this.sph.theta = this.goalSph.theta;
+      }
       this.panBy(cx - this.pinchCx, cy - this.pinchCy);
-      this.pinchDist = d; this.pinchCx = cx; this.pinchCy = cy;
+      this.pinchDist = d; this.pinchCx = cx; this.pinchCy = cy; this.pinchAngle = ang;
       return;
     }
+    if (!this.dragging && !this.panning) return;
     const dx = e.clientX - this.lastX;
     const dy = e.clientY - this.lastY;
     this.lastX = e.clientX; this.lastY = e.clientY;
@@ -115,10 +185,11 @@ export class CameraRig {
     try { this.dom.releasePointerCapture?.(e.pointerId); } catch {}
     this.pointers.delete(e.pointerId);
     if (this.pointers.size === 1) {
-      // 双指抬起一指后，剩余手指无缝接管单指操作
+      // 双指抬起一指后，剩余手指无缝接管单指平移
       const [p] = [...this.pointers.values()];
       this.lastX = p.x; this.lastY = p.y;
-      this.dragging = true; this.panning = false;
+      this.panning = p.type === 'touch' ? this.touchPanEnabled : false;
+      this.dragging = false;
       this.pinchDist = 0;
       return;
     }
@@ -136,18 +207,41 @@ export class CameraRig {
   };
 
   private onKey = (e: KeyboardEvent) => {
+    const tag = (e.target as HTMLElement)?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
     this.keys.add(e.key.toLowerCase());
-    const panSpeed = this.goalSph.radius * 0.012;
-    _right.setFromMatrixColumn(this.camera.matrix, 0); _right.y = 0; _right.normalize();
-    _fwd.crossVectors(_up, _right).normalize();
-    const k = e.key.toLowerCase();
-    if (['w','arrowup'].includes(k)) this.goalTarget.addScaledVector(_fwd, panSpeed);
-    if (['s','arrowdown'].includes(k)) this.goalTarget.addScaledVector(_fwd, -panSpeed);
-    if (['a','arrowleft'].includes(k)) this.goalTarget.addScaledVector(_right, -panSpeed);
-    if (['d','arrowright'].includes(k)) this.goalTarget.addScaledVector(_right, panSpeed);
-    this.clampTarget();
   };
   private onKeyUp = (e: KeyboardEvent) => { this.keys.delete(e.key.toLowerCase()); };
+
+  /** WASD/方向键按住持续平移 + Q/E 旋转 + 可选边缘滚动（dt 为真实帧时长，暂停时也能动） */
+  private updateKeys(dt: number) {
+    if (dt <= 0) return;
+    let mx = 0, mz = 0;
+    if (this.keys.has('w') || this.keys.has('arrowup')) mz += 1;
+    if (this.keys.has('s') || this.keys.has('arrowdown')) mz -= 1;
+    if (this.keys.has('a') || this.keys.has('arrowleft')) mx -= 1;
+    if (this.keys.has('d') || this.keys.has('arrowright')) mx += 1;
+    if (this.keys.has('q')) { this.goalSph.theta += dt * 1.5; }
+    if (this.keys.has('e')) { this.goalSph.theta -= dt * 1.5; }
+
+    if (this.edgeScrollEnabled && this.mouseOnCanvas && this.pointers.size === 0) {
+      const m = 14;
+      if (this.mouseX >= 0 && this.mouseX < m) mx -= 1;
+      if (this.mouseX > window.innerWidth - m) mx += 1;
+      if (this.mouseY >= 0 && this.mouseY < m) mz += 1;
+      if (this.mouseY > window.innerHeight - m) mz -= 1;
+    }
+    if (mx === 0 && mz === 0) return;
+    const len = Math.hypot(mx, mz) || 1;
+    const speed = this.goalSph.radius * 0.85 * dt / len; // 视距越大平移越快
+    _right.setFromMatrixColumn(this.camera.matrix, 0); _right.y = 0;
+    if (_right.lengthSq() < 1e-6) _right.set(1, 0, 0);
+    _right.normalize();
+    _fwd.crossVectors(_up, _right).normalize();
+    this.goalTarget.addScaledVector(_right, mx * speed);
+    this.goalTarget.addScaledVector(_fwd, mz * speed);
+    this.clampTarget();
+  }
 
   private clampTarget() {
     this.goalTarget.x = THREE.MathUtils.clamp(this.goalTarget.x, -this.bound, this.bound);
@@ -175,11 +269,13 @@ export class CameraRig {
   focus(x: number, z: number, radius = 55) {
     this.goalTarget.set(x, this.heightAt(x, z), z);
     this.goalSph.radius = radius;
+    this.clampTarget();
   }
 
   shake(amt = 1) { this.shakeT = 0.35; this.shakeAmt = Math.max(this.shakeAmt, amt); }
 
   update(dt: number) {
+    this.updateKeys(Math.min(dt, 0.1));
     // 交互期间即时跟随，预设切换时平滑过渡
     const k = this.interacting ? 1 : 1 - Math.exp(-Math.min(dt, 0.1) * 12);
     this.sph.radius += (this.goalSph.radius - this.sph.radius) * k;
@@ -214,5 +310,7 @@ export class CameraRig {
     this.dom.removeEventListener('wheel', this.onWheel);
     window.removeEventListener('keydown', this.onKey);
     window.removeEventListener('keyup', this.onKeyUp);
+    window.removeEventListener('mousemove', this.onMouseTrack);
+    window.removeEventListener('blur', this.onBlur);
   }
 }

@@ -125,42 +125,75 @@ export class CommandSystem {
     this.placingFocus = false;
   }
 
-  // 向全军下达战略指令（节流，每 3 秒重新评估）
-  issueOrders(dt: number, now: number, units: Unit[], enemyHq: Unit | null, ownHalfSign: number) {
-    if (now - this.lastOrder < 2.5) {
+  // 学说常驻推进令：由 Game 每帧调用，内部节流刷新。
+  // 关键修复：此前本方法从未被调用，学说切换只影响战术阶段门槛，
+  // 部队并不真正推进；现在学说直接下达带梯次纵深的推进/固守目标，
+  // 并以 manualUntil 保护，避免被战术阵型布局立刻覆盖回去。
+  // 玩家手动令（move/attackMove/hold/retreat/focus 且未过期）与当前选中
+  // 单位不被周期刷新覆盖；force=true（刚切换学说）时全军立即执行。
+  issueOrders(dt: number, now: number, units: Unit[], enemyHq: Unit | null, ownHalfSign: number, force = false) {
+    void dt;
+    if (!force && now - this.lastOrder < 8) {
       this.animateFocus(now);
-      return;
+      return 0;
     }
     this.lastOrder = now;
+    const sign = ownHalfSign >= 0 ? 1 : -1;
+    const half = this.fieldHalf - 14;
+    const army = units
+      .filter(u => u.alive() && u.def.id !== 'hq' && u.def.speed > 0)
+      .sort((a, b) => a.id - b.id);
     let ordered = 0;
-    for (const u of units) {
-      if (!u.alive() || u.def.id === 'hq' || u.def.speed <= 0) continue;
-      if (u.isSelected()) continue;  // 玩家手动操控的单位不被战略指令覆盖
+    army.forEach((u, i) => {
+      const playerOrder = u.orderKind !== 'none' && u.orderKind !== 'doctrine' && now < u.manualUntil;
+      if (!force && (playerOrder || u.isSelected())) return;
+      // 梯次纵深：射程越长站位越靠后（炮兵/导弹在纵深，步兵装甲在前沿）
+      const depth = u.def.air ? 30
+        : u.def.range >= 200 ? 120
+        : u.def.range >= 130 ? 62
+        : u.def.range >= 100 ? 34
+        : u.def.category === 'support' ? 48 : 8;
+      // 横向展开：保留部署横向意图 + 按序号散开，避免全军挤向一点
+      const spreadX = THREE.MathUtils.clamp(u.position.x * 0.55 + ((i % 9) - 4) * 17, -half, half);
       let goal: THREE.Vector3 | null = null;
+      let assault = false;
+      let siege: Unit | null = null;
+
       if (this.doctrine === 'defend') {
-        // 固守：退回己方半场，沿战线驻防
-        const homeZ = ownHalfSign * (this.fieldHalf * 0.55);
-        goal = new THREE.Vector3(u.position.x * 0.75, 0, homeZ + Math.sin(u.id)*18);
+        // 固守：回撤到己方前沿线，按射程分梯次驻防
+        const lineZ = sign * (104 + depth * 0.55);
+        goal = new THREE.Vector3(spreadX, 0, THREE.MathUtils.clamp(lineZ, -half, half));
       } else if (this.doctrine === 'breakthrough' && this.focus) {
-        // 重点突破：向指定区域突击（带散开偏移）
-        const a = u.id * 2.4;
+        // 重点突破：向标定区域收拢突击，纵深兵种停在区域后方开火
+        const a = (i * 2.399) % (Math.PI * 2);
+        const r = this.focus.radius * (0.35 + (i % 4) * 0.16) + depth * 0.45;
         goal = new THREE.Vector3(
-          this.focus.x + Math.cos(a) * this.focus.radius * 0.55,
-          0,
-          this.focus.z + Math.sin(a) * this.focus.radius * 0.55
-        );
+          THREE.MathUtils.clamp(this.focus.x + Math.cos(a) * r, -half, half), 0,
+          THREE.MathUtils.clamp(this.focus.z + sign * Math.abs(Math.sin(a)) * r * 0.7, -half, half));
+        assault = depth <= 34;
+        siege = enemyHq;
       } else if (enemyHq) {
-        // 全线进攻：向敌方 HQ 推进；攻坚阶段突入争夺圈
-        const a = u.id * 1.7;
-        const hpK = enemyHq.hp / enemyHq.maxHp;
-        const ring = hpK <= 0.46 ? 12 : 30; // 防线被突破后收拢突入
-        goal = new THREE.Vector3(enemyHq.position.x + Math.cos(a)*ring, 0, enemyHq.position.z + Math.sin(a)*ring);
+        // 全线进攻：攻击移动向敌 HQ。防线未破时停在各自射程梯次上开火推进，
+        // 防线突破（HQ 完整度降到攻坚阈值附近）后地面近战单位突入争夺圈占领。
+        const breached = enemyHq.hp / enemyHq.maxHp <= 0.46;
+        const standoff = breached && depth <= 34 && !u.def.air
+          ? 13 + (i % 5) * 3
+          : Math.max(26, Math.min(150, u.def.range * 0.72)) + (i % 3) * 6;
+        goal = new THREE.Vector3(
+          spreadX, 0,
+          THREE.MathUtils.clamp(enemyHq.position.z + sign * standoff, -half, half));
+        assault = true; // 攻击移动：边打边推进，不被射程内目标钉在原地
+        siege = enemyHq;
       }
-      if (goal) {
-        u.moveGoal = goal;
-        ordered++;
-      }
-    }
+      if (!goal) return;
+      u.moveGoal = goal;
+      u.assaultMode = assault;
+      u.siegeTarget = siege;
+      u.orderKind = 'doctrine';
+      u.manualUntil = now + 10; // 覆盖战术布局，8 秒后由本方法刷新
+      if (u.state !== 'attacking') u.state = 'moving';
+      ordered++;
+    });
     this.animateFocus(now);
     return ordered;
   }
