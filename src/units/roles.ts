@@ -8,30 +8,31 @@ export interface RoleMeta {
   good: string;      // 擅长
   bad: string;       // 弱点
   hue: string;       // 职能色标
+  synergy?: string;  // 协同/机制提示（压制、侦察指示、步坦协同等）
 }
 
 const M: Record<string, RoleMeta> = {
-  rifle: { role: '前线步兵', where: '前沿战壕（最前）', good: '压制敌方步兵', bad: '无法对抗装甲', hue: '#8fd16a' },
-  smg: { role: '突击步兵', where: '前沿战壕', good: '近距离清剿步兵', bad: '射程短、易被压制', hue: '#8fd16a' },
+  rifle: { role: '前线步兵', where: '前沿战壕（最前）', good: '压制敌方步兵、占领要点', bad: '密集火力下易被压制溃退', hue: '#8fa876', synergy: '靠坦克 30m 内步坦协同：抗压制+士气；战壕减压' },
+  smg: { role: '突击步兵', where: '前沿战壕', good: '近距离清剿、火力压制', bad: '射程短、易被压制', hue: '#8fa876', synergy: '高射速是压制来源；突击前先炮火准备' },
   at: { role: '反装甲', where: '战壕内侧', good: '猎杀坦克与工事', bad: '几乎打不到步兵', hue: '#ff9a5c' },
-  sniper: { role: '精确射手', where: '壕后侧', good: '狙杀炮兵/导弹/电子战', bad: '射速慢、怕装甲', hue: '#c9a0ff' },
+  sniper: { role: '精确射手/观测员', where: '壕后侧', good: '狙杀软目标+指示炮兵', bad: '射速慢、怕装甲', hue: '#a894c0', synergy: '观测范围内的敌军被指示给远程火力' },
   aa_inf: { role: '伴随防空', where: '阵地内', good: '拦截直升机与战机', bad: '对地无力', hue: '#6fd0ff' },
-  engineer: { role: '工程抢修', where: '跟随受损友军', good: '维修装甲与车辆', bad: '几乎没有战斗力', hue: '#ffd24a' },
+  engineer: { role: '工程抢修', where: '跟随受损友军', good: '维修、占领权重最高', bad: '几乎没有战斗力', hue: '#c9b06a', synergy: '24m 内友军压制恢复更快、士气提升' },
   apc: { role: '步战车', where: '步兵后方', good: '伴随步兵提供机炮火力', bad: '装甲薄弱', hue: '#9fb4c9' },
   tank_light: { role: '侦察装甲', where: '前出侧翼', good: '猎杀落单与炮兵', bad: '打不过主战坦克', hue: '#9fb4c9' },
-  tank_mbt: { role: '主战装甲', where: '步兵后方 + 左右翼', good: '装甲决战、摧毁工事', bad: '怕反坦克兵与空袭', hue: '#9fb4c9' },
+  tank_mbt: { role: '主战装甲', where: '步兵后方 + 左右翼', good: '装甲决战、摧毁工事', bad: '怕反坦克兵与空袭', hue: '#93a5b4', synergy: '与步兵 30m 内互相掩护（步坦协同）' },
   tank_heavy: { role: '重型装甲', where: '纵深核心', good: '正面碾压', bad: '机动慢、怕侧击', hue: '#9fb4c9' },
-  artillery: { role: '远程炮兵', where: '大后方', good: '曲射覆盖敌方集群', bad: '近战无力、需保护', hue: '#ff7a6a' },
-  mlrs: { role: '火箭炮', where: '大后方', good: '大面积压制', bad: '装填慢', hue: '#ff7a6a' },
-  missile_launcher: { role: '战术导弹', where: '大后方', good: '自主锁定高价值目标', bad: '射速极慢', hue: '#ff7a6a' },
-  aa_vehicle: { role: '防空战车', where: '装甲集群旁', good: '区域防空', bad: '对地薄弱', hue: '#6fd0ff' },
+  artillery: { role: '远程炮兵', where: '大后方', good: '曲射覆盖、压制集群', bad: '无侦察指示时视野外精度大降', hue: '#c47a68', synergy: '需无人机/雷达/狙击指示目标才打得准' },
+  mlrs: { role: '火箭炮', where: '大后方', good: '大面积压制与士气打击', bad: '装填慢、无指示精度差', hue: '#c47a68', synergy: '炮火准备阶段主力；配合侦察指示' },
+  missile_launcher: { role: '战术导弹', where: '大后方', good: '打击高价值目标', bad: '射速极慢、无指示精度差', hue: '#c47a68', synergy: '侦察指示后射程与精度提升' },
+  aa_vehicle: { role: '防空战车', where: '装甲集群旁', good: '区域防空掩护圈', bad: '对地薄弱', hue: '#7fa8b8', synergy: '掩护圈内友军抗压制，空中单位受益最大' },
   ew_vehicle: { role: '电子战', where: '中后方', good: 'EMP 瘫痪敌方', bad: '无直接火力', hue: '#b48cff' },
   heli: { role: '武装直升机', where: '低空突击', good: '猎杀装甲与炮兵', bad: '怕防空火力', hue: '#ffd24a' },
   fighter: { role: '制空战机', where: '高空', good: '夺取制空、拦截', bad: '对地有限', hue: '#ffd24a' },
   bomber: { role: '战略轰炸', where: '高空', good: '摧毁工事与集群', bad: '极怕防空', hue: '#ffd24a' },
-  drone: { role: '侦察无人机', where: '前沿上空', good: '提供视野', bad: '无火力', hue: '#ffd24a' },
+  drone: { role: '侦察无人机', where: '前沿上空', good: '指示目标给炮兵/导弹', bad: '无火力、怕防空', hue: '#c9b06a', synergy: '观测圈内敌军被指示：远程火力精度+射程提升' },
   bunker: { role: '永备工事', where: '固定阵地', good: '据守要地', bad: '不能移动', hue: '#b9d14e' },
-  radar: { role: '雷达站', where: '后方', good: '反隐形探测', bad: '无火力', hue: '#b9d14e' },
+  radar: { role: '雷达站', where: '后方', good: '反隐形+目标指示', bad: '无火力', hue: '#a8b878', synergy: '持续指示圈内敌军，支撑远程火力' },
   hq: { role: '司令部', where: '后方核心', good: '被占领即战败', bad: '—', hue: '#b9d14e' },
 };
 

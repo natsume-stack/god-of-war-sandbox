@@ -3,7 +3,7 @@
 //   PC：左键点选/拖框选（相机不接管），右键点地移动指令、右键拖动平移，
 //       Alt+左键拖动 / 中键拖动旋转，滚轮缩放，WASD/方向键按住持续平移，
 //       Q/E 旋转，可选边缘滚动。
-//   移动端：单指拖动平移地图，点按选单位/部署/下令；双指捏合缩放、
+//   移动端：单指拖动平移地图（手指往哪滑、视角往哪走），点按选单位/部署/下令；双指捏合缩放、
 //       双指扭转旋转、双指拖动平移；框选模式开启时单指拖动改为拉框。
 import * as THREE from 'three';
 
@@ -138,7 +138,10 @@ export class CameraRig {
     if (_right.lengthSq() < 1e-6) _right.set(1, 0, 0);
     _right.normalize();
     _fwd.crossVectors(_up, _right).normalize();
-    this.goalTarget.addScaledVector(_right, -dx * scale);
+    // 方向约定（单指/双指/右键统一）：手指往哪拖，视角往哪走。
+    // _right=屏幕右，_fwd=屏幕上方的地面方向；屏幕 dy 向下为正，
+    // 故右拖 dx>0 视角右移（+_right），下拖 dy>0 视角向屏幕下方走（-_fwd）。
+    this.goalTarget.addScaledVector(_right, dx * scale);
     this.goalTarget.addScaledVector(_fwd, -dy * scale);
     this.clampTarget();
     this.target.copy(this.goalTarget);

@@ -43,8 +43,11 @@ export class AudioEngine {
     return true;
   }
 
+  private freqScale = 1;   // 距离低通系数：越远高频被空气吸收越多
+  private delaySec = 0;    // 声速传播延迟（大口径远炮先见闪光后闻声）
   private burst(dur: number, freq: number, gain: number, type: BiquadFilterType = 'lowpass', sweepTo = 0, attack = 0.002) {
-    const ctx = this.ctx!, t = ctx.currentTime;
+    const ctx = this.ctx!, t = ctx.currentTime + this.delaySec;
+    freq *= this.freqScale; if (sweepTo > 0) sweepTo *= this.freqScale;
     const src = ctx.createBufferSource();
     src.buffer = this.noise!;
     src.loop = true;
@@ -60,10 +63,10 @@ export class AudioEngine {
   }
 
   // 延迟层：碎片/回声尾巴（setTimeout 级联，避免同帧堆叠破音）
-  private later(ms: number, fn: () => void) { setTimeout(fn, ms); }
+  private later(ms: number, fn: () => void) { const d = this.delaySec * 1000; setTimeout(fn, ms + d); }
 
   private tone(dur: number, f0: number, f1: number, gain: number, type: OscillatorType = 'sine') {
-    const ctx = this.ctx!, t = ctx.currentTime;
+    const ctx = this.ctx!, t = ctx.currentTime + this.delaySec;
     const o = ctx.createOscillator();
     o.type = type;
     o.frequency.setValueAtTime(f0, t);
@@ -79,12 +82,18 @@ export class AudioEngine {
   // dist：声源到相机的距离（米），用于衰减
   play(kind: SfxKind, dist = 0) {
     if (!this.ctx || !this.enabled || this.ctx.state !== 'running') return;
-    const att = kind === 'ui' || kind === 'capture' ? 1 : Math.max(0, 1 - dist / 620);
-    if (att < 0.03) return;
+    const att = kind === 'ui' || kind === 'capture' ? 1 : Math.pow(Math.max(0, 1 - dist / 680), 1.25);
+    if (att < 0.025) return;
+    // 距离感：远处只剩低频闷响；大口径按声速延迟到达（上限 0.85s 防脱节）
+    this.freqScale = kind === 'ui' || kind === 'capture' ? 1
+      : Math.max(0.16, 1 - dist / 520);
+    this.delaySec = (kind === 'cannon' || kind === 'artillery' || kind === 'explosion')
+      ? Math.min(0.85, dist / 343) : Math.min(0.3, dist / 343);
+    const near = this.freqScale; // 近炮脆响层权重，远处自动消失
     switch (kind) {
       case 'rifle':
         if (!this.ok('rifle', 70)) return;
-        this.burst(0.05, 3200, 0.2 * att, 'bandpass');           // 枪口爆震瞬态
+        this.burst(0.05, 3200, 0.2 * att * near, 'bandpass');           // 枪口爆震瞬态
         this.burst(0.11, 900, 0.13 * att, 'lowpass', 320);       // 低频枪身共鸣
         break;
       case 'mg':
@@ -95,21 +104,21 @@ export class AudioEngine {
         break;
       case 'cannon':
         if (!this.ok('cannon', 130)) return;
-        this.burst(0.09, 2600, 0.42 * att, 'highpass');          // 炮口冲击波脆响
+        this.burst(0.09, 2600, 0.42 * att * near, 'highpass');          // 炮口冲击波脆响
         this.tone(0.42, 118, 34, 0.85 * att);                    // 低频轰鸣
         this.burst(0.38, 850, 0.55 * att, 'lowpass', 150);
         this.later(90, () => this.burst(0.3, 420, 0.2 * att, 'lowpass', 110)); // 扬尘/回声尾
         break;
       case 'artillery':
         if (!this.ok('artillery', 200)) return;
-        this.burst(0.1, 1900, 0.4 * att, 'highpass');
+        this.burst(0.1, 1900, 0.4 * att * near, 'highpass');
         this.tone(0.7, 92, 27, 0.95 * att);
         this.burst(0.65, 560, 0.62 * att, 'lowpass', 95);
         this.later(140, () => this.burst(0.5, 320, 0.26 * att, 'lowpass', 80));
         break;
       case 'explosion':
         if (!this.ok('explosion', 150)) return;
-        this.burst(0.08, 3000, 0.5 * att, 'highpass');           // 爆轰瞬态
+        this.burst(0.08, 3000, 0.5 * att * near, 'highpass');           // 爆轰瞬态
         this.tone(1.05, 78, 21, 1.05 * att);                     // 地面传导低频
         this.burst(1.0, 680, 0.9 * att, 'lowpass', 75, 0.004);   // 火球轰鸣
         // 碎片散落尾巴：随机小爆点

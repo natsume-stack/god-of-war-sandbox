@@ -77,6 +77,16 @@ export class Unit {
   private selecting = false;
   private ring: THREE.Mesh;
   private lastPos = new THREE.Vector3();
+  // 毁伤/扬尘发射节流（Combat 驱动）
+  burnTick = Math.random() * 0.4;
+  dustTick = Math.random() * 0.2;
+  speedNow = 0;                 // 实测移动速度（轮转/扬尘/倾斜用）
+  private hullPitch = 0;
+  private hullRoll = 0;
+  private kickT = 0;            // 开火车体后坐震动
+  private proneK = 0;           // 步兵卧倒程度 0~1
+  private prevHeading = 0;
+  private gunBaseRotX = 0;
 
   constructor(opts: SpawnOpts) {
     this.id = opts.id ?? _uid++;
@@ -90,6 +100,7 @@ export class Unit {
     this.hp = opts.def.hp;
     this.deployDur = (opts.def.buildMs || 400) / 1000;
     this.bobBase = opts.def.air ? 0 : 0;
+    this.gunBaseRotX = this.parts.recoil?.rotation.x ?? 0;
 
     const gy = opts.def.air ? 0 : opts.groundHeight(opts.x, opts.z);
     this.group.position.set(opts.x, (opts.y ?? gy) + (opts.def.air ? 16 : 0), opts.z);
@@ -102,13 +113,13 @@ export class Unit {
     this.healthGroup = new THREE.Group();
     this.healthGroup.position.y = this.modelHeight() + 0.6;
     this.healthBg = new THREE.Mesh(
-      new THREE.PlaneGeometry(2.2, 0.26),
-      new THREE.MeshBasicMaterial({ color: 0x101614, transparent: true, opacity: 0.85, depthTest: false })
+      new THREE.PlaneGeometry(2.3, 0.13),
+      new THREE.MeshBasicMaterial({ color: 0x101614, transparent: true, opacity: 0.62, depthTest: false })
     );
     this.healthBg.renderOrder = 20;
-    const fillW = 2.1;
+    const fillW = 2.2;
     this.healthFill = new THREE.Mesh(
-      new THREE.PlaneGeometry(fillW, 0.18),
+      new THREE.PlaneGeometry(fillW, 0.07),
       new THREE.MeshBasicMaterial({ color: TEAM_COLOR[opts.team], depthTest: false })
     );
     this.healthFill.position.z = 0.01;
@@ -122,13 +133,13 @@ export class Unit {
     // 图标精灵（卡片实体图标一致）
     this.iconSprite = makeIconSprite(opts.def.icon);
     this.iconSprite.position.set(-1.5, this.modelHeight() + 0.6, 0);
-    this.iconSprite.scale.setScalar(0.78);
+    this.iconSprite.scale.setScalar(0.5);
     this.group.add(this.iconSprite);
 
     // 选中光环
     this.ring = new THREE.Mesh(
-      new THREE.RingGeometry(2.3, 2.6, 32),
-      new THREE.MeshBasicMaterial({ color: 0x9fd8e8, transparent: true, opacity: 0.75, side: THREE.DoubleSide, depthWrite: false })
+      new THREE.RingGeometry(2.52, 2.62, 48),
+      new THREE.MeshBasicMaterial({ color: 0xcfe4da, transparent: true, opacity: 0.55, side: THREE.DoubleSide, depthWrite: false })
     );
     this.ring.rotation.x = -Math.PI / 2;
     this.ring.position.y = 0.05;
@@ -214,8 +225,31 @@ export class Unit {
     let diff = desired - this.group.rotation.y;
     while (diff > Math.PI) diff -= Math.PI * 2;
     while (diff < -Math.PI) diff += Math.PI * 2;
-    const turnRate = this.def.air ? 3.5 : 5;
+    const turnRate = this.def.air ? 2.6 : this.def.category === 'vehicle' ? 1.5 : 4.2;
     this.group.rotation.y += THREE.MathUtils.clamp(diff, -turnRate * dt, turnRate * dt);
+  }
+
+  // 炮塔平滑瞄准 + 炮管俯仰（车体转向由 faceTowards 慢速跟随，炮塔先到位开火）
+  aimAt(point: THREE.Vector3, dt: number) {
+    if (!this.parts.turret) return;
+    const dx = point.x - this.group.position.x;
+    const dz = point.z - this.group.position.z;
+    const dist = Math.hypot(dx, dz);
+    if (dist < 0.5) return;
+    let desired = Math.atan2(dx, dz) - this.group.rotation.y;
+    while (desired > Math.PI) desired -= Math.PI * 2;
+    while (desired < -Math.PI) desired += Math.PI * 2;
+    let diff = desired - this.parts.turret.rotation.y;
+    while (diff > Math.PI) diff -= Math.PI * 2;
+    while (diff < -Math.PI) diff += Math.PI * 2;
+    const rate = this.def.id.startsWith('tank') ? 1.15 : 2.0;
+    this.parts.turret.rotation.y += THREE.MathUtils.clamp(diff, -rate * dt, rate * dt);
+    if (this.parts.recoil) {
+      const dy = (point.y + 1.2) - (this.group.position.y + this.modelHeight() * 0.75 * this.def.scale);
+      const elev = THREE.MathUtils.clamp(Math.atan2(dy, dist), -0.09, 0.34);
+      const targetRot = this.gunBaseRotX - elev * (this.def.id === 'artillery' ? 0.35 : 1);
+      this.parts.recoil.rotation.x += (targetRot - this.parts.recoil.rotation.x) * Math.min(1, dt * 5);
+    }
   }
 
   update(dt: number, now: number, camQuat: THREE.Quaternion): void {
@@ -246,7 +280,7 @@ export class Unit {
       this.healthBg.scale.set(1.12, 1.4, 1);
     } else {
       (this.healthFill.material as THREE.MeshBasicMaterial).color.setHex(
-        hpK > 0.5 ? TEAM_COLOR[this.team] : hpK > 0.25 ? 0xe0a83c : 0xd6453f
+        hpK > 0.5 ? (this.team === 'blue' ? 0x7fa8c8 : 0xc87a6e) : hpK > 0.25 ? 0xc99a4a : 0xb84a3e
       );
       this.healthBg.scale.set(1, 1, 1);
     }
@@ -254,11 +288,28 @@ export class Unit {
     this.iconSprite.visible = this.selecting || hpK < 0.999;
 
     if (this.state === 'dead') {
-      // 倒下动画
-      const k = Math.min(1, (now - this.deadAt) / 1.2);
-      this.group.rotation.z = k * (this.team === 'blue' ? 1.3 : -1.3);
-      this.group.position.y -= dt * 0.4;
+      const k = Math.min(1, (now - this.deadAt) / 1.4);
+      const ease = 1 - Math.pow(1 - k, 2);
+      this.healthGroup.visible = false;
+      this.iconSprite.visible = false;
       this.ring.visible = false;
+      if (this.def.category === 'infantry' || this.def.id === 'engineer') {
+        // 步兵倒地
+        this.group.rotation.x = -ease * 1.45;
+        this.group.position.y = this.groundH(this.group.position.x, this.group.position.z) + 0.25 * ease;
+      } else if (this.def.air) {
+        // 坠毁：旋转下坠砸地
+        this.group.rotation.z += dt * 2.4 * (1 - ease);
+        this.group.rotation.x = ease * 0.5;
+        const gy = this.groundH(this.group.position.x, this.group.position.z) + 0.6;
+        this.group.position.y = Math.max(gy, this.group.position.y - dt * 13);
+      } else {
+        // 车辆/建筑残骸：沉降倾斜、炮塔垂落，不再整车翻倒
+        this.group.rotation.z = ease * 0.07 * (this.team === 'blue' ? 1 : -1);
+        this.group.rotation.x = ease * 0.045;
+        if (this.parts.turret) this.parts.turret.rotation.y += dt * 0.12 * (1 - ease);
+        if (this.parts.recoil) this.parts.recoil.rotation.x = ease * 0.16;
+      }
       return;
     }
 
@@ -270,21 +321,24 @@ export class Unit {
       this.muzzleFlash.scale.setScalar(s);
     }
 
-    // 炮管后坐动画
+    // 炮管后坐 + 车体震动（大口径更明显）
     if (this.recoilT > 0) {
       this.recoilT = Math.max(0, this.recoilT - dt);
-      const k = this.recoilT / 0.22;
-      if (this.parts.recoil) this.parts.recoil.position.z = this.parts.mainGunBaseZ - Math.sin(k * Math.PI) * 0.55;
+      const k = this.recoilT / 0.3;
+      const amp = this.def.category === 'vehicle' ? 0.62 : 0.3;
+      if (this.parts.recoil) this.parts.recoil.position.z = (this.parts.mainGunBaseZ ?? 0) - Math.sin(k * Math.PI) * amp;
     } else if (this.parts.recoil) {
-      this.parts.recoil.position.z = this.parts.mainGunBaseZ;
+      this.parts.recoil.position.z = this.parts.mainGunBaseZ ?? 0;
     }
+    this.kickT = Math.max(0, this.kickT - dt);
 
     // 动画：履带轮、旋翼、雷达、步兵走动
-    if (this.parts.rotor) this.parts.rotor.rotation.y += dt * 18;
-    if (this.parts.tailRotor) this.parts.tailRotor.rotation.x += dt * 24;
+    if (this.parts.rotor) this.parts.rotor.rotation.y += dt * 26;
+    if (this.parts.tailRotor) this.parts.tailRotor.rotation.x += dt * 34;
     if (this.parts.radar) this.parts.radar.rotation.y += dt * 0.8;
-    if (this.parts.wheelSpin && this.state === 'moving') {
-      this.parts.wheelSpin.forEach(w => (w.rotation.x -= dt * 4));
+    if (this.parts.wheelSpin && this.speedNow > 0.2) {
+      const w = dt * this.speedNow * 0.85;
+      this.parts.wheelSpin.forEach(wheel => (wheel.rotation.x -= w));
     }
 
     // 空军盘旋高度 + 轻微起伏
@@ -293,16 +347,57 @@ export class Unit {
       this.group.position.y += (targetY - this.group.position.y) * Math.min(1, dt * 2);
     }
 
-    // 步兵行进摆动
-    if (this.def.category === 'infantry' && this.state === 'moving') {
-      this.group.position.y += Math.sin(this.t * 12) * 0.002;
+    // 实测速度 + 车体姿态：地形坡度俯仰/侧倾、空中转弯倾斜、开火后坐
+    if (dt > 0) {
+      const vx = (this.group.position.x - this.lastPos.x) / dt;
+      const vz = (this.group.position.z - this.lastPos.z) / dt;
+      this.speedNow = Math.hypot(vx, vz);
     }
-
-    // 受击后仰：模型轻微后仰抖动（不影响位移）
-    if (this.hitT > 0) {
-      this.group.rotation.x = Math.sin(this.hitT * 50) * 0.03;
-    } else {
-      this.group.rotation.x *= 0.8;
+    const heading = this.group.rotation.y;
+    let turnRate = 0;
+    if (dt > 0) {
+      let dh = heading - this.prevHeading;
+      while (dh > Math.PI) dh -= Math.PI * 2;
+      while (dh < -Math.PI) dh += Math.PI * 2;
+      turnRate = dh / dt;
+    }
+    this.prevHeading = heading;
+    if (this.def.air) {
+      // 直升机/飞机：前飞低头、转弯压坡度
+      const pitchT = -Math.min(0.24, this.speedNow * 0.014);
+      const rollT = THREE.MathUtils.clamp(turnRate * 0.34, -0.5, 0.5);
+      this.hullPitch += (pitchT - this.hullPitch) * Math.min(1, dt * 3.2);
+      this.hullRoll += (rollT - this.hullRoll) * Math.min(1, dt * 3.2);
+    } else if (this.def.category === 'vehicle' || this.def.category === 'support') {
+      // 按地形坡度贴合车体（沿车头/侧向采样）
+      const fx = Math.sin(heading), fz = Math.cos(heading);
+      const rx = fz, rz = -fx;
+      const px = this.group.position.x, pz = this.group.position.z;
+      const ahead = this.groundH(px + fx * 3.4, pz + fz * 3.4);
+      const behind = this.groundH(px - fx * 3.4, pz - fz * 3.4);
+      const right = this.groundH(px + rx * 2.6, pz + rz * 2.6);
+      const left = this.groundH(px - rx * 2.6, pz - rz * 2.6);
+      const pitchT = THREE.MathUtils.clamp(Math.atan2(behind - ahead, 6.8), -0.3, 0.3);
+      const rollT = THREE.MathUtils.clamp(Math.atan2(right - left, 5.2), -0.26, 0.26);
+      const k = Math.min(1, dt * 4.5);
+      this.hullPitch += (pitchT - this.hullPitch) * k;
+      this.hullRoll += (rollT - this.hullRoll) * k;
+    }
+    const kick = this.kickT > 0 ? Math.sin((this.kickT / 0.3) * Math.PI) * (this.def.category === 'vehicle' ? 0.028 : 0.012) : 0;
+    const hitLean = this.hitT > 0 ? Math.sin(this.hitT * 50) * 0.02 : 0;
+    if (this.def.category !== 'infantry' && this.def.id !== 'engineer') {
+      this.group.rotation.x = this.hullPitch - kick + hitLean;
+      this.group.rotation.z = this.hullRoll;
+    }
+    // 步兵班组：移动时散开行进摆动，驻足交火时卧倒/低姿
+    if (this.parts.squad) {
+      const proneTarget = this.state === 'attacking' && this.speedNow < 0.6 ? 1 : 0;
+      this.proneK += (proneTarget - this.proneK) * Math.min(1, dt * 2.6);
+      const bob = this.state === 'moving' ? Math.abs(Math.sin(this.t * 7.5 + this.id)) * 0.09 : 0;
+      this.parts.squad.position.y = bob - this.proneK * 0.62;
+      this.parts.squad.rotation.x = -this.proneK * 0.42;
+      const spread = 1 + (this.state === 'moving' ? 0.16 : 0.05);
+      this.parts.squad.scale.set(spread, 1 - this.proneK * 0.34, spread);
     }
 
     // 选中环脉冲
@@ -316,9 +411,11 @@ export class Unit {
   }
 
   flashMuzzle() {
-    this.flashT = 0.09;
-    this.muzzleFlash.visible = true;
-    this.recoilT = 0.22;
+    // 炮口焰由 Effects 公告板+火光承担，旧球体闪光停用（去卡通）
+    this.flashT = 0;
+    this.muzzleFlash.visible = false;
+    this.recoilT = 0.3;
+    this.kickT = 0.3;
   }
 
   dispose(scene: THREE.Scene) {

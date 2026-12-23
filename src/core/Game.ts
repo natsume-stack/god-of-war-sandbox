@@ -185,6 +185,7 @@ export class Game {
       now: () => this.elapsed,
       damageMult: (team) => team === 'blue' ? this.command.damageMultiplier() : 1,
       armorBonus: (team) => team === 'blue' ? this.command.armorBonus() : 0,
+      tactical: this.tactical,
       onUnitKilled: (u, by) => this.onUnitKilled(u, by),
       onHqBreached: (team) => {
         // 通知攻坚系统（其自身按 hp 判定，这里仅触发提示；钳制由 Unit.minHpRatio 完成）
@@ -230,6 +231,9 @@ export class Game {
           const hq = this.units.find(u => u.def.id === 'hq' && u.team === 'red');
           return hq && hq.alive() ? { x: hq.position.x, z: hq.position.z } : null;
         },
+        getEnemyComposition: () => this.units
+          .filter(u => u.team === 'blue' && u.alive() && u.def.id !== 'hq')
+          .map(u => ({ id: u.def.id, category: u.def.category, air: u.def.air })),
         getEnemyUnits: () => this.units
           .filter(u => u.team === 'blue' && u.alive() && u.def.id !== 'hq' && !u.def.air)
           .map(u => ({ x: u.position.x, z: u.position.z })),

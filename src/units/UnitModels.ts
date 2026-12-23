@@ -46,6 +46,7 @@ interface Parts {
   tracks?: THREE.Object3D[];
   recoil?: THREE.Object3D;
   lights?: THREE.Mesh[];
+  squad?: THREE.Group;   // 步兵班组根节点（卧倒/散开动画）
 }
 
 // 圆角盒
@@ -132,12 +133,12 @@ function buildTank(def: UnitDef, team: Team, p: Parts): THREE.Group {
   const rust = material('rust', 0x8a7355, 0.35);
 
   // 车体：多段圆角结构，模拟真实焊接外形
-  g.add(rbox(3.5, 0.95, 5.4, camo, 0, 1.35, 0, 2, 0.07));
+  g.add(rbox(3.9, 0.88, 5.7, camo, 0, 1.28, 0, 2, 0.07)); // 低矮宽大车体
   g.add(rbox(3.3, 0.55, 1.7, camo, 0, 1.72, 2.1, 2, 0.08)); // 首上装甲
   g.add(rbox(2.9, 0.4, 0.9, dark, 0, 1.2, 2.85, 2, 0.05)); // 前下
   // 侧裙板
   for (const s of [-1,1]) {
-    const skirt = rbox(0.14, 0.85, 5.2, camo, s*2.42, 1.25, 0, 2, 0.06);
+    const skirt = rbox(0.14, 1.0, 5.5, camo, s*2.5, 1.12, 0, 2, 0.06); // 履带裙板遮住上半履带
     g.add(skirt);
     // 侧裙挂胶块
     for (let i=-2;i<=2;i++) g.add(box(0.18, 0.55, 0.6, dark, s*2.5, 1.2, i*1.1));
@@ -160,11 +161,11 @@ function buildTank(def: UnitDef, team: Team, p: Parts): THREE.Group {
   g.add(rbox(2.4, 0.5, 0.5, rust, 0, 1.7, -2.9, 2, 0.1));
   g.add(cyl(0.35, 0.35, 0.15, 12, dark, -0.9, 2.05, -2.85)); // 油桶
   // 履带
-  addRealTracks(g, 2.0, 5.8, 0.8, p);
+  addRealTracks(g, 2.08, 6.0, 0.78, p);
 
   // 炮塔
-  const turret = new THREE.Group(); turret.position.y = 2.0;
-  turret.add(rbox(2.7, 0.95, 3.0, camo, 0, 0.48, -0.1, 3, 0.12));
+  const turret = new THREE.Group(); turret.position.y = 1.86; turret.position.z = -0.15;
+  turret.add(rbox(2.85, 0.82, 3.25, camo, 0, 0.42, -0.1, 3, 0.12));
   // 炮塔顶盖与 commanders cupola
   const cupola = cyl(0.5, 0.55, 0.42, 12, dark, 0.55, 1.08, -0.45); turret.add(cupola);
   turret.add(cyl(0.42, 0.42, 0.08, 12, flat(0x223038, 0.25, 0.6), 0.55, 1.32, -0.45)); // 舱盖玻璃
@@ -179,11 +180,11 @@ function buildTank(def: UnitDef, team: Team, p: Parts): THREE.Group {
   // 主炮（带炮盾、热护套、炮口制退器）
   const gun = new THREE.Group(); gun.position.set(0, 0.62, 1.2);
   gun.add(zcyl(0.52, 0.58, 0.28, 14, dark, 0, 0, 0.12)); // 炮盾
-  gun.add(zcyl(0.15, 0.19, 3.9, 14, material('metal', 0x525754, 0.65), 0, 0, 2.05));
+  gun.add(zcyl(0.14, 0.185, 4.7, 14, material('metal', 0x525754, 0.65), 0, 0, 2.45)); // 长身管比例
   gun.add(zcyl(0.19, 0.19, 1.0, 14, flat(0x3a3e3b, 0.6, 0.4), 0, 0, 1.35)); // 热护套
   // 炮口制退器（开槽）
-  const muzzle = zcyl(0.23, 0.23, 0.6, 14, dark, 0, 0, 4.05); gun.add(muzzle);
-  for (const s of [-1,1]) gun.add(box(0.07, 0.28, 0.5, flat(0x2a2d2b, 0.8, 0.2), s*0.22, 0, 4.05));
+  const muzzle = zcyl(0.23, 0.23, 0.6, 14, dark, 0, 0, 4.85); gun.add(muzzle);
+  for (const s of [-1,1]) gun.add(box(0.07, 0.28, 0.5, flat(0x2a2d2b, 0.8, 0.2), s*0.22, 0, 4.85));
   p.mainGun = gun; p.recoil = gun;
   turret.add(gun);
   // 同轴机枪
@@ -205,7 +206,7 @@ function buildTank(def: UnitDef, team: Team, p: Parts): THREE.Group {
   // 队伍识别旗/标
   turret.add(box(0.55, 0.06, 0.3, flat(a, 0.5, 0.1, a), 0, 1.02, -1.2));
   // 车头灯
-  const lightMat = new THREE.MeshStandardMaterial({ color: 0xfff4d0, emissive: 0xffeeb0, emissiveIntensity: 0.5 });
+  const lightMat = new THREE.MeshStandardMaterial({ color: 0xfff4d0, emissive: 0xffeeb0, emissiveIntensity: 1.7 });
   p.lights = [];
   for (const s of [-1,1]) {
     const l = sph(0.12, lightMat, s*1.1, 1.75, 2.85, 10, 8);
@@ -253,13 +254,13 @@ function buildAPC(team: Team, p: Parts): THREE.Group {
   turret.add(box(0.4, 0.08, 0.4, flat(a,0.5,0.1,a), 0, 0.65, 0.5));
   g.add(turret); p.turret = turret;
   // 车灯
-  const lm = new THREE.MeshStandardMaterial({ color:0xfff4d0, emissive:0xffeeb0, emissiveIntensity:0.5 });
+  const lm = new THREE.MeshStandardMaterial({ color:0xfff4d0, emissive:0xffeeb0, emissiveIntensity:1.7 });
   for (const s of [-1,1]) g.add(sph(0.1, lm, s*1.0, 1.75, 2.95, 10,8));
   return g;
 }
 
 // 步兵：人体结构（头/躯干/四肢/装备）
-function buildInfantry(def: UnitDef, team: Team, p: Parts): THREE.Group {
+function buildSoldier(def: UnitDef, team: Team, p: Parts): THREE.Group {
   const g = new THREE.Group();
   const a = accent(team);
   const uniform = material('fabric', def.id==='sniper'?0x55604f:def.id==='at'?0x71654c:0x6d7458, 0.03);
@@ -335,6 +336,27 @@ function buildInfantry(def: UnitDef, team: Team, p: Parts): THREE.Group {
   return g;
 }
 
+// 步兵班组：主射手 + 4 名散开的伴随士兵（简化同模），不再是孤零零一个人
+function buildInfantry(def: UnitDef, team: Team, p: Parts): THREE.Group {
+  const squad = new THREE.Group();
+  const main = buildSoldier(def, team, p);
+  squad.add(main);
+  const offsets: [number, number, number][] = [
+    [-1.7, -1.1, 0.35], [1.75, -0.9, -0.3], [-1.15, -2.5, 0.15], [1.25, -2.7, -0.12],
+  ];
+  for (const [ox, oz, ry] of offsets) {
+    const mate = buildSoldier(def, team, {});
+    mate.position.set(ox, 0, oz);
+    mate.rotation.y = ry;
+    mate.scale.setScalar(0.97);
+    squad.add(mate);
+  }
+  p.squad = squad;
+  const g = new THREE.Group();
+  g.add(squad);
+  return g;
+}
+
 // 火炮 / 火箭炮 / 防空 / 电磁战 / 导弹车
 function buildSupportVehicle(def: UnitDef, team: Team, p: Parts): THREE.Group {
   const g = new THREE.Group();
@@ -395,7 +417,7 @@ function buildSupportVehicle(def: UnitDef, team: Team, p: Parts): THREE.Group {
     const panel = rbox(2.5, 1.9, 0.2, flat(0x4a4558,0.5,0.4), 0, 1.5, 0, 2, 0.04);
     panel.rotation.x = -0.18; p.radar=panel;
     // 阵元网格
-    const emat = new THREE.MeshStandardMaterial({ color:a, emissive:a, emissiveIntensity:0.5, roughness:0.4 });
+    const emat = new THREE.MeshStandardMaterial({ color:a, emissive:a, emissiveIntensity:1.7, roughness:0.4 });
     for (let r=0;r<4;r++) for (let c=0;c<6;c++) {
       const e = box(0.3, 0.34, 0.03, emat, -0.95+c*0.38, -0.62+r*0.42, 0.12);
       panel.add(e);
@@ -427,7 +449,7 @@ function buildSupportVehicle(def: UnitDef, team: Team, p: Parts): THREE.Group {
   }
   g.add(turret); p.turret=turret;
   // 车灯
-  const lm = new THREE.MeshStandardMaterial({color:0xfff4d0,emissive:0xffeeb0,emissiveIntensity:0.5});
+  const lm = new THREE.MeshStandardMaterial({color:0xfff4d0,emissive:0xffeeb0,emissiveIntensity:1.7});
   for (const s of [-1,1]) g.add(sph(0.11,lm,s*1.1,1.5,2.4,10,8));
   return g;
 }
@@ -461,7 +483,7 @@ function buildAircraft(def: UnitDef, team: Team, p: Parts): THREE.Group {
     // 旋翼模糊盘：远看是转动的桨盘而非静止桨叶
     const blur = new THREE.Mesh(
       cacheGeo('rotorBlur', () => new THREE.CircleGeometry(3.85, 40)),
-      new THREE.MeshBasicMaterial({ color: 0x2c2f2e, transparent: true, opacity: 0.16, side: THREE.DoubleSide, depthWrite: false })
+      new THREE.MeshBasicMaterial({ color: 0x2c2f2e, transparent: true, opacity: 0.24, side: THREE.DoubleSide, depthWrite: false })
     );
     blur.rotation.x = -Math.PI / 2; blur.position.y = 1.27; g.add(blur);
     g.add(rotor); p.rotor=rotor;
@@ -498,20 +520,7 @@ function buildAircraft(def: UnitDef, team: Team, p: Parts): THREE.Group {
       const disc = cyl(0.55,0.55,0.05,16,flat(0x222524,0.6,0.2),s*1.7,0,-0.1); rotor.add(disc);
       rotor.add(cyl(0.1,0.1,0.12,10,dark,s*1.7,0,-0.1));
     }
-    // 旋翼模糊盘：远看是转动的桨盘而非静止桨叶
-    const blur = new THREE.Mesh(
-      cacheGeo('rotorBlur', () => new THREE.CircleGeometry(3.85, 40)),
-      new THREE.MeshBasicMaterial({ color: 0x2c2f2e, transparent: true, opacity: 0.16, side: THREE.DoubleSide, depthWrite: false })
-    );
-    blur.rotation.x = -Math.PI / 2; blur.position.y = 1.27; g.add(blur);
     g.add(rotor); p.rotor=rotor;
-    // 发动机排气口 + 机头光电转塔
-    for (const s of [-1, 1]) {
-      const exh = cyl(0.17, 0.21, 0.7, 10, dark, s * 0.55, 0.62, -1.15);
-      exh.rotation.x = Math.PI / 2 - 0.25; g.add(exh);
-    }
-    g.add(sph(0.3, flat(0x22282c, 0.25, 0.55), 0, -0.62, 2.15, 14, 10));
-    g.add(sph(0.13, flat(0x2e5a6e, 0.12, 0.4, 0x1d4256), 0, -0.68, 2.4, 10, 8));
     // 传感器球
     g.add(sph(0.22,flat(0x1a2428,0.15,0.6),0,-0.25,0.85,12,10));
     g.add(sph(0.1,flat(0x3a7a9a,0.2,0.4,0x2a6a8a),0,-0.32,0.98,8,6));
@@ -755,6 +764,7 @@ export function buildModel(def: UnitDef, team: Team): BuiltModel {
   if (p.radar) keep.add(p.radar);
   for (const w of p.wheelSpin || []) keep.add(w);
   for (const l of p.lights || []) keep.add(l);
+  if (p.squad) keep.add(p.squad);
   mergeStatic(group, keep);
   if (p.turret) {
     const keepT = new Set<THREE.Object3D>();
@@ -763,6 +773,7 @@ export function buildModel(def: UnitDef, team: Team): BuiltModel {
     if (p.radar) keepT.add(p.radar);
     mergeStatic(p.turret, keepT);
   }
+  if (p.squad) mergeStatic(p.squad, new Set());
   if (p.rotor) mergeStatic(p.rotor, new Set());
   if (p.tailRotor) mergeStatic(p.tailRotor, new Set());
   return { group, parts: p };

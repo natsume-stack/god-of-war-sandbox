@@ -154,6 +154,22 @@ export function getPBR(kind: TexKind, seed = 1, repeat = 1): PBRSet {
         if (kind === 'grass' && noise > 0.72) col = mix3(col, pal.accent!, (noise-0.72)*2);
         if (kind === 'sand' && noise > 0.78) col = mix3(col, pal.accent!, 0.3);
       }
+      // 结构细节：混凝土板缝 / 沥青修补块 / 金属铆钉行
+      if (kind === 'concrete') {
+        const seam = Math.min(Math.abs((nx*4)%1-0.5), Math.abs((ny*4)%1-0.5));
+        if (seam > 0.485) col = mix3(col, pal.dark, 0.55);
+      } else if (kind === 'asphalt') {
+        const patchN = fbm(nx*3.2, ny*3.2, seed+313, 2);
+        if (patchN > 0.62) col = mix3(col, [34,36,38], 0.6);
+        if (crackField(nx,ny,seed+5) > 0.55) col = mix3(col, [28,29,30], 0.7);
+      } else if (kind === 'metal') {
+        const rivet = Math.hypot(((nx*8)%1)-0.5, ((ny*8)%1)-0.5);
+        if (rivet < 0.09) col = mix3(col, pal.light, 0.5);
+      } else if (kind === 'grass') {
+        // 枯草斑块（黄昏草原的干黄底色）
+        const dry = fbm(nx*4.4, ny*4.4, seed+401, 3);
+        if (dry > 0.58) col = mix3(col, [112,102,64], (dry-0.58)*1.6);
+      }
       // 细微颗粒
       const grain = (rng()-0.5) * (kind === 'fabric' ? 8 : 14);
       aImg.data[i*4]   = clamp(col[0] + grain);

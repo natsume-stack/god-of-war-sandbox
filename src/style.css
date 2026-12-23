@@ -645,3 +645,135 @@ input[type=range]{touch-action:pan-y}
   .pause-box{padding:16px 24px}
   .pause-box h2{font-size:26px;margin-bottom:10px}
 }
+
+/* ===== 手机极简 HUD（2026-12-23 夜）=====
+   默认只留：顶部细条 / 右上小地图缩略图 / 右侧圆形技能 / 底部部署条 / 左下「指令」抽屉按钮。
+   其余面板全部收进抽屉。桌面端 drawer 为 display:contents，原布局不变。 */
+#drawer{display:contents}
+.drawer-head,#cmd-fab,#card-toggle{display:none}
+.sel-orders{display:none}
+.hud button{pointer-events:auto}
+
+@media(max-width:820px){
+  /* 顶部细条：只留指挥点 + 暂停/帮助 */
+  #topbar{height:calc(44px + var(--sat));padding-top:var(--sat);
+    background:linear-gradient(180deg,rgba(8,12,10,.82),rgba(8,12,10,0));border-bottom:none}
+  .brand-mini,.vs-badge,.speed-group,.stat-loss{display:none!important}
+  .top-left{display:none}
+  .top-right{width:100%;justify-content:flex-end;gap:8px}
+  .stat{margin-right:auto}
+  .stat .l{display:none}
+  .stat .v{font-size:17px}
+  .stat .v::before{content:'◈ ';color:#8c9a8a;font-size:11px}
+  #kill,#time{display:none}
+  .stat:has(#kill),.stat:has(#time){display:none}
+  .icon-btn{width:44px;height:44px;border-radius:50%;background:rgba(10,15,12,.72)}
+
+  /* 右上小地图缩略图 84px，可展开 */
+  #rightpanel{top:calc(50px + var(--sat));right:calc(8px + var(--sar));width:84px;opacity:1}
+  #minimap-wrap{padding:2px;background:rgba(10,15,12,.72)}
+  #minimap-wrap .pnl-title{display:none}
+  #btn-map-size{position:absolute;right:0;bottom:0;width:44px;height:44px;min-height:44px;
+    background:rgba(10,15,12,.55);color:var(--accent);font-size:15px;border:none}
+  #rightpanel.map-large{width:min(232px,72vw)}
+
+  /* 右侧圆形技能按钮 */
+  #skillbar{left:auto;right:calc(10px + var(--sar));top:calc(146px + var(--sat));
+    transform:none;width:56px;padding:0;background:none;border:none;box-shadow:none;opacity:1}
+  #skillbar::before,#skillbar::after{display:none}
+  .skill-title{display:none}
+  .skill-btn{width:54px;height:54px;border-radius:50%;margin:0 auto 10px;padding:4px;
+    display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;
+    background:rgba(10,15,12,.78);border:1px solid var(--line-hot)}
+  .skill-btn .sk-name{font-size:11px;line-height:1.15;max-width:40px}
+  .skill-btn .sk-cost{display:none}
+  .skill-btn .sk-cd{position:absolute;inset:0;display:grid;place-items:center;font-size:14px;
+    background:rgba(6,9,7,.55);border-radius:50%}
+  .skill-btn .sk-cd:empty{display:none}
+
+  /* 左下指令按钮 + 半屏抽屉 */
+  #cmd-fab{display:grid;place-items:center;position:absolute;z-index:34;
+    left:calc(8px + var(--sal));bottom:calc(150px + var(--sab));
+    width:58px;height:48px;border-radius:24px;font-size:14px;font-weight:800;letter-spacing:.1em;
+    color:var(--accent);background:rgba(10,15,12,.82);border:1px solid var(--line-hot);
+    box-shadow:0 8px 22px rgba(0,0,0,.5)}
+  #cmd-fab.open{color:#0b100d;background:var(--accent)}
+  .hud.card-collapsed #cmd-fab{bottom:calc(62px + var(--sab))}
+  #drawer{display:block;position:fixed;left:0;right:0;bottom:0;z-index:45;
+    max-height:64dvh;overflow-y:auto;-webkit-overflow-scrolling:touch;touch-action:pan-y;
+    padding:10px calc(12px + var(--sar)) calc(14px + var(--sab)) calc(12px + var(--sal));
+    background:rgba(9,13,10,.97);border-top:1px solid var(--line-hot);
+    box-shadow:0 -14px 40px rgba(0,0,0,.6);
+    transform:translateY(105%);transition:transform .24s ease;pointer-events:auto}
+  #drawer.open{transform:none}
+  .drawer-head{display:flex;align-items:center;gap:8px;margin-bottom:10px;
+    font-family:var(--font-d);letter-spacing:.2em;color:var(--accent);font-size:13px}
+  .drawer-head span{margin-right:auto}
+  .drawer-mini{min-height:44px;padding:8px 14px;border:1px solid var(--line);color:var(--txt);font-size:12px}
+  #drawer-close{width:44px;height:44px;border:1px solid var(--line);color:var(--txt);font-size:16px}
+  #drawer #orderbar,#drawer #cmdpanel,#drawer #leftpanel,#drawer #toolrow{
+    position:static!important;width:auto!important;max-height:none;overflow:visible;
+    transform:none;margin:0 0 10px;padding:10px}
+  #drawer #leftpanel{display:flex!important}
+  #drawer #cmdpanel{display:block!important}
+  #drawer #toolrow{display:flex!important;flex-direction:row;flex-wrap:wrap;gap:6px;padding:0}
+  #drawer .tool-btn{flex:1;min-height:48px}
+  #order-toggle{display:none}
+
+  /* 底部部署条：页签+卡片，可收起到把手 */
+  #cardbar{padding-bottom:calc(4px + var(--sab))}
+  #card-toggle{display:grid;place-items:center;position:absolute;right:calc(8px + var(--sar));top:-2px;
+    width:64px;height:44px;z-index:3;font-size:12px;font-weight:800;color:var(--accent);
+    background:rgba(10,15,12,.85);border:1px solid var(--line-hot)}
+  .cat-tabs{width:calc(100% - 76px);margin:0 auto 4px 6px}
+  .cat-tab{min-height:44px}
+  .card{flex-basis:74px;height:86px}
+  .card .ico{height:30px}
+  .card .role-chip{display:none}
+  .hud.card-collapsed #cat-tabs,.hud.card-collapsed .cards{display:none}
+  .hud.card-collapsed #cardbar{height:calc(50px + var(--sab));pointer-events:none}
+  .hud.card-collapsed #card-toggle{top:2px}
+
+  /* 选中信息条：底部简洁一条，不弹大面板 */
+  #selpanel{display:none;left:calc(74px + var(--sal));right:calc(76px + var(--sar));
+    bottom:calc(148px + var(--sab));width:auto;max-height:none;padding:6px 10px;
+    background:rgba(10,15,12,.85);border:1px solid var(--line)}
+  .hud.card-collapsed #selpanel{bottom:calc(60px + var(--sab))}
+  #selpanel .code,#selpanel .role-chip,#selpanel .stats,#selpanel .sel-meta,#selpanel .hint{display:none!important}
+  #selpanel .nm{display:inline;font-size:13px;margin-right:8px}
+  #selpanel .hp-row{display:inline-flex;gap:4px;margin:0 8px 0 0;font-size:11px}
+  #selpanel .bar{display:inline-block;width:72px;vertical-align:middle}
+  .sel-orders{display:flex;gap:6px;margin-top:6px}
+  .sel-orders button{flex:1;min-height:44px;font-size:13px;font-weight:800;
+    border:1px solid var(--line-hot);color:var(--accent);background:rgba(169,189,106,.1)}
+
+  /* 确认条紧凑 / Toast 左上不挡中心 / 信息卡收窄 */
+  #aimbar{bottom:calc(148px + var(--sab));padding:6px;width:min(420px,96vw)}
+  .hud.card-collapsed #aimbar{bottom:calc(60px + var(--sab))}
+  #aimbar .btn{min-height:48px}
+  #toast{top:calc(50px + var(--sat));left:calc(8px + var(--sal));transform:none;
+    align-items:flex-start;width:auto;max-width:68vw}
+  .toast-item{text-align:left;font-size:11px;padding:6px 10px}
+  .card-info{bottom:calc(150px + var(--sab));max-height:30dvh}
+  .hud.card-collapsed .card-info{bottom:calc(62px + var(--sab))}
+  #killfeed{display:none}
+}
+
+/* 横屏手机：更薄的顶/底，部署栏默认收起（JS），战场优先 */
+@media(max-height:560px) and (pointer:coarse){
+  #topbar{height:calc(42px + var(--sat))}
+  #rightpanel{top:calc(48px + var(--sat));width:76px}
+  #rightpanel.map-large{width:min(220px,46vw)}
+  #skillbar{top:calc(134px + var(--sat));width:52px}
+  .skill-btn{width:50px;height:50px;margin-bottom:8px}
+  .card{flex-basis:68px;height:72px}
+  .card .ico{height:24px}
+  #cmd-fab{bottom:calc(134px + var(--sab));height:46px}
+  .hud.card-collapsed #cmd-fab{bottom:calc(60px + var(--sab))}
+  #selpanel{bottom:calc(132px + var(--sab))}
+  .hud.card-collapsed #selpanel{bottom:calc(60px + var(--sab))}
+  #aimbar{bottom:calc(132px + var(--sab))}
+  .hud.card-collapsed #aimbar{bottom:calc(60px + var(--sab))}
+  #drawer{max-height:88dvh}
+  #toast{top:calc(48px + var(--sat))}
+}

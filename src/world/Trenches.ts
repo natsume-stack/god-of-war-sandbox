@@ -178,12 +178,20 @@ export function buildTrenchVisuals(group: THREE.Group, heightAt: (x:number,z:num
   // --- 铁丝网（无人区蛇腹 coil） ---
   const wireMat = new THREE.MeshStandardMaterial({ color: 0x59584e, roughness: 0.45, metalness: 0.8, envMapIntensity: 1.0 });
   const coilGeo = new THREE.TorusGeometry(1.15, 0.055, 5, 18);
-  const COILS = 34;
+  // 铁丝网带：无人区四道蛇腹网线（z=±72/±86），道路处留缺口
+  const coilSpots: [number, number][] = [];
+  for (const rz of [72, 86, -72, -86]) {
+    for (let x = -292; x <= 292; x += 7.5) {
+      if (Math.abs(x-36)<10 || Math.abs(x-152)<10 || Math.abs(x+128)<10) continue;
+      if (rng() < 0.14) continue; // 炮火撕开的缺口
+      coilSpots.push([x + (rng()-0.5)*2, rz + Math.sin(x*0.05)*4 + (rng()-0.5)*2]);
+    }
+  }
+  const COILS = coilSpots.length;
   const wire = new THREE.InstancedMesh(coilGeo, wireMat, COILS * 3);
   let wi = 0;
   for (let i = 0; i < COILS; i++) {
-    const x = (rng() - 0.5) * 520;
-    const z = (rng() - 0.5) * 120; // 无人区
+    const [x, z] = coilSpots[i];
     const baseY = heightAt(x, z) + 0.6;
     for (let k = 0; k < 3; k++) {
       dummy.position.set(x + (rng()-0.5)*0.6, baseY + k * 0.32, z + (rng()-0.5)*0.6);
@@ -204,8 +212,7 @@ export function buildTrenchVisuals(group: THREE.Group, heightAt: (x:number,z:num
   const stakes = new THREE.InstancedMesh(stakeGeo, stakeMat, COILS * 2);
   let si = 0;
   for (let i = 0; i < COILS; i++) {
-    const x = (rng() - 0.5) * 520;
-    const z = (rng() - 0.5) * 120;
+    const [x, z] = coilSpots[i];
     for (const s of [-1, 1]) {
       const px = x + s * 1.4;
       dummy.position.set(px, heightAt(px, z) + 0.6, z);

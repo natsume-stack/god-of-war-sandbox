@@ -4,7 +4,7 @@ import * as THREE from 'three';
 import { Unit } from '../units/Unit';
 import { Team } from '../units/types';
 import { Effects, WeaponKind } from './Effects';
-import { roleOf } from './Tactical';
+import { roleOf, TacticalSystem } from './Tactical';
 
 export interface CombatDeps {
   units: Unit[];
@@ -16,6 +16,7 @@ export interface CombatDeps {
   now: () => number;
   damageMult: (team: Team) => number;
   armorBonus: (team: Team) => number;
+  tactical?: TacticalSystem;
   onUnitKilled: (u: Unit, by: Unit | null) => void;
   onHqBreached: (team: Team) => void;
   onAbility: (text: string, team: Team) => void;
@@ -164,7 +165,17 @@ export class Combat {
 
     // ===== 单位行为 =====
     for (const u of units) {
-      if (u.state === 'dead' || u.state === 'deploying') { u.update(dt, now, camQuat); continue; }
+      if (u.state === 'dead' || u.state === 'deploying') {
+        if (u.state === 'dead' && u.def.category !== 'infantry' && u.def.id !== 'engineer') {
+          u.burnTick -= dt;
+          if (u.burnTick <= 0) {
+            u.burnTick = 0.22;
+            _v1.copy(u.position); _v1.y += 0.8;
+            effects.burning(_v1, Math.max(0.9, u.def.scale * 0.8), 2);
+          }
+        }
+        u.update(dt, now, camQuat); continue;
+      }
 
       // 目标校验（视野外或死亡则清除）
       const reach = Math.max(u.def.vision, u.def.range) * 1.25;
@@ -193,6 +204,7 @@ export class Combat {
       }
 
       // 攻击
+      if (u.target && canTarget) u.aimAt(u.target.position, dt);
       if (u.def.damage > 0 && u.target && canTarget && inRange) {
         u.faceTowards(u.target.position, dt);
         u.state = 'attacking';
@@ -205,13 +217,35 @@ export class Combat {
         u.state = u.moveGoal ? 'moving' : 'idle';
       }
 
+      // 毁伤分级：轻伤冒烟 / 重伤黑烟喷火（建筑与车辆，步兵不冒烟）
+      const hpK = u.hp / u.maxHp;
+      if (hpK < 0.55 && u.def.category !== 'infantry' && u.def.id !== 'engineer') {
+        u.burnTick -= dt;
+        if (u.burnTick <= 0) {
+          u.burnTick = hpK < 0.28 ? 0.16 : 0.42;
+          _v1.copy(u.position); _v1.y += u.def.air ? 0 : u.modelHeight() * 0.55 * u.def.scale;
+          effects.burning(_v1, Math.max(0.8, u.def.scale * 0.75), hpK < 0.28 ? 1 : 0);
+        }
+      }
+      // 车辆移动扬尘：履带/轮式尘土，低洼湿地扬深色泥尘
+      if (!u.def.air && u.def.speed > 0 && u.state === 'moving' && u.speedNow > 1.6) {
+        u.dustTick -= dt;
+        if (u.dustTick <= 0) {
+          u.dustTick = effects.coarse ? 0.34 : 0.17;
+          const gy = this.d.heightAt(u.position.x, u.position.z);
+          _v1.set(u.position.x, gy + 0.25, u.position.z);
+          _v2.set(-Math.sin(u.group.rotation.y), 0, -Math.cos(u.group.rotation.y));
+          effects.dust(_v1, Math.max(0.9, u.def.scale * 0.85), gy < -1.6 ? 0x5e5240 : 0x9a8266, _v2);
+        }
+      }
+
       u.update(dt, now, camQuat);
     }
 
     // 清理死亡单位（延迟移除播放倒下动画）
     for (let i = units.length - 1; i >= 0; i--) {
       const u = units[i];
-      if (u.state === 'dead' && now - u.deadAt > 2.6) {
+      if (u.state === 'dead' && now - u.deadAt > (u.def.category === 'infantry' ? 2.6 : 9)) {
         u.dispose(this.d.scene);
         units.splice(i, 1);
       }
@@ -384,14 +418,15 @@ export class Combat {
       this.d.sound?.(kind, u.position, Math.min(1, 0.35 + u.def.damage / 180));
     }
     const jam = now < u.jammedUntil;
-    const accuracy = jam ? 0.4 : 0.92;
+    const fs = target ? this.d.tactical?.fireSupportFactor(u, target, now) : undefined;
+    const accuracy = (jam ? 0.4 : 0.92) * (fs?.accuracy ?? 1);
     const dmg = u.def.damage * this.d.damageMult(u.team);
     const scale = u.def.category === 'infantry' ? 0.7 : u.def.category === 'vehicle' ? 1.1 : 1;
 
     // 武器质感类型：决定炮口焰/曳光/尾迹/爆炸的美术表现
     const wk = weaponKindOf(u);
     // 炮口焰带方向
-    _dirTo.set(0, 0, 1).applyQuaternion(u.group.quaternion);
+    _dirTo.copy(to).sub(from).normalize();
     this.d.effects.muzzle(from, _dirTo.clone(), scale, wk);
 
     if (u.def.damageType === 'missile' || (u.def.missiles && u.def.missiles > 1 && u.def.damageType !== 'explosive')) {
@@ -439,6 +474,7 @@ export class Combat {
         const surface = target.def.air ? 'air' : target.def.armor >= 0.28 ? 'armor' : 'soft';
         this.d.effects.impact(to, 0xffd08a, wk === 'autocannon' ? 1.15 : 0.8,
           { surface, dir: shotDir, groundY });
+        if (surface === 'armor' && Math.random() < 0.4) this.d.effects.ricochet(to, shotDir);
         if (killed) this.onKill(target, u);
       }, wk);
     }
@@ -462,7 +498,7 @@ export class Combat {
         const d = Math.sqrt(dx * dx + dz * dz);
         const falloff = 1 - (d / splash) * 0.55;
         const cover = this.d.coverAt(t.position.x, t.position.z);
-        const armor = Math.min(0.92, t.def.armor + this.d.armorBonus(t.team));
+        const armor = Math.min(0.92, t.def.armor + this.d.armorBonus(t.team) + (this.d.tactical?.synergyArmorBonus(t) ?? 0));
         const final = dmg * falloff * (1 - armor) * (1 - cover * 0.6);
         const killed = t.applyDamage(final, this.d.now());
         if (killed) this.onKill(t, null);
@@ -474,12 +510,20 @@ export class Combat {
 
   private onKill(u: Unit, by: Unit | null = null) {
     this.d.onUnitKilled(u, by);
-    this.d.sound?.('explosion', u.position, 0.9);
     const isHq = u.def.id === 'hq';
     const gy = this.d.heightAt(u.position.x, u.position.z);
-    this.d.effects.explosion(u.position, isStructure(u) ? 2.6 : u.def.air ? 1.9 : 1.35,
-      { ground: !u.def.air, groundY: gy, caliber: isStructure(u) ? 2.2 : 1.3 });
-    this.d.effects.wreck(u.position, isStructure(u) ? 1.8 : 1);
+    if (u.def.category === 'infantry' || u.def.id === 'engineer') {
+      // 步兵阵亡不起火球：扬尘 + 倒地
+      _v1.set(u.position.x, gy + 0.3, u.position.z);
+      this.d.effects.dust(_v1, 1.1, 0x8d7554);
+      this.d.effects.impact(_v1, 0x9a8f7a, 0.7, { surface: 'ground', groundY: gy });
+    } else {
+      this.d.sound?.('explosion', u.position, 0.9);
+      this.d.effects.explosion(u.position, isStructure(u) ? 2.6 : u.def.air ? 1.9 : 1.45,
+        { ground: !u.def.air, groundY: gy, caliber: isStructure(u) ? 2.2 : 1.3 });
+      _v1.copy(u.position); if (!u.def.air) _v1.y = gy + 0.8;
+      this.d.effects.wreck(_v1, isStructure(u) ? 1.8 : Math.max(1, u.def.scale * 0.7));
+    }
     if (isHq) this.d.onHqBreached(u.team);
   }
 }

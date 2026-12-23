@@ -53,20 +53,19 @@ export class CommandSystem {
     return { industry: a.industry/sum, finance: a.finance/sum, tech: a.tech/sum };
   }
 
+  // 三轴边际递减：均衡分配不吃亏，极端单轴收益封顶，避免无脑拉满一轴
+  private eff(v: number): number { return Math.sqrt(Math.max(0, v)); }
   incomeMultiplier(): number {
-    return 0.55 + this.normalized().industry * 2.2;   // 34%~100% 工业 → ~1.3x~2.75x
+    return 0.62 + this.eff(this.normalized().industry) * 1.25;  // 均衡≈1.34x，拉满≈1.87x
   }
-
   costMultiplier(): number {
-    return 1.35 - this.normalized().finance * 0.7;     // 高军费降低部署成本至 ~0.65x
+    return 1.28 - this.eff(this.normalized().finance) * 0.52;   // 均衡≈0.98x，拉满≈0.76x
   }
-
   damageMultiplier(): number {
-    return 0.85 + this.normalized().tech * 0.5;        // 高科技提升伤害至 ~1.35x
+    return 0.88 + this.eff(this.normalized().tech) * 0.34;      // 均衡≈1.08x，拉满≈1.22x
   }
-
   armorBonus(): number {
-    return this.normalized().tech * 0.12;             // 高科技附加减伤
+    return this.eff(this.normalized().tech) * 0.085;            // 均衡≈+0.05，拉满≈+0.085
   }
 
   // ===== 战术预案 =====
@@ -148,13 +147,21 @@ export class CommandSystem {
       const playerOrder = u.orderKind !== 'none' && u.orderKind !== 'doctrine' && now < u.manualUntil;
       if (!force && (playerOrder || u.isSelected())) return;
       // 梯次纵深：射程越长站位越靠后（炮兵/导弹在纵深，步兵装甲在前沿）
-      const depth = u.def.air ? 30
+      let depth = u.def.air ? 30
         : u.def.range >= 200 ? 120
         : u.def.range >= 130 ? 62
         : u.def.range >= 100 ? 34
         : u.def.category === 'support' ? 48 : 8;
+      // 预备队梯次：全线进攻时每 4 辆装甲/步战车留 1 辆在纵深待命，
+      // 防线突破后自动前出（standoff 逻辑随 breached 收拢）；固守时装甲作反冲击预备队
+      const isArmor = u.def.category === 'vehicle' && u.def.range < 200;
+      const reserve = isArmor && i % 4 === 3;
+      if (reserve && this.doctrine !== 'breakthrough') depth += 52;
       // 横向展开：保留部署横向意图 + 按序号散开，避免全军挤向一点
-      const spreadX = THREE.MathUtils.clamp(u.position.x * 0.55 + ((i % 9) - 4) * 17, -half, half);
+      const flank = this.doctrine === 'assault' && isArmor && !reserve && i % 3 === 1;
+      const spreadX = THREE.MathUtils.clamp(
+        flank ? (Math.floor(i / 3) % 2 === 0 ? -1 : 1) * half * 0.62
+          : u.position.x * 0.55 + ((i % 9) - 4) * 17, -half, half);
       let goal: THREE.Vector3 | null = null;
       let assault = false;
       let siege: Unit | null = null;
@@ -178,7 +185,8 @@ export class CommandSystem {
         const breached = enemyHq.hp / enemyHq.maxHp <= 0.46;
         const standoff = breached && depth <= 34 && !u.def.air
           ? 13 + (i % 5) * 3
-          : Math.max(26, Math.min(150, u.def.range * 0.72)) + (i % 3) * 6;
+          : Math.max(26, Math.min(150, u.def.range * 0.72)) + (i % 3) * 6
+            + (reserve && !breached ? 58 : 0); // 预备队纵深待命，突破后前出
         goal = new THREE.Vector3(
           spreadX, 0,
           THREE.MathUtils.clamp(enemyHq.position.z + sign * standoff, -half, half));

@@ -291,6 +291,34 @@ export class Effects {
   private spare: Particle[] = [];
   private camQuat = new THREE.Quaternion();
   private textures: THREE.Texture[] = [];
+  // 黄昏火光：短时 PointLight 池。桌面最多 6 盏，粗指针/小屏设备完全关闭保帧率。
+  private lights: { light: THREE.PointLight; life: number; maxLife: number; peak: number }[] = [];
+  private lightCursor = 0;
+  readonly coarse = typeof window !== 'undefined' &&
+    (window.matchMedia?.('(pointer: coarse)').matches || window.innerWidth < 820);
+  private fxScale = this.coarse ? 0.55 : 1;
+  private n(count: number): number { return Math.max(1, Math.round(count * this.fxScale)); }
+  private flashLight(pos: THREE.Vector3, color: number, peak: number, distance: number, life: number) {
+    if (this.coarse || peak <= 0) return;
+    let slot = this.lights.find(l => l.life <= 0);
+    if (!slot) {
+      if (this.lights.length < 6) {
+        const light = new THREE.PointLight(color, 0, distance, 1.8);
+        light.castShadow = false;
+        this.scene.add(light);
+        slot = { light, life: 0, maxLife: life, peak };
+        this.lights.push(slot);
+      } else {
+        slot = this.lights[this.lightCursor++ % this.lights.length];
+      }
+    }
+    slot.light.position.copy(pos);
+    slot.light.color.setHex(color);
+    slot.light.distance = distance;
+    slot.life = slot.maxLife = life;
+    slot.peak = peak;
+    slot.light.intensity = peak;
+  }
 
   constructor(scene: THREE.Scene) {
     this.scene = scene;
@@ -425,7 +453,8 @@ export class Effects {
         size: flashSize * 0.8, sizeEnd: flashSize * 0.2, color: 0xffb45c, drag: 2 });
     }
     // 火花喷射
-    const sparks = big ? 16 : kind === 'sniper' ? 8 : 5;
+    this.flashLight(from, 0xffb35c, big ? 260 : rocket ? 130 : kind === 'autocannon' ? 55 : 22, big ? 46 : 24, big ? 0.16 : 0.08);
+    const sparks = this.n(big ? 16 : kind === 'sniper' ? 8 : 5);
     for (let i = 0; i < sparks; i++) {
       _v2.copy(d).multiplyScalar(rnd(9, 24) * (big ? 1.25 : 1));
       _v2.x += rnd(-3.4, 3.4); _v2.y += rnd(-2.4, 3.4); _v2.z += rnd(-3.4, 3.4);
@@ -476,6 +505,7 @@ export class Effects {
   // ===== 命中：装甲火花方向性飞溅 / 地面土柱 / 空中火花 =====
   impact(pos: THREE.Vector3, color = 0xffcf7a, scale = 1, opts: ImpactOpts = {}) {
     const surface = opts.surface ?? 'armor';
+    if (surface === 'armor') this.flashLight(pos, 0xffc98a, 36 * scale, 20, 0.09);
     this.make('glow', { pos, life: 0.1, size: 1.1 * scale, sizeEnd: 0.15, color, alphaMul: 0.9 });
     if (surface === 'ground') {
       // 土柱：棕尘向上喷涌 + 土块
@@ -498,7 +528,7 @@ export class Effects {
     }
     // 装甲/软目标/空中：火花沿反射锥飞溅（入射方向反射 + 法线散射）
     const inc = opts.dir ? _dir.copy(opts.dir).normalize() : _dir.set(0, 0, 1);
-    const sparks = surface === 'armor' ? 14 : 8;
+    const sparks = this.n(surface === 'armor' ? 14 : 8);
     for (let i = 0; i < sparks; i++) {
       // 反射方向：-入射水平分量 + 向上
       _v2.set(-inc.x * rnd(0.2, 0.9) + rnd(-0.75, 0.75), rnd(0.25, 1.15), -inc.z * rnd(0.2, 0.9) + rnd(-0.75, 0.75))
@@ -520,13 +550,16 @@ export class Effects {
     const onGround = (opts.ground ?? true) && pos.y - groundY < 7 * s;
     const caliber = opts.caliber ?? s;
 
+    this.flashLight(pos, 0xffa64e, 520 * s, 74 * s, 0.34);
+    // 远处可见的炮火闪光晕（黄昏低光下隔着半个战场也能看到交火点）
+    this.make('glow', { pos, life: 0.22, size: 7.5 * s, sizeEnd: 11 * s, color: 0xffc98a, alphaMul: 0.34 });
     // 1) 闪光核心（极短极亮）+ 火球（翻滚扩张）
     this.make('glow', { pos, life: 0.14, size: 3.4 * s, sizeEnd: 5.2 * s, color: 0xfff0c4, alphaMul: 1 });
     this.make('fire', { pos, life: 0.34, size: 1.15 * s, sizeEnd: 3.6 * s, color: 0xffd9a0,
       rotVel: rnd(-2.4, 2.4), alphaMul: 0.98 });
     this.make('fire', { pos, vel: _v2.set(0, 1.6 * s, 0), life: 0.55, size: 0.85 * s, sizeEnd: 2.9 * s,
       color: 0xff8f3d, gravity: -2.2, drag: 1.1, rotVel: rnd(-3, 3), alphaMul: 0.92 });
-    for (let i = 0; i < Math.round(4 * s); i++) {
+    for (let i = 0; i < this.n(4 * s); i++) {
       _v.set(pos.x + rnd(-1, 1) * s, pos.y + rnd(-0.3, 0.9) * s, pos.z + rnd(-1, 1) * s);
       this.make('fire', { pos: _v, vel: _v2.set(rnd(-2.4, 2.4), rnd(1.5, 4.2), rnd(-2.4, 2.4)),
         life: rnd(0.3, 0.6), size: rnd(0.6, 1.05) * s, sizeEnd: rnd(1.7, 2.6) * s,
@@ -536,14 +569,14 @@ export class Effects {
     _v.set(pos.x, groundY + 0.22, pos.z);
     this.make('ring', { pos: _v, life: 0.55, size: 0.7 * s, sizeEnd: 10.5 * s, color: 0xffe2b0, alphaMul: 0.75 });
     if (onGround) {
-      for (let i = 0; i < Math.round(9 * s); i++) {
+      for (let i = 0; i < this.n(9 * s); i++) {
         const ang = (i / Math.max(1, Math.round(9 * s))) * Math.PI * 2 + rnd(-0.25, 0.25);
         _v.set(pos.x + Math.cos(ang) * 1.3 * s, groundY + rnd(0.25, 0.8), pos.z + Math.sin(ang) * 1.3 * s);
         this.puff(_v, _v2.set(Math.cos(ang) * rnd(5, 9) * s, rnd(0.8, 2.2), Math.sin(ang) * rnd(5, 9) * s),
           rnd(1.1, 1.9), 0.85 * s, 3.1 * s, 0x9a8262, 0.42, 0.5);
       }
       // 3) 土尘柱：棕色土尘向上翻卷（大口径更粗更高）
-      const column = Math.round(8 * caliber) + 4;
+      const column = this.n(8 * caliber) + 3;
       for (let i = 0; i < column; i++) {
         _v.set(pos.x + rnd(-0.8, 0.8) * s, groundY + rnd(0.2, 1.1), pos.z + rnd(-0.8, 0.8) * s);
         this.puff(_v, _v2.set(rnd(-1.8, 1.8), rnd(5.5, 10.5) * Math.min(1.7, caliber), rnd(-1.8, 1.8)),
@@ -552,12 +585,12 @@ export class Effects {
       }
     }
     // 4) 火花 + 碎片（土块/金属片，落地弹跳沉降）
-    for (let i = 0; i < Math.round(16 * s); i++) {
+    for (let i = 0; i < this.n(16 * s); i++) {
       _v2.set(rnd(-1, 1), rnd(0.15, 1.25), rnd(-1, 1)).normalize().multiplyScalar(rnd(9, 24) * s);
       this.make('spark', { pos, vel: _v2, life: rnd(0.3, 0.75), size: 0.06,
         stretch: rnd(0.8, 1.9), color: 0xffb45c, gravity: 20, drag: 0.45, floorY: groundY });
     }
-    for (let i = 0; i < Math.round(11 * s); i++) {
+    for (let i = 0; i < this.n(11 * s); i++) {
       _v2.set(rnd(-1, 1), rnd(0.35, 1.35), rnd(-1, 1)).normalize().multiplyScalar(rnd(7, 17) * s);
       const clod = i % 2 === 0;
       this.make('debris', { pos, vel: _v2, life: rnd(0.9, 1.8), size: rnd(0.18, 0.48) * s,
@@ -565,7 +598,7 @@ export class Effects {
         spin: rnd(-11, 11), floorY: groundY });
     }
     // 5) 黑烟蘑菇：主体上升扩散，顶部翻卷
-    const smokeN = Math.round(8 * s) + 3;
+    const smokeN = this.n(8 * s) + 2;
     for (let i = 0; i < smokeN; i++) {
       const h = i / smokeN;
       _v.set(pos.x + rnd(-1.1, 1.1) * s, pos.y + rnd(0.2, 1.6) * s + h * 1.4 * s, pos.z + rnd(-1.1, 1.1) * s);
@@ -585,6 +618,43 @@ export class Effects {
     }
   }
 
+  // 车辆移动扬尘 / 履带尘土（黄昏逆光下偏暖棕，湿地传深色）
+  dust(pos: THREE.Vector3, scale = 1, color = 0x9a8266, back?: THREE.Vector3) {
+    const count = this.coarse ? 1 : 2;
+    for (let i = 0; i < count; i++) {
+      _v.set(pos.x + rnd(-1.1, 1.1) * scale, pos.y + rnd(0.15, 0.7), pos.z + rnd(-1.1, 1.1) * scale);
+      _v2.set(rnd(-0.8, 0.8), rnd(0.7, 1.7), rnd(-0.8, 0.8));
+      if (back) _v2.addScaledVector(back, rnd(1.6, 3.2));
+      this.puff(_v, _v2, rnd(1.1, 2.0), rnd(0.65, 1.05) * scale, rnd(2.2, 3.4) * scale, color, 0.30, 0.32);
+    }
+  }
+
+  // 毁伤燃烧：level 0 轻伤灰烟 / 1 重伤黑烟+火舌 / 2 残骸火柱
+  burning(pos: THREE.Vector3, scale = 1, level = 1) {
+    _v.set(pos.x + rnd(-0.6, 0.6) * scale, pos.y + rnd(0.4, 1.1) * scale, pos.z + rnd(-0.6, 0.6) * scale);
+    this.puff(_v, _v2.set(rnd(-0.5, 0.5), rnd(2.4, 4.6) * (0.7 + level * 0.35), rnd(-0.5, 0.5)),
+      rnd(2.0, 3.6), rnd(0.55, 0.9) * scale, rnd(2.4, 3.8) * scale,
+      level === 0 ? 0x8d887c : 0x2e2c29, level === 0 ? 0.34 : 0.58, -0.42);
+    if (level >= 1) {
+      this.make('fire', { pos: _v, vel: _v2.set(rnd(-0.4, 0.4), rnd(1.2, 2.4), rnd(-0.4, 0.4)),
+        life: rnd(0.35, 0.7), size: rnd(0.65, 1.0) * scale * (level === 2 ? 1.35 : 1),
+        sizeEnd: 0.3 * scale, color: 0xff8a34, gravity: -2.4, drag: 0.8,
+        rotVel: rnd(-3, 3), alphaMul: 0.88 });
+      if (level === 2 && Math.random() < 0.35)
+        this.flashLight(_v, 0xff8a3c, 90 * scale, 30, 0.28);
+    }
+  }
+
+  // 跳弹：装甲表面斜飞的亮 streak
+  ricochet(pos: THREE.Vector3, dir?: THREE.Vector3) {
+    const inc = dir ? _dir.copy(dir).normalize() : _dir.set(0, 0, 1);
+    _v2.set(-inc.x * rnd(0.1, 0.5) + rnd(-0.9, 0.9), rnd(0.75, 1.35), -inc.z * rnd(0.1, 0.5) + rnd(-0.9, 0.9))
+      .normalize().multiplyScalar(rnd(24, 38));
+    this.make('spark', { pos, vel: _v2, life: rnd(0.28, 0.5), size: 0.075,
+      stretch: rnd(2.2, 3.6), color: 0xffe0ae, gravity: 15, drag: 0.25 });
+    this.make('glow', { pos, life: 0.12, size: 1.5, sizeEnd: 0.2, color: 0xffd9a0, alphaMul: 0.9 });
+  }
+
   // 被击毁单位的持续黑烟残骸 + 余火
   wreck(pos: THREE.Vector3, scale = 1) {
     for (let i = 0; i < 7; i++) {
@@ -595,6 +665,7 @@ export class Effects {
     this.make('fire', { pos, life: 0.85, size: 1.25 * scale, sizeEnd: 0.55 * scale,
       color: 0xff8a34, rotVel: rnd(-2, 2), alphaMul: 0.9 });
     this.make('glow', { pos, life: 0.5, size: 2.2 * scale, sizeEnd: 0.8 * scale, color: 0xff9a44, alphaMul: 0.7 });
+    this.flashLight(pos, 0xff8a3c, 240 * scale, 52, 0.55);
   }
 
   // 电磁 / 占领脉冲环
@@ -606,6 +677,12 @@ export class Effects {
   }
 
   update(dt: number) {
+    for (const slot of this.lights) {
+      if (slot.life <= 0) { slot.light.intensity = 0; continue; }
+      slot.life -= dt;
+      const k = Math.max(0, slot.life / slot.maxLife);
+      slot.light.intensity = slot.peak * k * k;
+    }
     for (let i = this.particles.length - 1; i >= 0; i--) {
       const p = this.particles[i];
       const pool = this.pools[p.kind];
@@ -636,7 +713,13 @@ export class Effects {
         pool.write(p, Math.min(1, k * 4) * p.alphaMul, scale, _q, p.stretch);
         // 尾迹：导弹浓烟+尾焰，炮弹稀疏微烟，曳光无尾迹（stretch 区分）
         p.trailTick -= dt;
-        if (p.trailTick <= 0 && (p.missile || p.arc > 0)) {
+        if (p.trailTick <= 0 && !p.missile && p.arc === 0 && !this.coarse) {
+          // 曳光辉光拖尾：黄昏下每发曳光都拖一条短暂光痕
+          p.trailTick = 0.028;
+          _v.copy(p.pos).addScaledVector(_dir, -p.stretch * 0.55);
+          this.make('glow', { pos: _v, life: 0.13, size: p.size * 5.2, sizeEnd: p.size * 1.6,
+            color: p.color.getHex(), alphaMul: 0.5 });
+        } else if (p.trailTick <= 0 && (p.missile || p.arc > 0)) {
           p.trailTick = p.missile ? 0.022 : 0.06;
           if (p.missile) {
             _v.copy(p.pos).addScaledVector(_dir, -1.1);
@@ -703,6 +786,7 @@ export class Effects {
   clear() {
     for (const p of this.particles) { this.pools[p.kind].release(p); this.spare.push(p); }
     this.particles.length = 0;
+    for (const slot of this.lights) { slot.life = 0; slot.light.intensity = 0; }
   }
 
   dispose() {
@@ -713,6 +797,8 @@ export class Effects {
       pool.mesh.geometry.dispose();
       (pool.mesh.material as THREE.Material).dispose();
     }
+    for (const slot of this.lights) this.scene.remove(slot.light);
+    this.lights.length = 0;
     for (const tex of this.textures) tex.dispose();
   }
 }

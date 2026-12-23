@@ -31,6 +31,8 @@ export class GameUI {
   private toastTimers: number[] = [];
   private coarse = typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches;
   private returnedToMenu = false;
+  private closeDrawer: () => void = () => {};
+  private setCardCollapsed: (v: boolean) => void = () => {};
 
   constructor(game: Game) {
     this.game = game;
@@ -186,18 +188,25 @@ export class GameUI {
             <li>小地图点击/拖动跳视角；顶栏 1×/2× 变速</li>
           </ul></div>
           <div><h4>移动端</h4><ul>
-            <li><b>单指拖动</b>平移地图，<b>点按</b>选单位/部署/下达移动</li>
+            <li><b>单指拖动</b>平移地图（手指往哪滑、视角往哪走），<b>点按</b>选单位/部署/下达移动</li>
             <li><b>双指捏合</b>缩放，<b>双指扭转</b>旋转，双指拖动平移</li>
             <li>点「框选」后单指拖动拉框选编队，选完自动恢复平移</li>
             <li>技能/部署：点地图或拖动定落点，再点「确认」执行，防误触</li>
-            <li>指令栏可折叠；小地图点按跳视角，⤢ 放大</li>
+            <li>左下「指令」打开指挥抽屉（编队指令/学说/调配/框选）；小地图点按跳视角，⤢ 放大；部署栏可收起到把手</li>
             <li>部署预览射程圈与合法区颜色同电脑端</li>
           </ul></div>
         </div>
         <p class="help-note">炮火与空袭有预警圈和落弹延迟，并会造成友军伤害（35%），落点避开己方部队。烟幕可压制区域内敌军命中与射速，适合掩护推进与撤退。</p>
       </div>
+      <button id="cmd-fab" aria-label="打开指挥抽屉">指令</button>
+      <div id="drawer">
+        <div class="drawer-head"><span>指挥</span>
+          <button id="drawer-speed" class="drawer-mini">速度 1×</button>
+          <button id="drawer-close" aria-label="关闭指挥抽屉">✕</button>
+        </div>
+      </div>
       <div id="aimbar"><span id="aim-label"></span><button class="btn primary" id="aim-confirm">确认</button><button class="btn" id="aim-cancel">取消</button></div>
-      <div id="cardbar"><div class="cat-tabs" id="cat-tabs"></div><div class="cards" id="cards"></div></div>
+      <div id="cardbar"><button id="card-toggle" aria-label="收起/展开部署栏">部署 ▾</button><div class="cat-tabs" id="cat-tabs"></div><div class="cards" id="cards"></div></div>
     `;
     this.root.appendChild(hud);
     this.hud = hud;
@@ -256,8 +265,53 @@ export class GameUI {
       orderToggle.textContent = v ? '展开' : '收起';
       orderToggle.setAttribute('aria-expanded', String(!v));
     };
-    if (this.coarse || window.innerWidth <= 820 || window.innerHeight <= 560) setOrderCollapsed(true);
+    // 移动端由指挥抽屉收纳，指令栏本身保持展开；桌面保持展开
+    setOrderCollapsed(false);
     orderToggle.addEventListener('click', () => setOrderCollapsed(!orderbar.classList.contains('collapsed')));
+    // ===== 手机极简 HUD：指挥抽屉（桌面 display:contents，布局不变）=====
+    const drawer = hud.querySelector('#drawer') as HTMLElement;
+    const fab = hud.querySelector('#cmd-fab') as HTMLButtonElement;
+    // 把指令/工具/调配/态势面板收进抽屉；桌面端 drawer 为 display:contents，子元素仍按原绝对定位
+    ['#orderbar', '#toolrow', '#cmdpanel', '#leftpanel'].forEach(sel => {
+      const n = hud.querySelector(sel);
+      if (n) drawer.appendChild(n);
+    });
+    const setDrawer = (open: boolean) => {
+      drawer.classList.toggle('open', open);
+      fab.classList.toggle('open', open);
+      fab.textContent = open ? '关闭' : '指令';
+    };
+    fab.addEventListener('click', () => setDrawer(!drawer.classList.contains('open')));
+    hud.querySelector('#drawer-close')!.addEventListener('click', () => setDrawer(false));
+    hud.querySelector('#drawer-speed')!.addEventListener('click', () => {
+      this.game.setSpeed(this.game.speedMult === 1 ? 2 : 1);
+    });
+    // 手机上点完指令/学说自动收抽屉，立刻露出战场
+    drawer.querySelectorAll('[data-order],[data-doc2],.doc-btn,#btn-focus,#tool-box').forEach(b =>
+      b.addEventListener('click', () => { if (this.coarse) setDrawer(false); }));
+    this.closeDrawer = () => setDrawer(false);
+
+    // 部署栏收起/展开（把手常驻）；横屏手机默认收起保战场面积
+    const cardToggle = hud.querySelector('#card-toggle') as HTMLButtonElement;
+    const setCardCollapsed = (v: boolean) => {
+      hud.classList.toggle('card-collapsed', v);
+      cardToggle.textContent = v ? '部署 ▴' : '部署 ▾';
+      cardToggle.setAttribute('aria-expanded', String(!v));
+    };
+    this.setCardCollapsed = setCardCollapsed;
+    cardToggle.addEventListener('click', () => setCardCollapsed(!hud.classList.contains('card-collapsed')));
+    if (this.coarse && window.innerHeight <= 560) setCardCollapsed(true);
+
+    // 选中信息条快捷指令（事件委托，selpanel 内容会重写）
+    this.selPanel.addEventListener('click', (e) => {
+      const b = (e.target as HTMLElement).closest('[data-sel-order]') as HTMLElement | null;
+      if (!b) return;
+      const o = b.dataset.selOrder;
+      if (o === 'advance') this.game.orderAdvance();
+      else if (o === 'hold') this.game.orderHold();
+      else if (o === 'retreat') this.game.orderRetreat();
+    });
+
     // 落点确认条
     hud.querySelector('#aim-confirm')!.addEventListener('click', () => this.game.confirmAim());
     hud.querySelector('#aim-cancel')!.addEventListener('click', () => this.game.cancelAimPoint());
@@ -530,6 +584,7 @@ export class GameUI {
     const help = this.hud.querySelector('#help-panel') as HTMLElement;
     if (help) help.style.display = 'none';
     this.hud.style.display = 'block';
+    this.closeDrawer();
     const badge = this.hud.querySelector('#mode-badge')!;
     badge.innerHTML = mode === 'pve' ? `模式 <b>PVE</b> · ${this.difficulty === 'recruit' ? '新兵' : this.difficulty === 'veteran' ? '老兵' : '精英'}` : `模式 <b>PVP</b> · 实时对战`;
     this.toast(mode === 'pve' ? '攻坚战：打崩敌方 HQ 防线，再派兵占领！' : '攻坚战：等待房间玩家', 'good');
@@ -638,6 +693,7 @@ export class GameUI {
     const selecting = this.game.getActiveCard()?.id !== def.id;
     this.game.selectCard(selecting ? def : null);
     if (selecting && this.coarse) {
+      this.setCardCollapsed(true); // 收起部署栏，露出战场定落点
       this.showCardInfo(def);
       window.clearTimeout(this.cardInfoTimer);
       this.cardInfoTimer = window.setTimeout(() => this.hideCardInfo(), 2600);
@@ -707,7 +763,12 @@ export class GameUI {
           <div><span>速度</span><b>${u.def.speed}</b></div>
           <div><span>任务</span><b style="font-size:11px">${task}</b></div>
         </div>
-        <div class="sel-meta"><span>站位</span>${m.where}</div>`;
+        <div class="sel-meta"><span>站位</span>${m.where}</div>
+        <div class="sel-orders">
+          <button data-sel-order="advance">进攻</button>
+          <button data-sel-order="hold">固守</button>
+          <button data-sel-order="retreat">撤退</button>
+        </div>`;
       return;
     }
     // 编队汇总：构成 + 平均完整度
@@ -725,7 +786,12 @@ export class GameUI {
       <div class="hp-row"><span>平均完整度</span><b>${avgHp}%</b></div>
       <div class="bar"><i style="width:${avgHp}%"></i></div>
       <div class="sel-meta" style="margin-top:8px"><span>构成</span>${comp}</div>
-      <div class="hint" style="margin-top:6px;display:block">右键/点地编队移动 · F 推进 · H 固守 · R 撤退 · G 集火</div>`;
+      <div class="hint" style="margin-top:6px;display:block">右键/点地编队移动 · F 推进 · H 固守 · R 撤退 · G 集火</div>
+      <div class="sel-orders">
+        <button data-sel-order="advance">进攻</button>
+        <button data-sel-order="hold">固守</button>
+        <button data-sel-order="retreat">撤退</button>
+      </div>`;
   }
 
   // 击杀播报：谁击毁了谁
@@ -821,6 +887,8 @@ export class GameUI {
       const id = (b as HTMLElement).dataset.skill as SkillId;
       b.classList.toggle('aiming', this.game.skillState(id).aiming);
     });
+    const ds = this.hud.querySelector('#drawer-speed');
+    if (ds) ds.textContent = `速度 ${this.game.speedMult}×`;
     this.hud.querySelector('#tool-box')?.classList.toggle('active', this.game.boxSelectMode);
     this.hud.querySelector('#tool-cont')?.classList.toggle('active', this.game.continuousDeploy);
     this.hud.querySelector('#tool-edge')?.classList.toggle('active', this.game.rig.edgeScrollEnabled);

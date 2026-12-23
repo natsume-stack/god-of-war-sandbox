@@ -29,10 +29,10 @@ interface ZoneDef { id:string; name:string; code:string; x:number; z:number; rad
 
 // 5 个战略补给点，分布于两大战线与无人区（扩大战场后重新布局）
 const ZONE_DEFS: ZoneDef[] = [
-  { id:'A', name:'祭坛山脊', code:'ALPHA',   x:-158, z:  84, radius: 30 },
-  { id:'B', name:'河谷渡口', code:'BRAVO',   x:  128, z:  80, radius: 30 },
+  { id:'A', name:'祭坛山脊', code:'ALPHA',   x:-138, z:  84, radius: 30 },
+  { id:'B', name:'东部农场', code:'BRAVO',   x:  128, z:  80, radius: 30 },
   { id:'C', name:'中央无人区', code:'CHARLIE', x:  0, z:   0, radius: 36 },
-  { id:'D', name:'西侧高地', code:'DELTA',   x:-176, z: -80, radius: 30 },
+  { id:'D', name:'西侧高地', code:'DELTA',   x:-138, z: -80, radius: 30 },
   { id:'E', name:'东侧哨站', code:'ECHO',    x: 166, z: -84, radius: 30 },
 ];
 
@@ -124,18 +124,36 @@ export class CaptureZones {
         const dx = u.position.x - z.x, dz = u.position.z - z.z;
         const d2 = dx*dx + dz*dz;
         if (d2 > z.radius*z.radius) continue;
-        // 越靠近中心权重越高；建筑不计入占领
-        const w = u.def.category === 'structure' ? 0 : 1 + (1 - Math.sqrt(d2)/z.radius);
+        // 占领权重：步兵/工兵占地最有效，装甲占地效率低，建筑/空中不计
+        const baseW = u.def.category === 'structure' ? 0
+          : u.def.id === 'engineer' ? 1.45
+          : u.def.category === 'infantry' ? 1.25
+          : u.def.category === 'vehicle' ? 0.72 : 0.9;
+        const w = baseW * (0.65 + 0.35 * (1 - Math.sqrt(d2)/z.radius));
         if (u.team === 'blue') blue += w; else red += w;
       }
       const prevOwner = z.owner;
       z.contested = blue > 0 && red > 0;
-      if (!z.contested) {
-        if (blue > 0) z.progress += dt * (0.055 + Math.min(blue, 5) * 0.035);
-        else if (red > 0) z.progress -= dt * (0.055 + Math.min(red, 5) * 0.035);
-        else {
-          // 无人驻守：缓慢向中立回落（保留一定占领惯性）
-          z.progress *= (1 - dt * 0.012);
+      if (z.contested) {
+        // 争夺不再完全冻结：兵力占优一方缓慢推进，弱势方靠增援翻盘
+        const net = THREE.MathUtils.clamp((blue - red) * 0.012, -0.045, 0.045);
+        z.progress += dt * net;
+      } else if (blue > 0) z.progress += dt * (0.05 + Math.min(blue, 6) * 0.03);
+      else if (red > 0) z.progress -= dt * (0.05 + Math.min(red, 6) * 0.03);
+      else {
+        // 无人驻守：缓慢向中立回落（保留一定占领惯性）
+        z.progress *= (1 - dt * 0.012);
+      }
+      // 补给点补给：己方独占且未争夺时，圈内地面单位缓慢维修/补给（上限 85%），
+      // 让补给点成为前线推进的支点而非纯收入数字；争夺中补给中断
+      if (z.owner && !z.contested) {
+        for (const u of units) {
+          if (!u.alive() || u.team !== z.owner || u.def.air || u.def.id === 'hq'
+              || u.def.category === 'structure' || u.state === 'deploying') continue;
+          const dx = u.position.x - z.x, dz = u.position.z - z.z;
+          if (dx * dx + dz * dz > z.radius * z.radius) continue;
+          const cap = u.maxHp * 0.85;
+          if (u.hp < cap) u.healBy(Math.min(cap - u.hp, dt * (u.def.category === 'vehicle' ? 3.2 : 1.6)));
         }
       }
       z.progress = THREE.MathUtils.clamp(z.progress, -1, 1);
@@ -178,8 +196,21 @@ export class CaptureZones {
     z.pole.rotation.y = 0;
   }
 
+  // 补给收益与前线联动：越深入敌方半场的据点价值越高（前线补给枢纽），
+  // 争夺中收益减半；第 3 个起边际递减，抑制滚雪球
   incomeBonus(team: Team): number {
-    return this.ownedCount(team) * 3.5;
+    const sign = team === 'blue' ? 1 : -1;
+    const values = this.zones.filter(z => z.owner === team).map(z => {
+      const depth = THREE.MathUtils.clamp(-sign * z.z / 120, -1, 1); // 敌方半场为正
+      const v = 3.1 + depth * 1.5 + (z.id === 'C' ? 0.9 : 0);
+      return z.contested ? v * 0.5 : v;
+    }).sort((a, b) => b - a);
+    return values.reduce((sum, v, i) => sum + v * (i < 2 ? 1 : i === 2 ? 0.72 : 0.5), 0);
+  }
+  /** 某点是否处于己方补给圈内（供 Tactical/UI 接线 supplied 状态） */
+  isSupplied(team: Team, x: number, z: number): boolean {
+    return this.zones.some(zn => zn.owner === team && !zn.contested
+      && (x - zn.x) ** 2 + (z - zn.z) ** 2 <= zn.radius * zn.radius);
   }
 
   ownedCount(team: Team): number { return this.zones.filter(z => z.owner === team).length; }
@@ -189,7 +220,7 @@ export class CaptureZones {
   get strategicProgress(): { team: Team | null; ratio: number } {
     const blue = this.ownedCount('blue'), red = this.ownedCount('red');
     const leader: Team | null = blue > red ? 'blue' : red > blue ? 'red' : null;
-    return { team: leader, ratio: THREE.MathUtils.clamp(this.captureT / 45, 0, 1) };
+    return { team: leader, ratio: THREE.MathUtils.clamp(Math.abs(this.captureT) / 45, 0, 1) };
   }
 
   updateVictory(dt: number): Team | null {

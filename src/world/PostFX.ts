@@ -16,24 +16,38 @@ const GradeShader = {
   uniforms: {
     tDiffuse: { value: null as THREE.Texture | null },
     uAspect: { value: 1.6 },
-    uVignette: { value: 0.32 },
-    uSaturation: { value: 0.9 },
+    uVignette: { value: 0.34 },
+    uSaturation: { value: 0.92 },
+    uTime: { value: 0 },
+    uGrain: { value: 0.016 },
   },
   vertexShader: `varying vec2 vUv;
     void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
   fragmentShader: `varying vec2 vUv;
     uniform sampler2D tDiffuse;
     uniform float uAspect; uniform float uVignette; uniform float uSaturation;
+    uniform float uTime; uniform float uGrain;
+    float ghash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7)) + uTime * 61.7) * 43758.5453); }
     void main(){
       vec4 c = texture2D(tDiffuse, vUv);
       float lum = dot(c.rgb, vec3(0.2126, 0.7152, 0.0722));
+      // 电影感 teal-orange（克制版）：阴影青蓝、高光暖橙，中间调保持中性
+      vec3 shadowTint = vec3(0.90, 0.98, 1.10);
+      vec3 highTint = vec3(1.10, 1.0, 0.86);
+      float shW = 1.0 - smoothstep(0.0, 0.5, lum);
+      float hiW = smoothstep(0.5, 1.35, lum);
+      c.rgb *= mix(vec3(1.0), shadowTint, shW * 0.55);
+      c.rgb *= mix(vec3(1.0), highTint, hiW * 0.6);
+      // 轻微 S 曲线：压黑位、提对比，黄昏画面更沉
+      c.rgb = c.rgb * c.rgb * (3.0 - 2.0 * clamp(c.rgb, 0.0, 1.0)) * 0.22 + c.rgb * 0.82;
+      lum = dot(c.rgb, vec3(0.2126, 0.7152, 0.0722));
       c.rgb = mix(vec3(lum), c.rgb, uSaturation);
-      // 冷暖分离：暗部压向冷蓝灰，高光保留暖阳
-      c.rgb += (1.0 - smoothstep(0.0, 0.55, lum)) * vec3(-0.012, 0.0, 0.02);
-      c.rgb += smoothstep(0.55, 1.4, lum) * vec3(0.018, 0.006, -0.014);
+      // 胶片颗粒（暗部更明显，模拟高感光黄昏拍摄）
+      float grain = (ghash(vUv * vec2(1920.0, 1080.0)) - 0.5) * uGrain * (1.3 - clamp(lum, 0.0, 1.0));
+      c.rgb += grain;
       // 暗角：把视线收回战场中央
       vec2 d = (vUv - 0.5) * vec2(uAspect, 1.0);
-      c.rgb *= 1.0 - uVignette * smoothstep(0.45, 1.05, length(d));
+      c.rgb *= 1.0 - uVignette * smoothstep(0.42, 1.02, length(d));
       gl_FragColor = c;
     }`,
 };
@@ -76,10 +90,11 @@ export class PostFX {
     if (!this.bundle) return;
     const high = this.quality === 'high';
     // Bloom 只给炮火/爆炸/太阳高光留辉光，阈值压高避免整屏发雾
-    this.bundle.bloom.strength = high ? 0.3 : 0.16;
+    this.bundle.bloom.strength = high ? 0.34 : 0.2;
     this.bundle.bloom.radius = high ? 0.55 : 0.42;
-    this.bundle.bloom.threshold = high ? 0.88 : 0.92;
-    this.bundle.grade.uniforms.uVignette.value = high ? 0.36 : 0.3;
+    this.bundle.bloom.threshold = high ? 0.84 : 0.88; // 只给火光/晚霞高光
+    this.bundle.grade.uniforms.uVignette.value = high ? 0.38 : 0.32;
+    this.bundle.grade.uniforms.uGrain.value = high ? 0.02 : 0.014;
   }
 
   private async ensureComposer() {
@@ -130,7 +145,10 @@ export class PostFX {
   }
 
   render(dt: number) {
-    if (this.enabled && this.bundle) this.bundle.composer.render(dt);
+    if (this.enabled && this.bundle) {
+      this.bundle.grade.uniforms.uTime.value = performance.now() * 0.001;
+      this.bundle.composer.render(dt);
+    }
     else this.renderer.render(this.scene, this.camera);
   }
 

@@ -6,25 +6,26 @@
 import * as THREE from 'three';
 import { Unit } from '../units/Unit';
 import { UnitDef, Team } from '../units/types';
-import { TRENCH_LINES, lineZ } from './../world/Trenches';
+import { TRENCH_LINES, lineZ, trenchCoverAt } from './../world/Trenches';
 import { Doctrine, FocusZone } from './Command';
 
 export type TacticalRole =
   | 'trench' | 'at' | 'sniper' | 'aa' | 'engineer' | 'apc'
   | 'recon' | 'armor' | 'artillery' | 'ew' | 'air' | 'static';
 
-export type CampaignPhase = 'muster' | 'contact' | 'breakthrough' | 'siege' | 'occupy' | 'defend';
+export type CampaignPhase = 'muster' | 'contact' | 'preparation' | 'breakthrough' | 'siege' | 'occupy' | 'defend';
 
 export const PHASE_LABEL: Record<CampaignPhase, string> = {
   muster: '集结展开',
-  contact: '接敌推进',
-  breakthrough: '纵深突破',
+  contact: '侦察接触',
+  preparation: '炮火准备',
+  breakthrough: '突击突破',
   siege: '合围攻坚',
   occupy: '进驻占领',
   defend: '回防司令部',
 };
 
-export const PHASE_ORDER: CampaignPhase[] = ['muster', 'contact', 'breakthrough', 'siege', 'occupy', 'defend'];
+export const PHASE_ORDER: CampaignPhase[] = ['muster', 'contact', 'preparation', 'breakthrough', 'siege', 'occupy', 'defend'];
 
 const ROLE_BY_ID: Record<string, TacticalRole> = {
   rifle: 'trench', smg: 'trench',
@@ -89,9 +90,37 @@ export interface TacticalContext {
   enemyPhaseFor?: (team: Team) => CampaignPhase;
 }
 
+// 单个单位的战场状态（压制/士气/侦察指示/协同光环）。
+// 压制通过既有 jammedUntil/slowUntil 落地：Combat 已据此降低射速、命中与移速，
+// 因此无需改 Combat 即可生效；其余字段供 UI 显示与父级接线（见 fireSupportFactor）。
+export interface UnitTacticalState {
+  suppression: number;      // 0=无压制 .. 1=被完全压制
+  morale: number;           // 0=崩溃 .. 1=高昂
+  designatedUntil: number;  // 被敌方侦察资产指示到的截止时间（对本单位所属方不利）
+  observed: boolean;        // 当前正被敌方无人机/雷达/狙击观测
+  combinedArms: boolean;    // 步坦协同：步兵与装甲互相掩护
+  aaCover: boolean;         // 处于友方防空掩护圈内
+  engineerCover: boolean;   // 处于工兵抢修范围内
+  supplied: boolean;        // 预留：父级可结合补给点写入，默认 true
+  lastHp: number;
+  routCooldownUntil: number;
+}
+
+const OBSERVER_QUALITY: Record<string, number> = {
+  drone: 1.0, radar: 0.92, sniper: 0.85, tank_light: 0.7, fighter: 0.62, heli: 0.55,
+};
+// 远程曲射/制导火力：无侦察指示时精度受罚
+const INDIRECT = new Set(['artillery', 'mlrs', 'missile_launcher', 'bomber']);
+
 export class TacticalSystem {
   private acc = 999;
   private interval = 1.0;
+  private fxAcc = 999;
+  private fxInterval = 0.25;
+  /** 每单位战场状态，UI/Combat 接线可读 */
+  readonly unitState = new Map<number, UnitTacticalState>();
+  /** 双方火力准备强度 0..1（炮兵存活且有目标指示时累积，突击阶段消耗） */
+  readonly preparation: Record<Team, number> = { blue: 0, red: 0 };
 
   phase: Record<Team, CampaignPhase> = { blue: 'muster', red: 'muster' };
   private phaseSince: Record<Team, number> = { blue: 0, red: 0 };
@@ -105,9 +134,60 @@ export class TacticalSystem {
     this.front = { blue: 104, red: -104 };
     this.strength = { blue: 0, red: 0 };
     this.acc = 999;
+    this.fxAcc = 999;
+    this.unitState.clear();
+    this.preparation.blue = 0; this.preparation.red = 0;
+  }
+
+  stateOf(u: Unit): UnitTacticalState {
+    let st = this.unitState.get(u.id);
+    if (!st) {
+      st = { suppression: 0, morale: 0.85, designatedUntil: 0, observed: false,
+        combinedArms: false, aaCover: false, engineerCover: false, supplied: true,
+        lastHp: u.hp, routCooldownUntil: 0 };
+      this.unitState.set(u.id, st);
+    }
+    return st;
+  }
+  suppressionOf(u: Unit): number { return this.unitState.get(u.id)?.suppression ?? 0; }
+  moraleOf(u: Unit): number { return this.unitState.get(u.id)?.morale ?? 0.85; }
+  /** 目标是否正被 shooter 所属方侦察资产指示（远程火力精度加成条件） */
+  isDesignated(shooter: Unit, target: Unit, now: number): boolean {
+    if (shooter.team === target.team) return false;
+    const st = this.unitState.get(target.id);
+    return !!st && now < st.designatedUntil;
+  }
+  /**
+   * 远程火力精度系数（供 Combat 接线：accuracy *= 本系数，射程可 *= rangeFactor）。
+   * 无指示的间瞄火力打视野外目标：0.55；有指示：1.08；直射武器恒为 1。
+   * 未接线时 Tactical 已用 jammedUntil 脉冲实现近似惩罚（见 updateBattlefieldState）。
+   */
+  fireSupportFactor(shooter: Unit, target: Unit, now: number): { accuracy: number; range: number } {
+    if (!INDIRECT.has(shooter.def.id)) return { accuracy: 1, range: 1 };
+    const d = shooter.position.distanceTo(target.position);
+    if (this.isDesignated(shooter, target, now)) return { accuracy: 1.08, range: 1.12 };
+    if (d <= shooter.def.vision) return { accuracy: 0.92, range: 1 };
+    return { accuracy: 0.55, range: 0.92 };
+  }
+  /** 步坦/防空协同的等效装甲加成（供 Game/Combat 按单位接线 armorBonus） */
+  synergyArmorBonus(u: Unit): number {
+    const st = this.unitState.get(u.id);
+    if (!st) return 0;
+    let b = 0;
+    if (st.combinedArms) b += u.def.category === 'infantry' ? 0.10 : 0.05;
+    if (st.aaCover && u.def.air) b += 0.08;
+    if (st.engineerCover) b += 0.03;
+    return b;
   }
 
   update(dt: number, units: Unit[], ctx: TacticalContext) {
+    // 战场状态（压制/士气/侦察/协同）以 4Hz 更新，与 1Hz 阵型布局解耦
+    this.fxAcc += dt;
+    if (this.fxAcc >= this.fxInterval) {
+      const step = Math.min(this.fxAcc, 0.6);
+      this.fxAcc = 0;
+      this.updateBattlefieldState(step, units, ctx);
+    }
     this.acc += dt;
     if (this.acc < this.interval) return;
     this.acc = 0;
@@ -115,6 +195,119 @@ export class TacticalSystem {
     for (const team of ['blue', 'red'] as Team[]) {
       this.evaluate(team, ctx);
       this.layoutTeam(units, team, ctx, team === 'blue' ? 1 : -1);
+    }
+  }
+
+
+  // ===== 压制 / 士气 / 侦察指示 / 编队协同 =====
+  // 4Hz 结算。压制来源：正被敌方锁定射击（按其 DPS 与溅射加权）+ 近期掉血；
+  // 步兵最易被压制，战壕掩体与步坦协同显著减压；脱离火力后数秒恢复。
+  // 落地方式：压制>0.35 起以占空比脉冲刷新 jammedUntil（射速×~1.5~2.2、命中下降），
+  // 压制>0.55 刷新 slowUntil（移速×0.55）。士气崩溃的步兵自动后撤重整（玩家手动令除外）。
+  private updateBattlefieldState(dt: number, units: Unit[], ctx: TacticalContext) {
+    const now = ctx.elapsed;
+    const alive = units.filter(u => u.alive() && u.state !== 'deploying');
+    // 清理已移除单位的状态，防止 Map 无限增长
+    if (this.unitState.size > alive.length + 24) {
+      const ids = new Set(alive.map(u => u.id));
+      for (const id of this.unitState.keys()) if (!ids.has(id)) this.unitState.delete(id);
+    }
+    // 1) 协同光环与侦察指示（O(n²)，n≤~84 且 4Hz，开销可忽略）
+    for (const u of alive) {
+      const st = this.stateOf(u);
+      st.combinedArms = false; st.aaCover = false; st.engineerCover = false; st.observed = false;
+    }
+    for (const u of alive) {
+      const st = this.stateOf(u);
+      for (const o of alive) {
+        if (o === u) continue;
+        const dx = o.position.x - u.position.x, dz = o.position.z - u.position.z;
+        const d2 = dx * dx + dz * dz;
+        if (o.team === u.team) {
+          const uInf = u.def.category === 'infantry';
+          const uArm = u.def.category === 'vehicle';
+          const oInf = o.def.category === 'infantry';
+          const oArm = o.def.category === 'vehicle';
+          if (d2 < 30 * 30 && ((uInf && oArm) || (uArm && oInf))) st.combinedArms = true;
+          if (o.def.aa && d2 < o.def.range * o.def.range) st.aaCover = true;
+          if (o.def.heal && d2 < 24 * 24) st.engineerCover = true;
+        } else {
+          const q = OBSERVER_QUALITY[o.def.id];
+          if (q && !u.def.air) {
+            const r = o.def.vision * (0.72 + q * 0.38);
+            if (d2 < r * r) {
+              st.observed = true;
+              st.designatedUntil = Math.max(st.designatedUntil, now + 2.5 + q * 3.5);
+            }
+          }
+        }
+      }
+    }
+    // 2) 压制与士气
+    for (const u of alive) {
+      const st = this.stateOf(u);
+      // 来袭火力强度：锁定本单位的敌方 DPS（溅射武器压制权重更高）
+      let incoming = 0;
+      for (const e of alive) {
+        if (e.team === u.team || e.target !== u || e.def.damage <= 0) continue;
+        const d = e.position.distanceTo(u.position);
+        if (d > e.def.range * 1.08) continue;
+        const dps = e.def.damage / Math.max(0.2, e.def.attackInterval);
+        incoming += dps * (e.def.splash >= 12 ? 2.1 : e.def.splash > 0 ? 1.35 : 1);
+      }
+      const hpLoss = Math.max(0, st.lastHp - u.hp) / Math.max(1, u.maxHp);
+      st.lastHp = u.hp;
+      const suscept = u.def.category === 'infantry' ? 1
+        : u.def.category === 'support' ? 0.8
+        : u.def.air ? 0.3
+        : u.def.category === 'structure' ? 0.18 : 0.48;
+      const cover = u.def.air ? 0 : trenchCoverAt(u.position.x, u.position.z);
+      const resist = (1 - cover * 0.55) * (st.combinedArms ? 0.68 : 1) * (st.aaCover && u.def.air ? 0.7 : 1);
+      const gain = (Math.min(1.6, incoming / 55) * 0.34 + hpLoss * 2.6) * suscept * resist;
+      const recover = (incoming > 4 ? 0.035 : 0.16) * (st.engineerCover ? 1.5 : 1);
+      st.suppression = THREE.MathUtils.clamp(st.suppression + (gain - recover) * dt, 0, 1);
+      // 士气：完好度 + 协同 - 压制，向目标值平滑
+      const moraleTarget = THREE.MathUtils.clamp(
+        0.38 + (u.hp / u.maxHp) * 0.52 + (st.combinedArms ? 0.10 : 0)
+        + (st.engineerCover ? 0.05 : 0) - st.suppression * 0.55, 0, 1);
+      st.morale += (moraleTarget - st.morale) * Math.min(1, dt * 0.9);
+      // 压制落地（占空比脉冲，避免二值 jam 过强）：0.35→约30%时间被干扰，0.8→约85%
+      if (st.suppression > 0.35 && u.def.id !== 'hq') {
+        const duty = THREE.MathUtils.clamp((st.suppression - 0.3) * 1.35, 0.15, 0.9);
+        const phase01 = ((now * 1.7 + u.id * 0.37) % 1 + 1) % 1;
+        if (phase01 < duty) u.jammedUntil = Math.max(u.jammedUntil, now + 0.42);
+        if (st.suppression > 0.55) u.slowUntil = Math.max(u.slowUntil, now + 0.42);
+      }
+      // 士气崩溃后撤重整：仅步兵/支援，玩家选中或手动令期间不触发，12 秒冷却
+      const playerControlled = u.isSelected()
+        || (u.orderKind !== 'none' && u.orderKind !== 'doctrine' && now < u.manualUntil);
+      if (!playerControlled && now > st.routCooldownUntil
+          && (u.def.category === 'infantry' || u.def.category === 'support')
+          && st.suppression > 0.8 && st.morale < 0.34 && u.def.speed > 0) {
+        const sign = u.team === 'blue' ? 1 : -1;
+        const half = ctx.fieldHalf - 16;
+        u.moveGoal = new THREE.Vector3(
+          THREE.MathUtils.clamp(u.position.x * 0.82, -half, half), 0,
+          THREE.MathUtils.clamp(u.position.z + sign * 34, -half, half));
+        u.assaultMode = false;
+        u.siegeTarget = null;
+        u.orderKind = 'retreat';
+        u.manualUntil = now + 3.2;
+        st.routCooldownUntil = now + 12;
+        st.suppression = 0.62; // 后撤途中开始恢复，避免连环溃退
+      }
+    }
+    // 3) 火力准备强度：炮兵存活且敌军被指示时累积，突击/攻坚阶段消耗
+    for (const team of ['blue', 'red'] as Team[]) {
+      const guns = alive.filter(u => u.team === team && INDIRECT.has(u.def.id)).length;
+      const designated = alive.some(u => u.team !== team && now < this.stateOf(u).designatedUntil);
+      const phase = this.phase[team];
+      if (phase === 'preparation' && guns > 0) {
+        this.preparation[team] = Math.min(1,
+          this.preparation[team] + dt * (0.035 + guns * 0.012) * (designated ? 1.6 : 0.7));
+      } else if (phase === 'breakthrough' || phase === 'siege') {
+        this.preparation[team] = Math.max(0, this.preparation[team] - dt * 0.02);
+      }
     }
   }
 
@@ -157,7 +350,13 @@ export class TacticalSystem {
     if (cur === 'muster') {
       if (t > 3) next = 'contact';
     } else if (cur === 'contact') {
-      if (since > 12 && adv + bias + opp > need(1.2)) next = 'breakthrough';
+      // 侦察接触后先炮火准备：有炮兵且接触满 14 秒，或兵力明显占优时提前
+      if (since > 14 && adv + bias + opp > need(0.92)) next = 'preparation';
+      else if (since > 30) next = 'preparation';
+    } else if (cur === 'preparation') {
+      // 炮火准备 16~38 秒后发起突击；准备越充分门槛越低，超时强制突击防僵局
+      const prep = this.preparation[team];
+      if ((since > 16 && adv + bias + opp + prep * 0.35 > need(1.18)) || since > 38) next = 'breakthrough';
     } else if (cur === 'breakthrough') {
       if ((since > 14 || hqRatio < 0.85) && adv + bias + opp > need(1.35)) next = 'siege';
     } else if (cur === 'siege') {
@@ -201,6 +400,10 @@ export class TacticalSystem {
         break;
       }
       // 纵深突破：优势越大推进越深；优势不足时先在中线对面压制，不越过当面之敌
+      case 'preparation':
+        // 炮火准备：前沿步兵据壕压制、炮兵前推、装甲在后集结，暂不越过无人区
+        anchor = sign * 34;
+        break;
       case 'breakthrough': {
         const mine = this.strength[team], theirs = this.strength[team === 'blue' ? 'red' : 'blue'];
         const adv = mine / Math.max(1, theirs);
@@ -243,7 +446,7 @@ export class TacticalSystem {
         // 工兵：跟随最近的受损友军抢修
         if (role === 'engineer') {
           const hurt = this.nearestHurt(u, units, team);
-          if (hurt) { u.moveGoal = hurt.position.clone(); u.assaultMode = false; u.siegeTarget = null; continue; }
+          if (hurt) { const a = u.id * 2.399; u.moveGoal = new THREE.Vector3(hurt.position.x + Math.cos(a) * 9, 0, hurt.position.z + Math.sin(a) * 9); u.assaultMode = false; u.siegeTarget = null; continue; }
         }
 
         // 回防：围绕己方司令部环形布防，优先歼灭来犯之敌
@@ -295,7 +498,11 @@ export class TacticalSystem {
           slot++;
         }
         const x = THREE.MathUtils.clamp(xBase + xOff, -half, half);
-        let z = front + sign * Math.max(0, form.depth + depthAdj);
+        // 阶段纵深修正：炮火准备期炮兵前推 32m、装甲后置集结；突击期步坦前出
+        let phaseDepth = 0;
+        if (phase === 'preparation') phaseDepth = role === 'artillery' || role === 'ew' ? -32 : role === 'armor' || role === 'apc' ? 22 : 0;
+        else if (phase === 'breakthrough') phaseDepth = role === 'trench' || role === 'armor' ? -8 : 0;
+        let z = front + sign * Math.max(0, form.depth + depthAdj + phaseDepth);
 
         // 步兵/反坦克/狙击：靠近己方战壕时吸附真实壕线占据掩体
         if (form.trench && !ctx.focus) {
@@ -318,7 +525,8 @@ export class TacticalSystem {
       if (m.team !== team || !m.alive() || m === u) continue;
       if (m.hp >= m.maxHp * 0.9) continue;
       const d = u.position.distanceTo(m.position);
-      if (d < bd && d < 90) { bd = d; best = m; }
+      const prio = d - (m.def.category === 'vehicle' ? 26 : m.def.category === 'structure' ? 12 : 0);
+      if (prio < bd && d < 135) { bd = prio; best = m; }
     }
     return best;
   }

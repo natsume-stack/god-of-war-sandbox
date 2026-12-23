@@ -23,19 +23,32 @@ export interface AiDeps {
   getOwnHq?: () => { x:number; z:number } | null;
   // 敌方单位列表（用于判断司令部是否受威胁）
   getEnemyUnits?: () => { x:number; z:number }[];
+  // 可选接线：敌方兵种构成（父级在 Game.ts 注入后，AI 才能真正出克制单位；
+  // 未注入时仅按敌方地面密度/推进深度推断，见 composeWave）
+  getEnemyComposition?: () => { id: string; category: string; air: boolean }[];
+  // 可选接线：补给点归属计数（争夺优先级），未注入时用 getCaptureTargets 数量推断
+  getCaptureState?: () => { own: number; enemy: number; neutral: number };
 }
 
+// 难度差异不只是钱：新兵反应慢、无侧翼/预备队、构成随机；
+// 精英反应快、会侧翼包抄+保留预备队反冲击+针对构成出克制，经济只略高。
 const DIFF = {
-  recruit: { income: 12, cap: 30, interval: 3.2, aggression: 0.5 },
-  veteran: { income: 18, cap: 40, interval: 2.4, aggression: 0.75 },
-  elite:   { income: 24, cap: 40, interval: 1.7, aggression: 1.0 },
+  recruit: { income: 11, cap: 30, interval: 3.6, aggression: 0.45, flank: false, reserve: false, counter: 0.25, saveForHeavy: 0 },
+  veteran: { income: 16, cap: 40, interval: 2.6, aggression: 0.75, flank: true,  reserve: true,  counter: 0.65, saveForHeavy: 180 },
+  elite:   { income: 19, cap: 42, interval: 2.0, aggression: 1.0,  flank: true,  reserve: true,  counter: 1.0,  saveForHeavy: 260 },
 };
+
+type WaveKind = 'screen' | 'preparation' | 'assault' | 'exploitation' | 'reserve' | 'counter';
+const WAVE_CYCLE: WaveKind[] = ['screen', 'preparation', 'assault', 'assault', 'exploitation', 'preparation', 'assault', 'reserve'];
 
 export class AiCommander {
   private d: AiDeps;
   private diff: typeof DIFF[Difficulty];
   private nextWave = 4;
   private waveIndex = 0;
+  private flankSide = 1;
+  private lastThreat = 0;
+  private reserveHeld = 0;
   private rng: () => number;
   private active = false;
 
@@ -55,88 +68,178 @@ export class AiCommander {
 
   update(dt: number, now: number) {
     if (!this.active) return;
-    this.d.addCreditRate(this.d.team, this.diff.income);   // 写入的是每秒速率，由主循环乘 dt 入账
+    // 逆风动员：己方单位明显少于敌方地面单位时收入小幅提升（上限 +35%），
+    // 优势方不额外加速——克制滚雪球而非橡皮筋翻盘
+    const own = this.d.getUnits(this.d.team);
+    const enemyGround = this.d.getEnemyUnits?.() || [];
+    const behind = enemyGround.length > 0
+      ? Math.min(0.35, Math.max(0, enemyGround.length / Math.max(4, own.length) - 1) * 0.3) : 0;
+    this.d.addCreditRate(this.d.team, this.diff.income * (1 + behind));
 
     if (now < this.nextWave) return;
-    this.nextWave = now + this.diff.interval * (1.0 + this.rng() * 0.4);
+    this.nextWave = now + this.diff.interval * (1.0 + this.rng() * 0.35);
 
     const credit = this.d.getCredit(this.d.team);
     if (credit < 40) return;
-    // 人口上限：避免无限爆兵拖垮帧率
-    if (this.d.getUnits(this.d.team).length >= this.diff.cap) return;
+    if (own.length >= this.diff.cap) return;
 
-    // 构造一个波次：按阶段解锁高阶兵种
-    const wave = this.composeWave(credit);
-    let spent = 0;
     const half = this.d.fieldHalf;
-    // 紧急防守：敌方已逼近己方司令部 → 新部队直接投入司令部周边
     const ownHq = this.d.getOwnHq?.();
     const threat = ownHq
-      ? (this.d.getEnemyUnits?.() || []).filter(e => Math.hypot(e.x - ownHq.x, e.z - ownHq.z) < 140).length
+      ? enemyGround.filter(e => Math.hypot(e.x - ownHq.x, e.z - ownHq.z) < 150).length
       : 0;
     const defending = threat >= 2;
+    const enemyHq = this.d.getEnemyHq?.();
+    // 波次类型：受威胁→反冲击预备队；防线已破→纵深追击；否则按梯队循环
+    let kind: WaveKind = WAVE_CYCLE[this.waveIndex % WAVE_CYCLE.length];
+    if (defending) kind = 'counter';
+    else if (enemyHq?.breached) kind = 'exploitation';
+    else if (kind === 'reserve' && !this.diff.reserve) kind = 'assault';
+    // 攒钱出重型：老兵/精英在突击波前若资金接近重坦门槛且场面不急，跳过一轮
+    if (kind === 'assault' && this.diff.saveForHeavy > 0 && !defending
+        && credit > this.diff.saveForHeavy && credit < 480 && own.length > 14 && this.rng() < 0.5) {
+      this.waveIndex++;
+      return;
+    }
+
+    const wave = this.composeWave(credit, kind, own, enemyGround);
+    const targets = this.d.getCaptureTargets?.() || [];
+    // 补给点争夺：优先最近（对红方即 z 最大/最靠前）的非己方据点
+    const capTarget = targets.length
+      ? [...targets].sort((a, b) => b.z - a.z)[0] : null;
+    if (kind === 'assault' || kind === 'exploitation') this.flankSide *= -1;
 
     for (const def of wave) {
       if (!this.d.spendCredit(this.d.team, def.cost)) break;
-      spent += def.cost;
-      let z: number, x: number;
-      if (defending && ownHq) {
-        const a = this.rng() * Math.PI * 2;
-        const r = 58 + this.rng() * 42;   // 投在包围圈外侧，形成反包围而不是挤进火力圈
-        x = ownHq.x + Math.cos(a) * r;
-        z = ownHq.z + Math.sin(a) * r;
+      let x = 0, z = -160, hold = 0;
+      const jitter = () => (this.rng() - 0.5) * 36;
+      if (kind === 'counter' && ownHq) {
+        // 反冲击：投在包围圈外侧两翼，形成钳形而非挤进火力圈
+        const side = this.rng() < 0.5 ? -1 : 1;
+        x = ownHq.x + side * (86 + this.rng() * 60);
+        z = ownHq.z + 44 + this.rng() * 40;
+        hold = 2.5;
+      } else if (kind === 'reserve' && ownHq) {
+        // 预备队在司令部后方集结待命，hold 到期后由战术系统接管推进
+        x = ownHq.x + jitter() * 1.6;
+        z = ownHq.z - 34 - this.rng() * 26;
+        hold = 13;
+        this.reserveHeld++;
+      } else if (kind === 'preparation') {
+        // 炮火准备梯队：炮兵/导弹/电子战在大后方展开，防空伴随
+        x = jitter() * 3.2;
+        z = -(196 + this.rng() * 52);
+        hold = 9;
+      } else if (kind === 'screen') {
+        // 侦察幕：前出到补给点方向抢点/探路
+        x = capTarget ? capTarget.x + jitter() : jitter() * 4;
+        z = capTarget ? Math.min(-46, capTarget.z - 56) : -(96 + this.rng() * 30);
+        hold = 5;
+      } else if (kind === 'exploitation') {
+        // 纵深追击：快速单位沿侧翼走廊前出
+        const side = this.diff.flank ? this.flankSide : (this.rng() < 0.5 ? -1 : 1);
+        x = side * (half * 0.52 + this.rng() * 50);
+        z = -(70 + this.rng() * 44);
+        hold = 3.5;
       } else {
-        z = -(118 + this.rng() * 90); // 红方集结区：己方前沿壕后方（更靠近战场，接敌更快）
-        x = (this.rng() - 0.5) * (half * 1.1);
+        // 突击梯队：主攻方向偏置一侧（侧翼包抄），步兵装甲同波次协同
+        const bias = this.diff.flank ? this.flankSide * half * 0.34 : 0;
+        x = bias + jitter() * 2.6;
+        z = -(112 + this.rng() * 58);
+        hold = 2;
       }
+      x = Math.max(-half + 14, Math.min(half - 14, x));
+      z = Math.max(-half + 14, Math.min(half - 14, z));
       const u = this.d.spawn(def, this.d.team, x, z);
       this.d.onDeploy(u, true);
-      // 战术站位由 TacticalSystem 统一接管：红方同样遵循步兵据壕、
-      // 装甲侧后梯次、炮兵纵深、突破后突击占领的真实协同，不再各自乱跑。
+      if (hold > 0 && def.speed > 0) {
+        // 集结待命：短暂保护不被战术布局立刻拉走，形成梯队而非一窝蜂
+        u.moveGoal = u.position.clone();
+        u.orderKind = 'doctrine';
+        u.manualUntil = now + hold;
+      }
     }
+    this.lastThreat = threat;
     this.waveIndex++;
   }
 
-  private composeWave(credit: number): UnitDef[] {
+  private composeWave(credit: number, kind: WaveKind, own: Unit[],
+      enemyGround: { x: number; z: number }[]): UnitDef[] {
     const w: UnitDef[] = [];
     const r = this.rng;
     const stage = this.waveIndex;
     const pick = (id: string) => DEF_BY_ID[id];
+    const add = (id: string, n = 1) => { for (let i = 0; i < n; i++) w.push(pick(id)); };
+    const ownCount = (pred: (u: Unit) => boolean) => own.filter(pred).length;
 
-    // 基础步兵班
-    const infantryCount = 2 + Math.floor(r() * 3);
-    for (let i = 0; i < infantryCount; i++) {
-      w.push(pick(r() < 0.5 ? 'rifle' : 'smg'));
+    // ===== 针对构成出克制（有接线时精确，无接线时按密度/深度推断）=====
+    const comp = this.d.getEnemyComposition?.();
+    let enemyArmor = 0, enemyAir = 0, enemyInf = 0, enemyArty = 0;
+    if (comp && comp.length) {
+      for (const e of comp) {
+        if (e.air) enemyAir++;
+        else if (e.category === 'vehicle') enemyArmor++;
+        else if (e.category === 'infantry') enemyInf++;
+        if (e.id === 'artillery' || e.id === 'mlrs' || e.id === 'missile_launcher') enemyArty++;
+      }
+    } else {
+      // 推断：敌方地面单位多且深入（z 大）→ 装甲突击概率高；集群密集 → 炮兵价值高
+      const deep = enemyGround.filter(e => e.z < -90).length;
+      enemyArmor = Math.round(deep * 0.55);
+      enemyInf = Math.max(0, enemyGround.length - enemyArmor);
     }
-    // 反坦克 / 防空
-    if (r() < 0.6) w.push(pick('at'));
-    if (stage > 1 && r() < 0.4) w.push(pick('aa_inf'));
+    const clustered = enemyGround.some(e =>
+      enemyGround.filter(o => Math.hypot(o.x - e.x, o.z - e.z) < 42).length >= 5);
+    const counterRoll = () => r() < this.diff.counter;
 
-    // 装甲
-    if (stage >= 1 && r() < 0.85) {
-      w.push(pick(r() < 0.5 ? 'tank_light' : 'apc'));
+    if (kind === 'screen') {
+      add('drone'); add('tank_light'); add('rifle', 2);
+      if (stage > 1) add('sniper');
+      if (enemyArmor >= 3 && counterRoll()) add('at');
+    } else if (kind === 'preparation') {
+      // 炮火准备：曲射火力 + 电子战 + 防空掩护 + 侦察指示，缺一不可
+      add(r() < 0.55 ? 'artillery' : 'mlrs', stage > 3 && r() < 0.5 ? 2 : 1);
+      if (stage >= 3) add('ew_vehicle');
+      if (stage >= 5 && r() < 0.45) add('missile_launcher');
+      add('aa_vehicle');
+      if (ownCount(u => u.def.id === 'drone') === 0) add('drone');
+      add('rifle', 1);
+    } else if (kind === 'counter') {
+      // 反冲击：反坦克 + 主战坦克 + 工兵抢修，先稳住司令部
+      add('at', enemyArmor >= 3 ? 3 : 2);
+      add('tank_mbt'); add('rifle', 2); add('engineer');
+      if (enemyAir >= 2 && counterRoll()) add('aa_vehicle');
+      if (r() < 0.5) add('bunker');
+    } else if (kind === 'reserve') {
+      add('tank_mbt'); add('apc'); add('rifle', 2); add('engineer');
+      if (stage >= 4 && r() < 0.4) add('tank_heavy');
+    } else if (kind === 'exploitation') {
+      add('tank_light', 2); add('heli');
+      if (enemyAir >= 2 && counterRoll()) add('fighter');
+      else if (stage >= 5 && r() < 0.4) add('bomber');
+      add('smg', 2);
+    } else {
+      // 突击梯队：步坦协同成建制（步兵+步战车+坦克+工兵+伴随防空）
+      add('rifle', 2); add('smg', 1);
+      if (enemyArmor >= 3 && counterRoll()) add('at', 2); else add('at', 1);
+      add('apc');
+      add(stage >= 2 && r() < 0.75 ? 'tank_mbt' : 'tank_light');
+      if (stage >= 4 && credit > 620 && r() < 0.45) add('tank_heavy');
+      add('engineer');
+      if (enemyAir >= 1 && counterRoll()) add('aa_inf');
+      if (clustered && counterRoll()) add('mlrs');
+      if (enemyArty >= 2 && counterRoll()) add('sniper');
+      if (enemyInf >= 8 && counterRoll()) add('heli');
     }
-    if (stage >= 2 && r() < 0.6) w.push(pick('tank_mbt'));
-    if (stage >= 4 && r() < 0.3) w.push(pick('tank_heavy'));
-
-    // 远程火力
-    if (stage >= 1 && r() < 0.55) w.push(pick(r() < 0.5 ? 'artillery' : 'mlrs'));
-    if (stage >= 4 && r() < 0.3) w.push(pick('missile_launcher'));
-
-    // 电子战
-    if (stage >= 3 && r() < 0.3) w.push(pick('ew_vehicle'));
-
-    // 空军
-    if (stage >= 2 && r() < 0.45) {
-      w.push(pick(r() < 0.5 ? 'heli' : 'fighter'));
+    // 新兵构成噪声：随机换掉一个单位，体现指挥失误
+    if (this.diff.counter < 0.4 && w.length > 2 && r() < 0.35) {
+      w[Math.floor(r() * w.length)] = pick(['rifle', 'smg', 'apc'][Math.floor(r() * 3)]);
     }
-    if (stage >= 6 && r() < 0.25) w.push(pick('bomber'));
-
-    // 按费用裁剪至预算
+    // 按预算裁剪：保留梯队骨架（前 4 个优先），其余按顺序取舍
     let sum = 0;
     const out: UnitDef[] = [];
     for (const def of w) {
-      if (sum + def.cost <= credit * 0.85) { out.push(def); sum += def.cost; }
+      if (sum + def.cost <= credit * 0.92) { out.push(def); sum += def.cost; }
     }
     return out.length ? out : [pick('rifle')];
   }

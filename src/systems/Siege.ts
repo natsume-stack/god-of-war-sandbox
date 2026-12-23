@@ -130,7 +130,8 @@ export class SiegeSystem {
 
       // 阶段判定
       const wasBreached = s.breached;
-      s.breached = ratio <= BREACH_RATIO;
+      // 迟滞：突破后需修复到 58% 以上才算防线恢复，避免阈值附近反复横跳
+      s.breached = wasBreached ? ratio <= 0.58 : ratio <= BREACH_RATIO;
       if (s.breached && !wasBreached) this.onBreach(s.team);
 
       // 统计争夺圈内兵力
@@ -139,7 +140,10 @@ export class SiegeSystem {
         if (!u.alive() || u.state === 'deploying' || u.def.air || u.def.id === 'hq') continue;
         const dx = u.position.x - SIEGE_X, dz = u.position.z - s.group.position.z;
         if (dx * dx + dz * dz > SIEGE_RADIUS * SIEGE_RADIUS) continue;
-        const w = u.def.category === 'infantry' ? 1 : u.def.category === 'vehicle' ? 1.6 : 1.3;
+        // 占领权重：步兵/工兵进驻最有效，装甲提供火力掩护但占地效率低
+        const w = u.def.id === 'engineer' ? 1.5
+          : u.def.category === 'infantry' ? 1.25
+          : u.def.category === 'vehicle' ? 0.85 : 1.0;
         if (u.team === s.team) def += w; else atk += w;
       }
       s.attackers = atk; s.defenders = def;
@@ -149,11 +153,12 @@ export class SiegeSystem {
         // 防线完好：占领进度不可推进，缓慢回落
         s.progress = Math.max(0, s.progress - dt * 0.12);
       } else if (s.contested) {
-        // 双方都在场：僵持，略微偏向守方
-        s.progress += (def > atk ? -0.03 : 0.02) * dt;
+        // 争夺按兵力比推进：进攻方需明显占优才能顶着守军读条，守方占优则反推
+        const ratio = atk / Math.max(0.1, def);
+        s.progress += dt * THREE.MathUtils.clamp((ratio - 1.15) * 0.035, -0.05, 0.045);
       } else if (atk > 0) {
-        // 进攻方独占：读条占领
-        const speed = CAPTURE_RATE * Math.min(2.2, 0.55 + atk * 0.22);
+        // 进攻方独占：读条占领（边际递减，堆兵不能瞬间占领）
+        const speed = CAPTURE_RATE * (0.6 + Math.min(1.5, Math.sqrt(atk) * 0.42));
         s.progress += dt * speed;
       } else if (def > 0) {
         // 守方独占：反占领
