@@ -86,6 +86,11 @@ export class Unit {
   private kickT = 0;            // 开火车体后坐震动
   private proneK = 0;           // 步兵卧倒程度 0~1
   private prevHeading = 0;
+  private prevSpeed = 0;
+  private suspPitch = 0;       // 悬挂俯仰（加速抬头/刹车点头，弹簧阻尼）
+  private suspVel = 0;
+  private turretVel = 0;       // 炮塔转向惯性
+  trailTick = Math.random() * 0.2; // 尾迹/履带痕发射节流（Combat 驱动）
   private gunBaseRotX = 0;
 
   constructor(opts: SpawnOpts) {
@@ -243,7 +248,10 @@ export class Unit {
     while (diff > Math.PI) diff -= Math.PI * 2;
     while (diff < -Math.PI) diff += Math.PI * 2;
     const rate = this.def.id.startsWith('tank') ? 1.15 : 2.0;
-    this.parts.turret.rotation.y += THREE.MathUtils.clamp(diff, -rate * dt, rate * dt);
+    // 炮塔惯性：角速度弹簧趋近目标，起转/制动有重量感而非匀速贴合
+    const desiredVel = THREE.MathUtils.clamp(diff * 3.2, -rate, rate);
+    this.turretVel += (desiredVel - this.turretVel) * Math.min(1, dt * 5.5);
+    this.parts.turret.rotation.y += THREE.MathUtils.clamp(this.turretVel * dt, -Math.abs(diff), Math.abs(diff));
     if (this.parts.recoil) {
       const dy = (point.y + 1.2) - (this.group.position.y + this.modelHeight() * 0.75 * this.def.scale);
       const elev = THREE.MathUtils.clamp(Math.atan2(dy, dist), -0.09, 0.34);
@@ -307,7 +315,18 @@ export class Unit {
         // 车辆/建筑残骸：沉降倾斜、炮塔垂落，不再整车翻倒
         this.group.rotation.z = ease * 0.07 * (this.team === 'blue' ? 1 : -1);
         this.group.rotation.x = ease * 0.045;
-        if (this.parts.turret) this.parts.turret.rotation.y += dt * 0.12 * (1 - ease);
+        if (this.parts.turret) {
+          this.parts.turret.rotation.y += dt * 0.12 * (1 - ease);
+          // 殉爆掀炮塔：约 1/3 坦克弹药殉爆，炮塔抛起翻转后砸回车体侧
+          if (this.def.id.startsWith('tank') && this.id % 3 === 0) {
+            const age = now - this.deadAt;
+            const pop = Math.sin(Math.min(1, age / 1.15) * Math.PI);
+            this.parts.turret.position.y = 1.86 + pop * 2.6;
+            this.parts.turret.position.x = pop * 1.1;
+            this.parts.turret.rotation.z = pop * 0.85;
+            this.parts.turret.rotation.y += dt * pop * 2.2;
+          }
+        }
         if (this.parts.recoil) this.parts.recoil.rotation.x = ease * 0.16;
       }
       return;
@@ -383,11 +402,21 @@ export class Unit {
       this.hullPitch += (pitchT - this.hullPitch) * k;
       this.hullRoll += (rollT - this.hullRoll) * k;
     }
+    // 悬挂：纵向加速度驱动俯仰弹簧（加速抬头、刹车点头），路面起伏叠加高频小振
+    if (dt > 0 && !this.def.air && this.def.category !== 'infantry' && this.def.category !== 'structure') {
+      const accel = THREE.MathUtils.clamp((this.speedNow - this.prevSpeed) / dt, -14, 14);
+      const target = THREE.MathUtils.clamp(accel * 0.006, -0.055, 0.055)
+        + Math.sin(this.t * 9 + this.id * 1.7) * 0.006 * Math.min(1, this.speedNow / 6);
+      this.suspVel += ((target - this.suspPitch) * 42 - this.suspVel * 7.5) * dt;
+      this.suspPitch += this.suspVel * dt;
+    }
+    this.prevSpeed = this.speedNow;
     const kick = this.kickT > 0 ? Math.sin((this.kickT / 0.3) * Math.PI) * (this.def.category === 'vehicle' ? 0.028 : 0.012) : 0;
     const hitLean = this.hitT > 0 ? Math.sin(this.hitT * 50) * 0.02 : 0;
     if (this.def.category !== 'infantry' && this.def.id !== 'engineer') {
-      this.group.rotation.x = this.hullPitch - kick + hitLean;
-      this.group.rotation.z = this.hullRoll;
+      this.group.rotation.x = this.hullPitch + this.suspPitch - kick + hitLean
+        + (this.def.id === 'heli' ? Math.sin(this.t * 1.7 + this.id) * 0.018 : 0);
+      this.group.rotation.z = this.hullRoll + (this.def.id === 'heli' ? Math.sin(this.t * 1.3 + this.id * 2.1) * 0.022 : 0);
     }
     // 步兵班组：移动时散开行进摆动，驻足交火时卧倒/低姿
     if (this.parts.squad) {
@@ -397,6 +426,16 @@ export class Unit {
       this.parts.squad.position.y = bob - this.proneK * 0.5;
       this.parts.squad.rotation.x = this.proneK * 0.36; // 向前俯身低姿射击
       const spread = 1 + (this.state === 'moving' ? 0.16 : 0.05);
+      // 班组成员行进相位差：各自起伏/摆臂感/枪口晃动，不再整队同步上下
+      if (this.parts.squadMembers) {
+        const moving = this.state === 'moving' && this.speedNow > 0.4;
+        this.parts.squadMembers.forEach((m, i) => {
+          const ph = this.t * 8.2 + i * 1.93 + this.id;
+          m.position.y = moving ? Math.abs(Math.sin(ph)) * 0.11 : 0;
+          m.rotation.z = moving ? Math.sin(ph) * 0.055 : 0;
+          m.rotation.x = moving ? Math.sin(ph * 0.5) * 0.045 : 0;
+        });
+      }
       this.parts.squad.scale.set(spread, 1 - this.proneK * 0.22, spread);
     }
 

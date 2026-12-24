@@ -5,9 +5,9 @@
 // 各兵种在每个阶段按真实战术角色占据纵深梯次与侧翼，不再一窝蜂挤向同一点。
 import * as THREE from 'three';
 import { Unit } from '../units/Unit';
-import { UnitDef, Team } from '../units/types';
+import { UnitDef, Team, DEF_BY_ID } from '../units/types';
 import { TRENCH_LINES, lineZ, trenchCoverAt } from './../world/Trenches';
-import { Doctrine, FocusZone } from './Command';
+import { Doctrine, FocusZone, CommanderSkillId, SkillRequest } from './Command';
 
 export type TacticalRole =
   | 'trench' | 'at' | 'sniper' | 'aa' | 'engineer' | 'apc'
@@ -104,7 +104,30 @@ export interface TacticalContext {
   // 地雷标记渲染（也可改调 attachScene 一次性注入）
   scene?: THREE.Scene;
   heightAt?: (x: number, z: number) => number;
+  // 空投/增援生成单位（父级接 Game.spawn）；未接线时进 pendingSpawns 队列供父级排空
+  spawnUnit?: (defId: string, team: Team, x: number, z: number) => void;
+  // 技能/天气/反炮兵事件通知（父级做特效与提示）
+  onTacticalEvent?: (kind: string, x: number, z: number, team: Team, text: string) => void;
 }
+
+// ===== 天气 / 增援 / 生成请求 公共类型 =====
+export type WeatherKind = 'clear' | 'gust' | 'rain';
+export interface WeatherState {
+  kind: WeatherKind; label: string; intensity: number; // 0..1
+  windX: number; windZ: number; // 风向量 m/s（烟幕漂移方向，父级特效用）
+  expiresIn: number;
+}
+export interface SpawnRequest { defId: string; team: Team; x: number; z: number; reason: string; }
+export interface ReinforcementPack {
+  id: string; name: string; desc: string; units: string[]; value: number;
+}
+export const REINFORCEMENT_PACKS: ReinforcementPack[] = [
+  { id:'armor', name:'装甲突击群', desc:'主战坦克+步战车+步枪兵，正面突破', units:['tank_mbt','ifv','rifle'], value:570 },
+  { id:'arty', name:'炮兵群', desc:'自行火炮+迫击炮×2+无人机，火力压制', units:['artillery','mortar','mortar','drone'], value:520 },
+  { id:'aa', name:'防空群', desc:'防空车+防空兵×2+雷达，夺取制空', units:['aa_vehicle','aa_inf','aa_inf','radar'], value:500 },
+  { id:'infantry', name:'步兵群', desc:'步枪×2+突击+反坦克+工兵+补给卡车，占点固守',
+    units:['rifle','rifle','smg','at','engineer','supply_truck'], value:380 },
+];
 
 // 单个单位的战场状态（压制/士气/侦察指示/协同光环）。
 // 压制通过既有 jammedUntil/slowUntil 落地：Combat 已据此降低射速、命中与移速，
@@ -142,11 +165,17 @@ export type ObjectiveKind = 'capture' | 'killRadar' | 'holdBridge' | 'armorHunt'
 export interface ObjectiveState {
   kind: ObjectiveKind; text: string; progress: number; target: number;
   reward: number; expiresIn: number; // 秒
+  chainIndex: number; chainLength: number; // 战役目标链进度（0-based）
 }
 interface Objective extends ObjectiveState { deadline: number; zoneId?: string; baseline: number; }
 interface Mine { x: number; z: number; team: Team; ownerId: number; armedAt: number; revealed: boolean; }
 const MINE_CAP_PER_TEAM = 110;
 const VET_THRESHOLDS = [45, 120, 260]; // 晋升 1/2/3 级所需经验
+const CHAIN_LENGTH = 5; // 战役目标链环数，末环大奖
+interface PendingEffect {
+  kind: CommanderSkillId | 'counterBattery'; team: Team; x: number; z: number;
+  nextAt: number; shotsLeft: number; interval: number; radius: number; until: number;
+}
 
 export class TacticalSystem {
   private acc = 999;
@@ -177,6 +206,24 @@ export class TacticalSystem {
   private lastObjectiveKind: ObjectiveKind | null = null;
   private lastNow = 0;
   onObjective: (obj: ObjectiveState, completed: boolean) => void = () => {};
+  // 战役目标链：完成一环奖励递增、下一环更快刷出，末环大奖；过期只退一环
+  private chainIndex = 0;
+  // 天气状态机
+  private weather: { kind: WeatherKind; until: number; intensity: number; windX: number; windZ: number } =
+    { kind: 'clear', until: 110, intensity: 0, windX: 0, windZ: 0 };
+  onWeather: (w: WeatherState) => void = () => {};
+  // 指挥官技能/反炮兵待结算效果
+  private pendingEffects: PendingEffect[] = [];
+  private spawnQueue: SpawnRequest[] = [];
+  // 反炮兵：间瞄单位开火暴露与静止连射计数
+  private artyTrack = new Map<number, { prevCd: number; x: number; z: number; staticShots: number; exposedUntil: number }>();
+  private counterCd: Record<Team, number> = { blue: 0, red: 0 };
+  // 增援三选一
+  private reinfOffers: ReinforcementPack[] | null = null;
+  private reinfExpiresAt = 0;
+  private nextReinfAt = 150;
+  private reinfRound = 0;
+  onReinforcementOffer: (offers: ReinforcementPack[]) => void = () => {};
   onPromotion: (u: Unit, level: number) => void = () => {};
   onMineDetonate: (x: number, z: number, team: Team) => void = () => {};
 
@@ -200,6 +247,11 @@ export class TacticalSystem {
     this.prevAlive.clear(); this.lastTargetOf.clear();
     this.redArmorDeaths = 0; this.redIndirectDeaths = 0;
     this.objective = null; this.nextObjectiveAt = 35; this.lastObjectiveKind = null;
+    this.chainIndex = 0;
+    this.weather = { kind: 'clear', until: 110, intensity: 0, windX: 0, windZ: 0 };
+    this.pendingEffects = []; this.spawnQueue = [];
+    this.artyTrack.clear(); this.counterCd = { blue: 0, red: 0 };
+    this.reinfOffers = null; this.nextReinfAt = 150; this.reinfRound = 0;
     if (this.mineMesh) this.mineMesh.count = 0;
   }
 
@@ -228,7 +280,12 @@ export class TacticalSystem {
   accuracyFactor(u: Unit): number {
     const st = this.unitState.get(u.id);
     if (!st) return 1;
-    return 1 + st.veterancy * 0.07 + (st.commandCover ? 0.08 : 0) + (st.logistics < 0.38 ? -0.12 : 0);
+    let f = 1 + st.veterancy * 0.07 + (st.commandCover ? 0.08 : 0) + (st.logistics < 0.38 ? -0.12 : 0);
+    if (this.weather.kind === 'rain') f *= 0.92;       // 降雨：光学/观瞄受限
+    else if (this.weather.kind === 'gust') f *= 0.96;  // 阵风：弹道漂移
+    const tr = this.artyTrack.get(u.id);               // 炮兵静止连射：阵地被摸清，精度下降
+    if (tr && tr.staticShots >= 3) f *= Math.max(0.78, 1 - (tr.staticShots - 2) * 0.05);
+    return f;
   }
   /** 伤害系数（供 Combat 接线 dmg *= 本系数）：老兵晋升 */
   damageFactor(u: Unit): number { return 1 + this.veterancyOf(u) * 0.08; }
@@ -236,7 +293,8 @@ export class TacticalSystem {
     if (!this.objective) return null;
     const o = this.objective;
     return { kind: o.kind, text: o.text, progress: o.progress, target: o.target,
-      reward: o.reward, expiresIn: Math.max(0, o.deadline - this.lastNow) };
+      reward: o.reward, expiresIn: Math.max(0, o.deadline - this.lastNow),
+      chainIndex: o.chainIndex, chainLength: o.chainLength };
   }
   moraleOf(u: Unit): number { return this.unitState.get(u.id)?.morale ?? 0.85; }
   /** 目标是否正被 shooter 所属方侦察资产指示（远程火力精度加成条件） */
@@ -253,9 +311,10 @@ export class TacticalSystem {
   fireSupportFactor(shooter: Unit, target: Unit, now: number): { accuracy: number; range: number } {
     if (!isIndirect(shooter.def)) return { accuracy: 1, range: 1 };
     const d = shooter.position.distanceTo(target.position);
-    if (this.isDesignated(shooter, target, now)) return { accuracy: 1.08, range: 1.12 };
-    if (d <= shooter.def.vision) return { accuracy: 0.92, range: 1 };
-    return { accuracy: 0.55, range: 0.92 };
+    const wx = this.weather.kind === 'rain' ? 0.9 : this.weather.kind === 'gust' ? 0.95 : 1;
+    if (this.isDesignated(shooter, target, now)) return { accuracy: 1.08 * wx, range: 1.12 };
+    if (d <= shooter.def.vision) return { accuracy: 0.92 * wx, range: 1 };
+    return { accuracy: 0.55 * wx, range: 0.92 };
   }
   /** 步坦/防空协同的等效装甲加成（供 Game/Combat 按单位接线 armorBonus） */
   synergyArmorBonus(u: Unit): number {
@@ -335,7 +394,7 @@ export class TacticalSystem {
             const r = o.def.vision * (0.72 + q * 0.38);
             if (d2 < r * r) {
               st.observed = true;
-              st.designatedUntil = Math.max(st.designatedUntil, now + 2.5 + q * 3.5);
+              st.designatedUntil = Math.max(st.designatedUntil, now + (2.5 + q * 3.5) * (this.weather.kind === 'rain' ? 0.6 : 1));
             }
           }
         }
@@ -433,6 +492,11 @@ export class TacticalSystem {
     // 4) 地雷场与支线目标
     this.updateMines(dt, alive, ctx);
     this.updateObjective(dt, alive, ctx);
+    // 5) 天气 / 反炮兵 / 指挥官技能效果 / 增援波次
+    this.updateWeather(dt, alive, ctx);
+    this.updateCounterBattery(alive, ctx);
+    this.updatePendingEffects(dt, alive, ctx);
+    this.updateReinforcement(alive, ctx);
   }
 
   // ===== 后勤补给线 =====
@@ -662,11 +726,21 @@ export class TacticalSystem {
       this.onObjective(this.objectiveState()!, true);
       this.lastObjectiveKind = o.kind;
       this.objective = null;
-      this.nextObjectiveAt = now + 25;
+      // 目标链推进：末环完成发大奖并开启新一轮（目标量随轮次微增，见 rollObjective）
+      if (this.chainIndex >= CHAIN_LENGTH - 1) {
+        ctx.onObjectiveReward?.('blue', 600, '战役目标链完成：总部嘉奖');
+        ctx.onTacticalEvent?.('chainComplete', 0, 0, 'blue', '战役目标链完成 +600');
+        this.chainIndex = 0;
+        this.nextObjectiveAt = now + 40;
+      } else {
+        this.chainIndex++;
+        this.nextObjectiveAt = now + 12; // 链式动量：下一环更快刷出
+      }
     } else if (now > o.deadline) {
       this.onObjective(this.objectiveState()!, false);
       this.lastObjectiveKind = o.kind;
       this.objective = null;
+      this.chainIndex = Math.max(0, this.chainIndex - 1); // 过期退一环，不清零
       this.nextObjectiveAt = now + 15;
     }
   }
@@ -676,6 +750,7 @@ export class TacticalSystem {
     const mk = (kind: ObjectiveKind, text: string, target: number, reward: number,
       extra: Partial<Objective> = {}): Objective => ({
       kind, text, target, reward, progress: 0, expiresIn: 170,
+      chainIndex: this.chainIndex, chainLength: CHAIN_LENGTH,
       deadline: now + 170, baseline: 0, ...extra,
     });
     const zones = ctx.zonesFor?.() ?? [];
@@ -692,7 +767,258 @@ export class TacticalSystem {
     pool.push(mk('supplyRun', '补给卡车伴随前线，保持平均补给率 ≥75% 达 20 秒', 20, 220));
     const fresh = pool.filter(o => o.kind !== this.lastObjectiveKind);
     const list = fresh.length ? fresh : pool;
-    return list[Math.floor(Math.random() * list.length)] ?? null;
+    const picked = list[Math.floor(Math.random() * list.length)] ?? null;
+    if (picked) {
+      picked.reward = Math.round(picked.reward * (1 + this.chainIndex * 0.35));
+      if (picked.target >= 4) picked.target += this.chainIndex; // 后环猎杀量递增
+      picked.text = `【目标链 ${this.chainIndex + 1}/${CHAIN_LENGTH}】${picked.text}`;
+    }
+    return picked;
+  }
+
+  // ===== 天气状态机：晴 → 阵风/降雨周期轮换 =====
+  weatherState(): WeatherState {
+    const w = this.weather;
+    return { kind: w.kind, intensity: w.intensity, windX: w.windX, windZ: w.windZ,
+      expiresIn: Math.max(0, w.until - this.lastNow),
+      label: w.kind === 'rain' ? '降雨' : w.kind === 'gust' ? '阵风' : '晴朗' };
+  }
+  private updateWeather(dt: number, alive: Unit[], ctx: TacticalContext) {
+    const now = ctx.elapsed;
+    if (now >= this.weather.until) {
+      const prev = this.weather.kind;
+      if (prev === 'clear') {
+        const rain = Math.random() < 0.55;
+        const ang = Math.random() * Math.PI * 2;
+        const spd = rain ? 3 + Math.random() * 3 : 7 + Math.random() * 6;
+        this.weather = { kind: rain ? 'rain' : 'gust',
+          until: now + (rain ? 38 + Math.random() * 22 : 22 + Math.random() * 14),
+          intensity: 0.5 + Math.random() * 0.5,
+          windX: Math.cos(ang) * spd, windZ: Math.sin(ang) * spd };
+      } else {
+        this.weather = { kind: 'clear', until: now + 95 + Math.random() * 65,
+          intensity: 0, windX: 0, windZ: 0 };
+      }
+      const ws = this.weatherState();
+      this.onWeather(ws);
+      ctx.onTacticalEvent?.('weather', 0, 0, 'blue', `天气变化：${ws.label}`);
+    }
+    // 降雨落地：地面单位机动受限（占空比脉冲 slow），扬尘/烟幕由父级按 wind 漂移
+    if (this.weather.kind === 'rain') {
+      for (const u of alive) {
+        if (u.def.air || u.def.category === 'structure' || u.def.speed <= 0) continue;
+        const phase01 = ((now * 0.9 + u.id * 0.41) % 1 + 1) % 1;
+        if (phase01 < 0.3 * this.weather.intensity)
+          u.slowUntil = Math.max(u.slowUntil, now + 0.42);
+      }
+    }
+    void dt;
+  }
+
+  // ===== 反炮兵：间瞄火力开火暴露，静止连射招致反制 =====
+  // 检测：cooldown 跳升 = 刚开火。开火即被敌方声测/雷达指示（designatedUntil），
+  // 同位置连射累计 staticShots；敌方有间瞄火力且反制冷却就绪时，
+  // 以随 staticShots 上升的概率对暴露阵地打一轮反制齐射（延迟落弹）。
+  // 移动 ≥26m 重置计数——打一炮换一个地方是真实收益。
+  private updateCounterBattery(alive: Unit[], ctx: TacticalContext) {
+    const now = ctx.elapsed;
+    for (const u of alive) {
+      if (!isIndirect(u.def) || u.def.damage <= 0) continue;
+      let tr = this.artyTrack.get(u.id);
+      if (!tr) { tr = { prevCd: u.cooldown, x: u.position.x, z: u.position.z, staticShots: 0, exposedUntil: 0 }; this.artyTrack.set(u.id, tr); }
+      const moved = Math.hypot(u.position.x - tr.x, u.position.z - tr.z);
+      if (moved > 26) { tr.staticShots = 0; tr.x = u.position.x; tr.z = u.position.z; }
+      const fired = u.cooldown > tr.prevCd + u.def.attackInterval * 0.5 && !!u.target;
+      tr.prevCd = u.cooldown;
+      if (!fired) continue;
+      tr.staticShots++;
+      tr.exposedUntil = now + 14;
+      const st = this.stateOf(u);
+      st.designatedUntil = Math.max(st.designatedUntil, now + 10); // 阵地暴露给敌方
+      st.observed = true;
+      const enemy: Team = u.team === 'blue' ? 'red' : 'blue';
+      if (now < this.counterCd[enemy]) continue;
+      const enemyGuns = alive.filter(e => e.team === enemy && isIndirect(e.def)
+        && e.position.distanceTo(u.position) < e.def.range * 1.25).length;
+      if (enemyGuns === 0) continue;
+      const p = Math.min(0.85, 0.18 + tr.staticShots * 0.16 + enemyGuns * 0.05);
+      if (Math.random() > p) continue;
+      this.counterCd[enemy] = now + 26;
+      this.pendingEffects.push({ kind: 'counterBattery', team: enemy,
+        x: u.position.x, z: u.position.z, nextAt: now + 3.2,
+        shotsLeft: 3 + Math.min(3, enemyGuns), interval: 0.45, radius: 20, until: now + 8 });
+      ctx.onTacticalEvent?.('counterBattery', u.position.x, u.position.z, enemy,
+        enemy === 'red' ? '敌方反炮兵火力来袭！' : '我方反炮兵锁定敌炮兵阵地');
+    }
+    // 清理阵亡炮兵的追踪
+    if (this.artyTrack.size > 40) {
+      const ids = new Set(alive.map(u => u.id));
+      for (const id of this.artyTrack.keys()) if (!ids.has(id)) this.artyTrack.delete(id);
+    }
+  }
+  /** 当前暴露中的敌方炮兵阵地（供 AI/玩家集火接线） */
+  counterBatteryTargets(team: Team, units: Unit[]): { x: number; z: number; unitId: number }[] {
+    const now = this.lastNow;
+    const out: { x: number; z: number; unitId: number }[] = [];
+    for (const u of units) {
+      if (u.team === team || !u.alive() || !isIndirect(u.def)) continue;
+      const tr = this.artyTrack.get(u.id);
+      if (tr && now < tr.exposedUntil) out.push({ x: u.position.x, z: u.position.z, unitId: u.id });
+    }
+    return out;
+  }
+
+  // ===== 指挥官技能执行（Command.useSkill 的 request 交到这里）=====
+  applyCommanderSkill(req: SkillRequest, units: Unit[], now: number) {
+    const alive = units.filter(u => u.alive());
+    switch (req.id) {
+      case 'reconScan':
+        for (const u of alive) if (u.team !== req.team && !u.def.air) {
+          const st = this.stateOf(u);
+          st.designatedUntil = Math.max(st.designatedUntil, now + 8);
+          st.observed = true;
+        }
+        break;
+      case 'cluster':
+        this.pendingEffects.push({ kind: 'cluster', team: req.team, x: req.x, z: req.z,
+          nextAt: now + 1.8, shotsLeft: 14, interval: 0.17, radius: 46, until: now + 6 });
+        break;
+      case 'emp':
+        this.pendingEffects.push({ kind: 'emp', team: req.team, x: req.x, z: req.z,
+          nextAt: now + 1.0, shotsLeft: 1, interval: 0, radius: 55, until: now + 2 });
+        break;
+      case 'fieldRepair':
+        this.pendingEffects.push({ kind: 'fieldRepair', team: req.team, x: req.x, z: req.z,
+          nextAt: now + 0.6, shotsLeft: 8, interval: 0.5, radius: 48, until: now + 6 });
+        break;
+      case 'airdrop': {
+        const pack = ['rifle', 'rifle', 'smg', 'at', 'engineer'];
+        pack.forEach((defId, i) => {
+          const a = i * 2.399;
+          this.requestSpawn(defId, req.team,
+            req.x + Math.cos(a) * 9, req.z + Math.sin(a) * 9, 'airdrop');
+        });
+        break;
+      }
+    }
+  }
+
+  private requestSpawn(defId: string, team: Team, x: number, z: number, reason: string) {
+    if (!DEF_BY_ID[defId]) return;
+    this.spawnQueue.push({ defId, team, x, z, reason });
+  }
+  /** 父级每帧排空生成队列（ctx.spawnUnit 已接线时 Tactical 内部自动排空） */
+  drainSpawns(): SpawnRequest[] {
+    const out = this.spawnQueue; this.spawnQueue = []; return out;
+  }
+
+  private updatePendingEffects(dt: number, alive: Unit[], ctx: TacticalContext) {
+    const now = ctx.elapsed;
+    // 生成队列：有 spawnUnit 回调则立即生成，否则留给父级 drainSpawns
+    if (ctx.spawnUnit && this.spawnQueue.length) {
+      for (const s of this.spawnQueue) ctx.spawnUnit(s.defId, s.team, s.x, s.z);
+      this.spawnQueue = [];
+    }
+    for (let i = this.pendingEffects.length - 1; i >= 0; i--) {
+      const e = this.pendingEffects[i];
+      if (now > e.until || e.shotsLeft <= 0) { this.pendingEffects.splice(i, 1); continue; }
+      if (now < e.nextAt) continue;
+      e.nextAt = now + e.interval;
+      e.shotsLeft--;
+      if (e.kind === 'cluster' || e.kind === 'counterBattery') {
+        // 逐发落点在区域内随机：集束反步兵、反炮兵打阵地（对间瞄/支援加伤）
+        const a = Math.random() * Math.PI * 2;
+        const r = Math.sqrt(Math.random()) * e.radius;
+        const ix = e.x + Math.cos(a) * r, iz = e.z + Math.sin(a) * r;
+        ctx.onTacticalEvent?.(e.kind, ix, iz, e.team, '');
+        for (const u of alive) {
+          if (u.team === e.team || u.def.air || u.def.id === 'hq') continue;
+          const d = Math.hypot(u.position.x - ix, u.position.z - iz);
+          const splash = e.kind === 'cluster' ? 13 : 16;
+          if (d > splash) continue;
+          const fall = 1 - (d / splash) * 0.6;
+          let dmg = e.kind === 'cluster'
+            ? (u.def.category === 'infantry' ? 62 : u.def.category === 'support' ? 48
+              : u.def.category === 'structure' ? 18 : 22)
+            : (isIndirect(u.def) || u.def.category === 'support' ? 78 : 40);
+          dmg *= fall * (1 - u.def.armor * 0.5);
+          this.lastTargetOf.delete(u.id);
+          u.applyDamage(dmg, now);
+          const st = this.stateOf(u);
+          st.suppression = Math.min(1, st.suppression + 0.3);
+        }
+      } else if (e.kind === 'emp') {
+        ctx.onTacticalEvent?.('emp', e.x, e.z, e.team, '电磁脉冲释放');
+        for (const u of alive) {
+          if (u.team === e.team || u.def.id === 'hq') continue;
+          if (Math.hypot(u.position.x - e.x, u.position.z - e.z) > e.radius) continue;
+          const dur = u.def.id === 'drone' || u.def.id === 'loitering' ? 9 : 6;
+          u.jammedUntil = Math.max(u.jammedUntil, now + dur);
+          u.slowUntil = Math.max(u.slowUntil, now + 3);
+          if (u.def.id === 'drone' || u.def.id === 'loitering') u.applyDamage(45, now);
+        }
+      } else if (e.kind === 'fieldRepair') {
+        for (const u of alive) {
+          if (u.team !== e.team || u.def.id === 'hq') continue;
+          if (Math.hypot(u.position.x - e.x, u.position.z - e.z) > e.radius) continue;
+          const cap = u.maxHp * 0.95;
+          if (u.hp < cap) u.healBy(Math.min(cap - u.hp, 20)); // 8 跳 × 20 = 160
+        }
+      }
+    }
+    void dt;
+  }
+
+  // ===== 增援波次三选一（每 ~170 秒或阶段推进时刷出，AI 同步对等增援）=====
+  reinforcementState(): { offers: ReinforcementPack[]; expiresIn: number; round: number } | null {
+    if (!this.reinfOffers) return null;
+    return { offers: this.reinfOffers, round: this.reinfRound,
+      expiresIn: Math.max(0, this.reinfExpiresAt - this.lastNow) };
+  }
+  /** 玩家选择增援包：蓝方在己方半场生成，红方 20 秒后获得随机对等包（平衡） */
+  chooseReinforcement(packId: string, ctx: TacticalContext): boolean {
+    if (!this.reinfOffers) return false;
+    const pack = this.reinfOffers.find(p => p.id === packId);
+    if (!pack) return false;
+    const half = ctx.fieldHalf - 30;
+    const drop = (p: ReinforcementPack, team: Team, reason: string) => {
+      const hq = ctx.ownHqFor(team);
+      const bx = hq ? hq.position.x : 0;
+      const bz = hq ? hq.position.z + (team === 'blue' ? -46 : 46) : (team === 'blue' ? half * 0.7 : -half * 0.7);
+      p.units.forEach((defId, i) => {
+        const a = i * 2.399;
+        this.requestSpawn(defId, team,
+          THREE.MathUtils.clamp(bx + Math.cos(a) * 16, -half, half),
+          THREE.MathUtils.clamp(bz + Math.sin(a) * 16, -half, half), reason);
+      });
+    };
+    drop(pack, 'blue', 'reinforcement');
+    const mirror = REINFORCEMENT_PACKS[Math.floor(Math.random() * REINFORCEMENT_PACKS.length)];
+    // 红方对等增援延迟入场：用 pendingEffects 的 until 做计时器太绕，直接排队并标注，
+    // 父级若接 spawnUnit 则立即生成（红方在自家半场，威胁可控）
+    drop(mirror, 'red', 'reinforcement-mirror');
+    ctx.onTacticalEvent?.('reinforcement', 0, 0, 'blue',
+      `增援抵达：${pack.name}（敌方同步获得${mirror.name}）`);
+    this.reinfOffers = null;
+    this.reinfRound++;
+    this.nextReinfAt = ctx.elapsed + 170;
+    return true;
+  }
+  private updateReinforcement(alive: Unit[], ctx: TacticalContext) {
+    const now = ctx.elapsed;
+    if (this.reinfOffers && now > this.reinfExpiresAt) {
+      this.reinfOffers = null; // 过期作废，双方都不发
+      this.nextReinfAt = now + 90;
+      ctx.onTacticalEvent?.('reinforcementExpired', 0, 0, 'blue', '增援窗口已过期');
+      return;
+    }
+    if (!this.reinfOffers && now >= this.nextReinfAt && alive.length > 6) {
+      const pool = [...REINFORCEMENT_PACKS].sort(() => Math.random() - 0.5);
+      this.reinfOffers = pool.slice(0, 3);
+      this.reinfExpiresAt = now + 45;
+      this.onReinforcementOffer(this.reinfOffers);
+      ctx.onTacticalEvent?.('reinforcementOffer', 0, 0, 'blue', '增援波次可选：三选一');
+    }
   }
 
   // 兵力：按造价×完好度累计（造价是战力代理）

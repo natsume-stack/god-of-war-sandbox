@@ -47,6 +47,42 @@ export const SKILL_DEFS: Record<SkillId, SkillDef> = {
     desc: '沿进攻方向 6 枚航弹线性覆盖，威力大，注意友军伤害' },
 };
 
+
+// ===== 元进度 / 成就 / 设置（localStorage 持久化） =====
+export interface MetaStats {
+  games: number; wins: number; kills: number; armorKills: number; captures: number;
+  objectives: number; deployed: number; bestScore: number; bestRank: string;
+  achievements: Record<string, number>; // id -> 解锁时间戳
+}
+export interface GameSettings { shake: boolean; healthBars: boolean; }
+export interface AudioVolume { master: number; sfx: number; music: number; }
+export interface AchievementDef { id: string; name: string; desc: string; icon: string; }
+export const ACHIEVEMENTS: AchievementDef[] = [
+  { id:'first_win', name:'首战告捷', desc:'赢得第一场战斗', icon:'★' },
+  { id:'armor_50', name:'装甲猎手', desc:'累计击毁 50 辆敌方装甲/载具', icon:'◎' },
+  { id:'capture_20', name:'补给线之王', desc:'累计占领 20 处补给点', icon:'⬢' },
+  { id:'veteran_max', name:'王牌部队', desc:'培养出一支老兵 Lv.3 单位', icon:'♛' },
+  { id:'flawless', name:'零损失攻坚', desc:'无一损失赢得战斗', icon:'◆' },
+  { id:'blitz', name:'闪电攻坚', desc:'8 分钟内赢得战斗', icon:'⚡' },
+  { id:'kills_100', name:'百人斩', desc:'累计击毁 100 个敌方单位', icon:'✦' },
+  { id:'objectives_10', name:'任务专家', desc:'累计完成 10 个支线目标', icon:'✔' },
+  { id:'deployed_100', name:'大军集结', desc:'累计部署 100 个单位', icon:'⬣' },
+  { id:'elite_win', name:'精英克星', desc:'在精英难度下获胜', icon:'♞' },
+  { id:'rank_s', name:'S 级指挥官', desc:'单场结算获得 S 评级', icon:'S' },
+  { id:'wins_10', name:'常胜将军', desc:'累计赢得 10 场战斗', icon:'♜' },
+];
+export interface BattleReport {
+  win: boolean; reason: string; time: number; killed: number; lost: number; deployed: number;
+  score: number; rank: string; kdRatio: number; objectivesDone: number; captures: number;
+  skillsUsed: number; killsByCat: Record<string, number>; lostByCat: Record<string, number>;
+  mvp: { name: string; code: string; kills: number } | null;
+}
+function loadJson<T>(key: string, fallback: T): T {
+  try { const v = localStorage.getItem(key); return v ? { ...fallback, ...JSON.parse(v) } : fallback; }
+  catch { return fallback; }
+}
+function saveJson(key: string, v: unknown) { try { localStorage.setItem(key, JSON.stringify(v)); } catch {} }
+
 interface PendingStrike {
   kind: SkillId; team: Team; x: number; z: number;
   nextAt: number; shotsLeft: number; interval: number; marker: THREE.Group;
@@ -124,6 +160,7 @@ export class Game {
   private sunLight: THREE.DirectionalLight | null = null;
   private fpsEma = 60;
   private aimingSkill: SkillId | null = null;
+  private aimingCommander: string | null = null;
   private skillCdUntil: Record<SkillId, number> = { artillery: 0, smoke: 0, airstrike: 0 };
   private pendingStrikes: PendingStrike[] = [];
   private smokeZones: SmokeZone[] = [];
@@ -136,6 +173,22 @@ export class Game {
   private lastTime = 0;
   private kills: Record<Team, number> = { blue: 0, red: 0 };
   private stats = { deployed: 0 };
+  /** 设置（震屏/血条），localStorage: war_settings */
+  settings: GameSettings = loadJson('war_settings', { shake: true, healthBars: true });
+  /** 音量 0~1（主/音效/音乐），localStorage: war_audio_volume；父级接 Audio 时读此字段 */
+  audioVolume: AudioVolume = loadJson('war_audio_volume', { master: 0.8, sfx: 0.8, music: 0.5 });
+  /** 元进度战绩，localStorage: war_meta */
+  meta: MetaStats = loadJson('war_meta', { games:0, wins:0, kills:0, armorKills:0, captures:0,
+    objectives:0, deployed:0, bestScore:0, bestRank:'—', achievements:{} });
+  private battle = this.freshBattle();
+  private incomeRateBlue = 0;
+  /** 受击方向标记（UI 红弧）：angle 为屏幕方位角（弧度，0=正上，顺时针） */
+  hitMarkers: { angle: number; at: number }[] = [];
+  private freshBattle() {
+    return { killsByCat: {} as Record<string, number>, lostByCat: {} as Record<string, number>,
+      mvpKills: new Map<number, { name: string; code: string; kills: number }>(),
+      objectivesDone: 0, captures: 0, skillsUsed: 0 };
+  }
   private hostIsBlue = true;
   private sandboxMode = false;
   private disposed = false;
@@ -197,8 +250,14 @@ export class Game {
     this.command.onOrder = (text) => this.ui.toast(text, 'good');
 
     this.capture = new CaptureZones(this.scene, this.terrain.heightAt);
-    this.capture.onCapture = (z, team) => this.ui.toast(
-      `${team === 'blue' ? '蓝军' : '红军'}控制了补给点 ${z.name}（${z.code}），收入提升`, team === 'blue' ? 'good' : 'warn');
+    this.capture.onCapture = (z, team) => {
+      this.ui.toast(`${team === 'blue' ? '蓝军' : '红军'}控制了补给点 ${z.name}（${z.code}），收入提升`, team === 'blue' ? 'good' : 'warn');
+      if (team === 'blue') {
+        this.battle.captures++; this.meta.captures++; this.saveMeta();
+        if (this.meta.captures >= 20) this.unlockAchievement('capture_20');
+        this.ui?.onBattleEvent?.('capture');
+      }
+    };
     this.capture.onContested = (z) => {
       if (this.elapsed - (this.lastContestToast || 0) > 12) {
         this.lastContestToast = this.elapsed;
@@ -237,11 +296,12 @@ export class Game {
         // 近处重火器与爆炸触发镜头震动
         if (kind === 'explosion' || kind === 'artillery' || kind === 'cannon') {
           const att = Math.max(0, 1 - dist / 420);
-          if (att > 0.05) this.rig.shake(att * power * (kind === 'explosion' ? 1.5 : 0.7));
+          if (att > 0.05 && this.settings.shake) this.rig.shake(att * power * (kind === 'explosion' ? 1.5 : 0.7));
         }
       },
     });
 
+    this.audio.setVolumes?.({ master: this.audioVolume.master, sfx: this.audioVolume.sfx, music: this.audioVolume.music });
     this.platform = new Platform();
     this.ui = new GameUI(this);
     // 科技/目标/晋升接线
@@ -250,12 +310,30 @@ export class Game {
       if (r.ok) { this.credit.blue -= r.cost; this.ui.toast(`科技升级完成 Lv.${r.level}`, 'good'); }
       else this.ui.toast(r.reason || '无法升级', 'bad');
       this.refreshTechUi();
+    this.tactical.onReinforcementOffer = (offers) => {
+      this.audio.playRadio?.('objective');
+      this.ui.renderReinforcement(offers.map(o => ({ id: o.id, name: o.name, desc: o.desc })), (id) => {
+        this.tactical.chooseReinforcement(id, this.tacticalCtx());
+        this.ui.toast('增援已抵达战场', 'good');
+      });
+    };
+    this.tactical.onWeather = (w) => {
+      this.ui.setWeather(w.kind === 'clear' ? '' : w.label);
+      if (w.kind !== 'clear') this.ui.toast(`天气变化：${w.label}`, 'warn');
+    };
     };
     this.tactical.onPromotion = (u, level) => {
-      if (u.team === 'blue') this.ui.toast(`${u.def.name} 晋升老兵 Lv.${level}`, 'good');
+      if (u.team === 'blue') {
+        this.ui.toast(`${u.def.name} 晋升老兵 Lv.${level}`, 'good');
+        if (level >= 3) this.unlockAchievement('veteran_max');
+      }
     };
     this.tactical.onObjective = (o, done) => {
       this.ui.toast(done ? `目标完成：${o.text}` : `目标过期：${o.text}`, done ? 'good' : 'bad');
+      if (done) {
+        this.battle.objectivesDone++; this.meta.objectives++; this.saveMeta();
+        if (this.meta.objectives >= 10) this.unlockAchievement('objectives_10');
+      }
     };
     this.refreshTechUi();
 
@@ -284,6 +362,9 @@ export class Game {
           const hq = this.units.find(u => u.def.id === 'hq' && u.team === 'red');
           return hq && hq.alive() ? { x: hq.position.x, z: hq.position.z } : null;
         },
+        getEnemyUnitsFull: () => this.units.filter(u => u.team === 'blue' && u.alive()),
+        getVeterancy: (u: any) => this.tactical.veterancyOf(u),
+        getOwnCapturePoints: () => this.capture.zones.filter(z => z.owner === 'red').map(z => ({ x: z.x, z: z.z })),
         getEnemyComposition: () => this.units
           .filter(u => u.team === 'blue' && u.alive() && u.def.id !== 'hq')
           .map(u => ({ id: u.def.id, category: u.def.category, air: u.def.air })),
@@ -363,6 +444,7 @@ export class Game {
       const sb = this.tactical.strength.blue, sr = this.tactical.strength.red;
       const blueBoost = 1 + Math.min(0.8, Math.max(0, sr / Math.max(1, sb) - 1) * 0.45);
       const redBoost = 1 + Math.min(0.8, Math.max(0, sb / Math.max(1, sr) - 1) * 0.45);
+      this.incomeRateBlue = (12 * this.command.incomeMultiplier() + this.capture.incomeBonus('blue')) * blueBoost;
       this.credit.blue += (12 * this.command.incomeMultiplier() + this.income.blue + this.capture.incomeBonus('blue')) * dt * blueBoost;
       // PVE：红方收入 = AI 指挥官基础拨款 + 补给点加成（income.red 由 AI 写入速率）
       this.credit.red += ((this.mode === 'pve' ? 0 : 10) + this.income.red + this.capture.incomeBonus('red')) * dt * redBoost;
@@ -372,39 +454,7 @@ export class Game {
 
       this.ai?.update(dt, this.elapsed);
       // 战术阵型系统：按兵种角色把全军排布到真实战场站位（步兵据壕/装甲侧后/炮兵纵深）
-      this.tactical.update(dt, this.units, {
-        doctrine: this.command.doctrine,
-        focus: this.command.focus,
-        fieldHalf: FIELD_SIZE / 2,
-        elapsed: this.elapsed,
-        enemyHqFor: (team) => this.units.find(u => u.def.id === 'hq' && u.team !== team) || null,
-        breachedFor: (team) => {
-          const s = this.siege.states.find(st => st.team !== team); // 敌方 HQ = 我要攻的
-          return !!s?.breached;
-        },
-        ownHqFor: (team) => this.units.find(u => u.def.id === 'hq' && u.team === team) || null,
-        enemyPhaseFor: (team) => this.tactical.phase[team === 'blue' ? 'red' : 'blue'],
-        supplyPointsFor: (team) => this.capture.supplyPoints(team),
-        supplyRadiusMul: this.command.supplyRadiusFactor(),
-        zonesFor: () => this.capture.zones.map(z => ({ id: z.id, name: z.name, x: z.x, z: z.z, owner: z.owner, progress: z.progress })),
-        bridgePos: this.terrain.landmarks.bridge,
-        scene: this.scene,
-        heightAt: this.terrain.heightAt,
-        onObjectiveReward: (team, pts, text) => {
-          this.credit[team] += pts;
-          if (team === 'blue') this.ui.toast(`支线目标完成 +${pts}：${text}`, 'good');
-        },
-        threatFor: (team) => {
-          const hq = this.units.find(u => u.def.id === 'hq' && u.team === team);
-          if (!hq || !hq.alive()) return 0;
-          let n = 0;
-          for (const u of this.units) {
-            if (u.team === team || !u.alive() || u.def.air || u.def.id === 'hq') continue;
-            if (u.position.distanceTo(hq.position) < 150) n++;
-          }
-          return n;
-        },
-      });
+      this.tactical.update(dt, this.units, this.tacticalCtx());
       // 学说常驻令：全线进攻/重点突破/固守真正驱动部队推进（内部节流刷新，
       // 不覆盖玩家手动令与当前选中编队）
       const enemyHq = this.units.find(u => u.def.id === 'hq' && u.team === 'red' && u.alive()) || null;
@@ -437,7 +487,11 @@ export class Game {
     this.camera.getWorldQuaternion(this.camQuat);
     this.ui.update(realDt);
     this.techUiTimer -= realDt;
-    if (this.techUiTimer <= 0) { this.techUiTimer = 1; this.refreshTechUi(); }
+    if (this.techUiTimer <= 0) { this.techUiTimer = 1; this.refreshTechUi();
+      const engaged = this.units.filter(u => u.alive() && u.target && u.def.id !== 'hq').length;
+      const breached = this.siege.states.some(s => s.breached) ? 0.35 : 0;
+      this.audio.setIntensity?.(this.gameOver ? 0.1 : Math.min(1, engaged / 26 + breached));
+    }
     this.postfx.render(dt);
   };
 
@@ -456,7 +510,7 @@ export class Game {
 
   /** 瞄准/部署/框选时单指拖动用于瞄准或拉框，不平移地图（双指仍可平移缩放） */
   private refreshTouchPan() {
-    this.rig.setTouchPanEnabled(!this.boxSelectMode && !this.selectedCard && !this.aimingSkill && !this.command.placingFocus);
+    this.rig.setTouchPanEnabled(!this.boxSelectMode && !this.selectedCard && !this.aimingSkill && !this.aimingCommander && !this.command.placingFocus);
   }
   private clearPendingAim() {
     this.pendingAim = null;
@@ -475,7 +529,8 @@ export class Game {
       return; // 全部失败（非法区/点数不足）保留落点，可改点位置
     }
     this.clearPendingAim();
-    if (p.kind === 'skill' && this.aimingSkill) this.fireSkill(this.aimingSkill, p.x, p.z);
+    if (p.kind === 'skill' && this.aimingCommander) this.fireCommander(this.aimingCommander, p.x, p.z);
+    else if (p.kind === 'skill' && this.aimingSkill) this.fireSkill(this.aimingSkill, p.x, p.z);
     else if (p.kind === 'focus') this.applyFocusPoint(p.x, p.z);
   }
   private applyFocusPoint(x: number, z: number) {
@@ -491,6 +546,53 @@ export class Game {
   getActiveCard(): UnitDef | null { return this.selectedCard; }
 
   // ===== 画质调度接线 =====
+  private tacticalCtx(): any {
+    return {
+      doctrine: this.command.doctrine,
+      focus: this.command.focus,
+      fieldHalf: FIELD_SIZE / 2,
+      elapsed: this.elapsed,
+      enemyHqFor: (team: Team) => this.units.find(u => u.def.id === 'hq' && u.team !== team) || null,
+      breachedFor: (team: Team) => {
+        const s = this.siege.states.find(st => st.team !== team);
+        return !!s?.breached;
+      },
+      ownHqFor: (team: Team) => this.units.find(u => u.def.id === 'hq' && u.team === team) || null,
+      enemyPhaseFor: (team: Team) => this.tactical.phase[team === 'blue' ? 'red' : 'blue'],
+      spawnUnit: (defId: string, team: Team, x: number, z: number) => { const u = this.spawn(DEF_BY_ID[defId], team, x, z); this.onDeploy(u, true); },
+      onTacticalEvent: (kind: string, x: number, z: number, team: Team, text?: string) => {
+        if (text) this.ui.toast(text, team === 'blue' ? 'good' : 'warn');
+        if (kind === 'cluster' || kind === 'counterBattery') {
+          const p = new THREE.Vector3(x, this.terrain.heightAt(x, z) + 1, z);
+          this.effects.explosion(p, 1.6, { ground: true, groundY: p.y - 1 });
+          this.audio.play('explosion', this.camera.position.distanceTo(p));
+        } else if (kind === 'emp') {
+          this.effects.jamPulse(new THREE.Vector3(x, this.terrain.heightAt(x, z) + 2, z), 55, 0x7ab8ff);
+        }
+      },
+      supplyPointsFor: (team: Team) => this.capture.supplyPoints(team),
+      supplyRadiusMul: this.command.supplyRadiusFactor(),
+      zonesFor: () => this.capture.zones.map(z => ({ id: z.id, name: z.name, x: z.x, z: z.z, owner: z.owner, progress: z.progress })),
+      bridgePos: this.terrain.landmarks.bridge,
+      scene: this.scene,
+      heightAt: this.terrain.heightAt,
+      onObjectiveReward: (team: Team, pts: number, text: string) => {
+        this.credit[team] += pts;
+        if (team === 'blue') { this.ui.toast(`支线目标完成 +${pts}：${text}`, 'good'); this.audio.playRadio?.('objective'); }
+      },
+      threatFor: (team: Team) => {
+        const hq = this.units.find(u => u.def.id === 'hq' && u.team === team);
+        if (!hq || !hq.alive()) return 0;
+        let n = 0;
+        for (const u of this.units) {
+          if (u.team === team || !u.alive() || u.def.air || u.def.id === 'hq') continue;
+          if (u.position.distanceTo(hq.position) < 150) n++;
+        }
+        return n;
+      },
+    };
+  }
+
   private refreshTechUi() {
     if (!this.ui) return;
     this.ui.renderTech(this.command.techState().map(t => ({
@@ -498,6 +600,11 @@ export class Game {
       cost: t.nextCost ?? undefined, level: t.level, maxLevel: t.maxLevel,
       disabled: t.nextCost == null || this.credit.blue < t.nextCost,
     })));
+    this.ui.renderCommanderSkills(
+      this.command.skillsState(this.elapsed, this.credit.blue).map(s => ({
+        id: s.id, name: `${s.name} ${s.code}`, desc: s.desc, cost: s.cost,
+        cdLeft: s.cdLeft, disabled: !s.ready,
+      })), (id) => this.beginCommander(id));
     const obj = this.tactical.objectiveState();
     this.ui.renderObjectives(obj ? [{
       id: obj.kind,
@@ -854,6 +961,7 @@ export class Game {
       this.applyOrder(u, goal, 'attackMove', 45, { assault: true, siege: enemyHq });
     });
     this.ui.toast(`进攻推进：${list.length} 个单位向敌司令部攻击移动`, 'good');
+    this.ui?.onBattleEvent?.('advance');
   }
 
   orderHold() {
@@ -946,10 +1054,34 @@ export class Game {
     this.ui?.syncTransport();
   }
 
+  beginCommander(id: string) {
+    if (this.gameOver || this.paused) return;
+    const st = this.command.skillsState(this.elapsed, this.credit.blue).find(s => s.id === id);
+    if (!st) return;
+    if (st.cdLeft > 0) { this.ui.toast(`${st.name}冷却中（${Math.ceil(st.cdLeft)} 秒）`, 'warn'); return; }
+    if (!st.affordable) { this.ui.toast(`指挥点不足（${st.name}需要 ${st.cost}）`, 'warn'); return; }
+    if (!st.targeted) { this.fireCommander(id, 0, 0); return; }
+    this.selectCard(null); this.cancelSkill();
+    this.aimingCommander = id;
+    this.clearPendingAim(); this.refreshTouchPan();
+    this.ui.toast(`${st.name}：点地图选落点`, 'good');
+  }
+  private fireCommander(id: string, x: number, z: number) {
+    const r = this.command.useSkill(id as any, this.elapsed, this.credit.blue, x, z);
+    this.aimingCommander = null; this.clearPendingAim(); this.refreshTouchPan();
+    if (!r.ok || !r.request) { this.ui.toast(r.reason || '无法释放', 'warn'); return; }
+    if (!this.spend('blue', r.cost)) { this.ui.toast('指挥点不足', 'warn'); return; }
+    this.tactical.applyCommanderSkill(r.request, this.units, this.elapsed);
+    this.battle.skillsUsed++; this.ui?.onBattleEvent?.('skill');
+    this.audio.playRadio?.('skill');
+    this.refreshTechUi();
+  }
+
   private fireSkill(id: SkillId, x: number, z: number) {
     const def = SKILL_DEFS[id];
     if (!this.spend('blue', def.cost)) { this.ui.toast(`指挥点不足（需要 ${def.cost}）`, 'warn'); return; }
     this.skillCdUntil[id] = this.elapsed + def.cooldown;
+    this.battle.skillsUsed++; this.ui?.onBattleEvent?.('skill');
     this.aimingSkill = null;
     this.cancelSkill();
     this.executeSkill(id, x, z, 'blue');
@@ -1067,7 +1199,7 @@ export class Game {
       this.effects.explosion(to, s.kind === 'artillery' ? 1.7 : 2.1);
       this.audio.play('explosion', this.camera.position.distanceTo(to));
       const att = Math.max(0, 1 - this.camera.position.distanceTo(to) / 420);
-      if (att > 0.05) this.rig.shake(att * 1.2);
+      if (att > 0.05 && this.settings.shake) this.rig.shake(att * 1.2);
       this.areaDamage(to, dmg, splash, s.team);
     });
   }
@@ -1243,7 +1375,10 @@ export class Game {
   private setPendingAimFromPointer() {
     const hit = this.groundHit();
     if (!hit) return;
-    if (this.aimingSkill) {
+    if (this.aimingCommander) {
+      this.pendingAim = { kind: 'skill', x: hit.x, z: hit.z };
+      this.ui.showAimConfirm('指挥官技能落点已定，可再点地图改位置', '确认释放');
+    } else if (this.aimingSkill) {
       const def = SKILL_DEFS[this.aimingSkill];
       this.pendingAim = { kind: 'skill', x: hit.x, z: hit.z };
       this.ui.showAimConfirm(`${def.name}落点已定，可再点地图改位置`, '确认释放');
@@ -1305,11 +1440,12 @@ export class Game {
 
   private handleTap(shift = false, isTouch = false) {
     // 战术技能 / 进攻区域 / 部署：触屏先定落点等确认，鼠标直接执行
-    if (this.aimingSkill || this.command.placingFocus || this.selectedCard) {
+    if (this.aimingSkill || this.aimingCommander || this.command.placingFocus || this.selectedCard) {
       if (isTouch) { this.setPendingAimFromPointer(); return; }
       const hit = this.groundHit();
       if (!hit) return;
-      if (this.aimingSkill) this.fireSkill(this.aimingSkill, hit.x, hit.z);
+      if (this.aimingCommander) this.fireCommander(this.aimingCommander, hit.x, hit.z);
+      else if (this.aimingSkill) this.fireSkill(this.aimingSkill, hit.x, hit.z);
       else if (this.command.placingFocus) this.applyFocusPoint(hit.x, hit.z);
       else if (this.selectedCard) {
         const done = this.deployBatch(this.selectedCard, hit.x, hit.z);
@@ -1540,6 +1676,7 @@ export class Game {
     });
     u.spawnX = x;
     (u.group as any).userData.unitId = u.id;
+    this.applyHealthBar(u);
     this.units.push(u);
     return u;
   }
@@ -1560,7 +1697,12 @@ export class Game {
   }
 
   private onDeploy(u: Unit, free = false) {
-    if (u.team === 'blue' && !free) this.stats.deployed++;
+    if (u.team === 'blue' && !free) {
+      this.stats.deployed++; this.meta.deployed++;
+      if (this.meta.deployed >= 100) this.unlockAchievement('deployed_100');
+      if (this.stats.deployed % 10 === 0) this.saveMeta();
+      this.ui?.onBattleEvent?.('deploy');
+    }
     if (!free) this.effects.jamPulse(u.position, 6, u.team === 'blue' ? 0x6fd0ff : 0xff6f6f);
   }
 
@@ -1577,9 +1719,56 @@ export class Game {
   getUnitCount(team: Team): number { return this.units.filter(u => u.team === team && u.alive() && u.def.id !== 'hq').length; }
 
   private onUnitKilled(u: Unit, by: Unit | null = null) {
-    if (u.team === 'red') this.kills.blue++; else this.kills.red++;
+    if (u.team === 'red') {
+      this.kills.blue++;
+      this.battle.killsByCat[u.def.category] = (this.battle.killsByCat[u.def.category] || 0) + 1;
+      this.meta.kills++;
+      if (u.def.category === 'vehicle') {
+        this.meta.armorKills++;
+        if (this.meta.armorKills >= 50) this.unlockAchievement('armor_50');
+      }
+      if (this.meta.kills >= 100) this.unlockAchievement('kills_100');
+      if (by && by.team === 'blue') {
+        const m = this.battle.mvpKills.get(by.id) || { name: by.def.name, code: by.def.code, kills: 0 };
+        m.kills++; this.battle.mvpKills.set(by.id, m);
+      }
+      if (this.kills.blue % 10 === 0) this.saveMeta();
+    } else {
+      this.kills.red++;
+      this.battle.lostByCat[u.def.category] = (this.battle.lostByCat[u.def.category] || 0) + 1;
+      // 受击方向：击杀者相对相机目标的方位（屏幕红弧指示）
+      const src = by?.position || u.position;
+      const tgt = this.rig.target;
+      const worldAng = Math.atan2(src.x - tgt.x, -(src.z - tgt.z));
+      this.hitMarkers.push({ angle: worldAng + this.rig.heading(), at: performance.now() });
+      if (this.hitMarkers.length > 6) this.hitMarkers.shift();
+    }
     this.ui.killFeed(by, u);
   }
+
+  // ===== 元进度 / 设置接口（UI 调用） =====
+  saveMeta() { saveJson('war_meta', this.meta); }
+  unlockAchievement(id: string) {
+    if (this.meta.achievements[id]) return;
+    this.meta.achievements[id] = Date.now();
+    this.saveMeta();
+    const def = ACHIEVEMENTS.find(a => a.id === id);
+    if (def && this.ui) this.ui.achievementToast(def.name, def.desc, def.icon);
+  }
+  setSettings(patch: Partial<GameSettings>) {
+    this.settings = { ...this.settings, ...patch };
+    saveJson('war_settings', this.settings);
+    for (const u of this.units) this.applyHealthBar(u);
+  }
+  setAudioVolume(patch: Partial<AudioVolume>) {
+    this.audioVolume = { ...this.audioVolume, ...patch };
+    saveJson('war_audio_volume', this.audioVolume);
+    this.audio.setVolumes?.({ master: this.audioVolume.master, sfx: this.audioVolume.sfx, music: this.audioVolume.music });
+  }
+  private applyHealthBar(u: Unit) {
+    u.group.traverse(o => { if (o.renderOrder === 20 || o.renderOrder === 21) o.visible = this.settings.healthBars; });
+  }
+  getIncomeRate(): number { return this.incomeRateBlue; }
 
   // ===== 模式 =====
   private myTeam: 'blue' | 'red' = 'blue';
@@ -1621,15 +1810,38 @@ export class Game {
     if (this.gameOver) return;
     this.gameOver = winner;
     const win = winner === 'blue';
-    this.ui.showResult(win, {
-      time: this.elapsed,
-      killed: this.kills.blue,
-      lost: this.kills.red,
-      deployed: this.stats.deployed,
-    });
+    const captured = this.capture.ownedCount('blue');
+    const score = Math.max(0, Math.round(this.kills.blue * 120 + captured * 800 +
+      this.battle.objectivesDone * 500 + (win ? 3000 : 0) - this.kills.red * 60 - this.elapsed * 0.5));
+    const rank = !win ? (score >= 2500 ? 'B' : 'C')
+      : score >= 6500 && this.kills.red <= Math.max(2, this.kills.blue * 0.35) ? 'S'
+      : score >= 4500 ? 'A' : score >= 3000 ? 'B' : 'C';
+    const mvp = [...this.battle.mvpKills.values()].sort((a, b) => b.kills - a.kills)[0] || null;
+    const report: BattleReport = {
+      win, time: this.elapsed, killed: this.kills.blue, lost: this.kills.red,
+      deployed: this.stats.deployed, score, rank,
+      reason: win ? '敌方司令部防线崩溃并被我军进驻占领' : '己方司令部被敌军占领，防线失守',
+      kdRatio: this.kills.red ? this.kills.blue / this.kills.red : this.kills.blue,
+      objectivesDone: this.battle.objectivesDone, captures: this.battle.captures,
+      skillsUsed: this.battle.skillsUsed,
+      killsByCat: { ...this.battle.killsByCat }, lostByCat: { ...this.battle.lostByCat }, mvp,
+    };
+    // 元进度与成就结算
+    this.meta.games++;
+    if (win) {
+      this.meta.wins++;
+      this.unlockAchievement('first_win');
+      if (this.meta.wins >= 10) this.unlockAchievement('wins_10');
+      if (this.kills.red === 0) this.unlockAchievement('flawless');
+      if (this.elapsed <= 480) this.unlockAchievement('blitz');
+      if (this.mode === 'pve' && this.difficulty === 'elite') this.unlockAchievement('elite_win');
+    }
+    if (rank === 'S') this.unlockAchievement('rank_s');
+    if (score > this.meta.bestScore) { this.meta.bestScore = score; this.meta.bestRank = rank; }
+    this.saveMeta();
+    this.ui.showResult(win, report);
     // 提交战绩到在线排行榜（PVE 胜利 / PVP 结束均提交）
     if (this.platform.isOnline()) {
-      const score = Math.max(0, Math.round(this.kills.blue * 120 + this.capture.ownedCount('blue') * 800 + (win ? 3000 : 0) - this.elapsed * 0.5));
       this.platform.submitScore(score, {
         result: win ? 'win' : 'lose',
         mode: this.mode,
@@ -1667,6 +1879,8 @@ export class Game {
     this.credit = { blue: 700, red: 500 };
     this.kills = { blue: 0, red: 0 };
     this.stats = { deployed: 0 };
+    this.battle = this.freshBattle();
+    this.hitMarkers = [];
     this.clearSelection();
     this.spawn(DEF_BY_ID['hq'], 'blue', 0, FIELD_SIZE / 2 - 26).minHpRatio = BREACH_RATIO;
     this.spawn(DEF_BY_ID['hq'], 'red', 0, -(FIELD_SIZE / 2 - 26)).minHpRatio = BREACH_RATIO;

@@ -414,7 +414,11 @@ export function createTerrain(scene: THREE.Scene, seed = 1337): TerrainData {
   const mesh = new THREE.Mesh(geo, material);
   mesh.receiveShadow = true;
   mesh.name = 'terrain';
-  mesh.onBeforeRender = () => { if (meshCloudUniform) meshCloudUniform.value = performance.now() * 0.001; };
+  mesh.onBeforeRender = () => {
+    const t = performance.now() * 0.001;
+    if (meshCloudUniform) meshCloudUniform.value = t;
+    for (const s of windShaders) if (s.uniforms.uWindTime) s.uniforms.uWindTime.value = t;
+  };
   group.add(mesh);
 
   // 西侧河流水面：宽 27m，沿蜿蜒中心线铺设，水位平滑（不随河床起伏）
@@ -484,11 +488,13 @@ class ChunkedInstances {
   private colors: THREE.Color[][];
   private geo: THREE.BufferGeometry;
   private mat: THREE.Material;
-  constructor(geo: THREE.BufferGeometry, mat: THREE.Material, withColor = false) {
-    this.geo = geo; this.mat = mat;
+  private chunked: boolean;
+  constructor(geo: THREE.BufferGeometry, mat: THREE.Material, withColor = false, chunked = true) {
+    this.geo = geo; this.mat = mat; this.chunked = chunked;
     this.colors = withColor ? Array.from({ length: CHUNKS * CHUNKS }, () => []) : [];
   }
   private idx(x: number, z: number): number {
+    if (!this.chunked) return 0;
     const step = FIELD_SIZE / CHUNKS;
     const ci = THREE.MathUtils.clamp(Math.floor((x + FIELD_SIZE / 2) / step), 0, CHUNKS - 1);
     const cj = THREE.MathUtils.clamp(Math.floor((z + FIELD_SIZE / 2) / step), 0, CHUNKS - 1);
@@ -517,6 +523,31 @@ class ChunkedInstances {
   }
 }
 
+// 风吹摆动：顶点 shader 按高度平方弯曲，相位取实例世界坐标形成风浪推进。
+// uniform 注册表由地形 mesh.onBeforeRender 每帧统一更新，零额外 draw call。
+const windShaders: { uniforms: Record<string, { value: number }> }[] = [];
+function addWindSway(mat: THREE.Material, amp: number, heightRef: number) {
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uWindTime = { value: 0 };
+    shader.uniforms.uWindAmp = { value: amp };
+    shader.uniforms.uWindH = { value: heightRef };
+    windShaders.push(shader as any);
+    shader.vertexShader = ('uniform float uWindTime; uniform float uWindAmp; uniform float uWindH;\n' + shader.vertexShader)
+      .replace('#include <begin_vertex>', `#include <begin_vertex>
+        #ifdef USE_INSTANCING
+          vec3 iPos = vec3(instanceMatrix[3][0], instanceMatrix[3][1], instanceMatrix[3][2]);
+          float gust = 0.65 + 0.35 * sin(uWindTime * 0.37 + iPos.x * 0.012 + iPos.z * 0.009);
+          float sway = (sin(uWindTime * 1.7 + iPos.x * 0.32 + iPos.z * 0.24)
+                      + 0.5 * sin(uWindTime * 2.9 + iPos.x * 0.11 - iPos.z * 0.17)) * gust;
+          float bendF = pow(clamp(position.y / uWindH, 0.0, 1.0), 2.0);
+          transformed.x += sway * bendF * uWindAmp;
+          transformed.z += sway * bendF * uWindAmp * 0.55;
+        #endif
+      `);
+  };
+  mat.customProgramCacheKey = () => 'wind' + amp + '_' + heightRef;
+}
+
 function addGrass(group: THREE.Group, heightAt: (x:number,z:number)=>number, seed:number, rng:()=>number) {
   const COUNT = LOW_DETAIL ? 7000 : 15000;
   const bladeGeo = new THREE.BufferGeometry();
@@ -536,6 +567,7 @@ function addGrass(group: THREE.Group, heightAt: (x:number,z:number)=>number, see
   bladeGeo.computeVertexNormals();
   // 受光材质：草随太阳角度与雾效变化，和地形同处一个光照世界（Lambert 成本接近 Basic）
   const grassMat = new THREE.MeshLambertMaterial({ color: 0xffffff, side: THREE.DoubleSide, vertexColors: true, emissive: 0x070a05 });
+  addWindSway(grassMat, 0.16, 1.5);
   const chunks = new ChunkedInstances(bladeGeo, grassMat, true);
   const dummy = new THREE.Object3D();
   const color = new THREE.Color();
@@ -593,6 +625,7 @@ function addFields(group: THREE.Group, heightAt: (x:number,z:number)=>number, se
   const mat = new THREE.MeshLambertMaterial({
     color: 0xffffff, side: THREE.DoubleSide, vertexColors: true, emissive: 0x171006,
   });
+  addWindSway(mat, 0.22, 1.45); // 麦浪：幅度大于草，形成整片田野的风浪
   const COUNT = LOW_DETAIL ? 6500 : 14000;
   const chunks = new ChunkedInstances(geo, mat, true);
   const m = new THREE.Matrix4(), q = new THREE.Quaternion(), sc = new THREE.Vector3(), p = new THREE.Vector3();
@@ -632,6 +665,7 @@ function addReeds(group: THREE.Group, heightAt: (x:number,z:number)=>number, see
   const geo = new THREE.PlaneGeometry(0.3, 1.5);
   geo.translate(0, 0.75, 0);
   const mat = new THREE.MeshLambertMaterial({ color: 0x4e5c3c, side: THREE.DoubleSide, emissive: 0x0d1108 });
+  addWindSway(mat, 0.2, 1.5);
   const COUNT = LOW_DETAIL ? 700 : 1500;
   const chunks = new ChunkedInstances(geo, mat);
   const m = new THREE.Matrix4(), q = new THREE.Quaternion(), sc = new THREE.Vector3(), p = new THREE.Vector3();
@@ -650,6 +684,22 @@ function addReeds(group: THREE.Group, heightAt: (x:number,z:number)=>number, see
     m.compose(p, q, sc);
     chunks.add(cx, cz, m);
     n++;
+  }
+  // 河岸芦苇带：沿两岸水线成簇，桥位留空
+  let rn = 0; guard = 0;
+  const RIVN = LOW_DETAIL ? 450 : 950;
+  while (rn < RIVN && guard++ < RIVN * 8) {
+    const z = (rng() - 0.5) * (FIELD_SIZE - 12);
+    if (Math.abs(z) < 9) continue;
+    const side = rng() < 0.5 ? -1 : 1;
+    const x = riverCenterX(z) + side * (14.5 + rng() * 5.5) + (rng() - 0.5) * 2;
+    p.set(x, heightAt(x, z) - 0.12, z);
+    q.setFromAxisAngle(up, rng() * Math.PI);
+    const s = 0.7 + rng() * 0.75;
+    sc.set(s, s * (0.85 + rng() * 0.7), s);
+    m.compose(p, q, sc);
+    chunks.add(x, z, m);
+    rn++;
   }
   chunks.build(group, 'reeds');
 
@@ -692,7 +742,8 @@ function addTrees(group: THREE.Group, heightAt:(x:number,z:number)=>number, seed
   const leafMat2 = new THREE.MeshStandardMaterial({ color: 0x31452a, roughness: 0.97, flatShading: true, envMapIntensity: 0.2 });
   const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, COUNT);
   const conesLow = new THREE.InstancedMesh(coneGeo, leafMat, COUNT);
-  const conesHigh = new THREE.InstancedMesh(coneGeo, leafMat2, COUNT);
+  const conesMid = new THREE.InstancedMesh(coneGeo, leafMat2, COUNT);
+  const conesHigh = new THREE.InstancedMesh(coneGeo, leafMat, COUNT);
   const dummy = new THREE.Object3D();
   const col = new THREE.Color();
   let placed=0, guard=0;
@@ -717,16 +768,20 @@ function addTrees(group: THREE.Group, heightAt:(x:number,z:number)=>number, seed
     dummy.rotation.set((rng()-0.5)*0.04, ry, (rng()-0.5)*0.04);
     dummy.position.set(x, y-0.15, z); dummy.scale.set(s, s*(0.9+rng()*0.5), s);
     dummy.updateMatrix(); trunks.setMatrixAt(placed, dummy.matrix);
-    dummy.position.set(x, y+1.7*s, z); dummy.scale.set(s, s, s);
-    dummy.updateMatrix(); conesLow.setMatrixAt(placed, dummy.matrix);
-    dummy.position.set(x, y+4.3*s, z); dummy.scale.set(s*0.62, s*0.8, s*0.62);
-    dummy.updateMatrix(); conesHigh.setMatrixAt(placed, dummy.matrix);
-    col.setHSL(0.29+rng()*0.03, 0.32, 0.16+rng()*0.07);
+    // 三层树冠：下层宽大深色、中层收分、顶层小而亮，层间错开旋转避免同心锥感
+    dummy.position.set(x, y+1.55*s, z); dummy.scale.set(s*1.08, s*0.92, s*1.08);
+    dummy.rotation.y = ry; dummy.updateMatrix(); conesLow.setMatrixAt(placed, dummy.matrix);
+    dummy.position.set(x, y+3.15*s, z); dummy.scale.set(s*0.8, s*0.85, s*0.8);
+    dummy.rotation.y = ry + 0.7; dummy.updateMatrix(); conesMid.setMatrixAt(placed, dummy.matrix);
+    dummy.position.set(x, y+4.65*s, z); dummy.scale.set(s*0.5, s*0.78, s*0.5);
+    dummy.rotation.y = ry + 1.4; dummy.updateMatrix(); conesHigh.setMatrixAt(placed, dummy.matrix);
+    col.setHSL(0.29+rng()*0.035, 0.34, 0.15+rng()*0.07);
     conesLow.setColorAt(placed, col);
-    conesHigh.setColorAt(placed, col.clone().multiplyScalar(1.18));
+    conesMid.setColorAt(placed, col.clone().multiplyScalar(1.14));
+    conesHigh.setColorAt(placed, col.clone().multiplyScalar(1.3));
     placed++;
   }
-  for (const m of [trunks, conesLow, conesHigh]) {
+  for (const m of [trunks, conesLow, conesMid, conesHigh]) {
     m.count=placed; m.instanceMatrix.needsUpdate=true;
     if (m.instanceColor) m.instanceColor.needsUpdate=true;
     m.castShadow=false; m.receiveShadow=true;
@@ -768,6 +823,117 @@ function addTrees(group: THREE.Group, heightAt:(x:number,z:number)=>number, seed
   dead.instanceMatrix.needsUpdate = branches.instanceMatrix.needsUpdate = true;
   dead.castShadow = branches.castShadow = false;
   group.add(dead, branches);
+
+  // 阔叶树：城镇/农舍/河岸/田边点缀，球冠簇（3 个错位压扁二十面体）+ 分叉枝干
+  const BROAD = LOW_DETAIL ? 90 : 185;
+  const bTrunkGeo = new THREE.CylinderGeometry(0.22, 0.42, 3.4, 7);
+  bTrunkGeo.translate(0, 1.7, 0);
+  const crownGeo = new THREE.IcosahedronGeometry(1.9, 1);
+  { // 冠面顶点噪声抖动，去掉规则球感
+    const pa = crownGeo.attributes.position as THREE.BufferAttribute;
+    const jr = makeRng(seed + 777);
+    for (let i = 0; i < pa.count; i++) {
+      const k = 0.82 + jr() * 0.36;
+      pa.setXYZ(i, pa.getX(i) * k, pa.getY(i) * k * 0.82, pa.getZ(i) * k);
+    }
+    crownGeo.computeVertexNormals();
+  }
+  const crownMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.96, flatShading: true, envMapIntensity: 0.22 });
+  const bTrunks = new THREE.InstancedMesh(bTrunkGeo, trunkMat, BROAD);
+  const crowns = new THREE.InstancedMesh(crownGeo, crownMat, BROAD * 3);
+  const bBranchGeo = new THREE.CylinderGeometry(0.05, 0.13, 2.2, 5);
+  bBranchGeo.translate(0, 1.1, 0);
+  const bBranches = new THREE.InstancedMesh(bBranchGeo, trunkMat, BROAD * 3);
+  let bp3 = 0, cp = 0, bb = 0, bg3 = 0;
+  while (bp3 < BROAD && bg3 < BROAD * 40) {
+    bg3++;
+    const x = (rng() - 0.5) * (FIELD_SIZE - 20), z = (rng() - 0.5) * (FIELD_SIZE - 20);
+    const bm = biomeAt(x, z, seed);
+    const riverD = Math.abs(x - riverCenterX(z));
+    // 生长带：河岸、城镇外缘、农田边、林缘；焦土与田心不长
+    const affinity = Math.max(
+      riverD > 19 && riverD < 46 ? 0.85 : 0,
+      bm.urban > 0.12 && bm.urban < 0.62 ? 0.8 : 0,
+      bm.field > 0.15 && bm.field < 0.55 ? 0.7 : 0,
+      bm.forest > 0.25 && bm.forest < 0.6 ? 0.65 : 0,
+      bm.marsh > 0.3 ? 0.55 : 0);
+    if (affinity <= 0 || rng() > affinity) continue;
+    if (bm.scorched > 0.4 || roadDistance(x, z) < 7 || trenchCoverAt(x, z) > 0.1) continue;
+    const y = heightAt(x, z);
+    if (y < -1 || y > 14) continue;
+    const s = 0.85 + rng() * 0.85;
+    dummy.position.set(x, y - 0.15, z);
+    dummy.rotation.set((rng() - 0.5) * 0.07, rng() * 6.28, (rng() - 0.5) * 0.07);
+    dummy.scale.set(s, s * (0.9 + rng() * 0.4), s);
+    dummy.updateMatrix(); bTrunks.setMatrixAt(bp3, dummy.matrix);
+    for (let k = 0; k < 3; k++) {
+      dummy.position.set(x, y + (2.6 + rng() * 0.9) * s, z);
+      dummy.rotation.set(0.55 + rng() * 0.6, (k / 3) * 6.28 + rng(), 0);
+      dummy.scale.setScalar(s * (0.8 + rng() * 0.4));
+      dummy.updateMatrix();
+      if (bb < BROAD * 3) bBranches.setMatrixAt(bb++, dummy.matrix);
+    }
+    const crownY = y + 4.3 * s;
+    const blobs: [number, number, number, number][] = [
+      [0, 0, 0, 1.15], [(rng() - 0.5) * 2.4, -0.55, (rng() - 0.5) * 2.4, 0.82],
+      [(rng() - 0.5) * 2.2, 0.5, (rng() - 0.5) * 2.2, 0.72],
+    ];
+    for (const [ox, oy, oz, os] of blobs) {
+      dummy.position.set(x + ox * s, crownY + oy * s, z + oz * s);
+      dummy.rotation.set(0, rng() * 6.28, 0);
+      dummy.scale.set(s * os, s * os * (0.78 + rng() * 0.25), s * os);
+      dummy.updateMatrix();
+      if (cp < BROAD * 3) {
+        crowns.setMatrixAt(cp, dummy.matrix);
+        col.setHSL(0.25 + rng() * 0.06, 0.36 + rng() * 0.14, 0.2 + rng() * 0.09);
+        crowns.setColorAt(cp, col);
+        cp++;
+      }
+    }
+    bp3++;
+  }
+  bTrunks.count = bp3; crowns.count = cp; bBranches.count = bb;
+  for (const m of [bTrunks, crowns, bBranches]) {
+    m.instanceMatrix.needsUpdate = true;
+    if (m.instanceColor) m.instanceColor.needsUpdate = true;
+    m.castShadow = false; m.receiveShadow = true;
+    group.add(m);
+  }
+
+  // 林缘倒木与树桩：横卧圆木（带断枝）+ 锯口浅色桩面
+  const LOGS = LOW_DETAIL ? 45 : 95;
+  const logGeo = new THREE.CylinderGeometry(0.26, 0.34, 5.2, 8);
+  logGeo.rotateZ(Math.PI / 2);
+  const logMat = pbrMaterial('dirt', { seed: 9, repeat: 1, color: 0x5d4a34 });
+  const logs = new THREE.InstancedMesh(logGeo, logMat, LOGS);
+  const stumpGeo = new THREE.CylinderGeometry(0.42, 0.52, 0.75, 9);
+  stumpGeo.translate(0, 0.37, 0);
+  const stumps = new THREE.InstancedMesh(stumpGeo, logMat, LOGS);
+  let lp = 0, stp = 0, lg = 0;
+  while ((lp < LOGS || stp < LOGS) && lg < LOGS * 60) {
+    lg++;
+    const x = (rng() - 0.5) * (FIELD_SIZE - 24), z = (rng() - 0.5) * (FIELD_SIZE - 24);
+    const bm = biomeAt(x, z, seed);
+    const riverD = Math.abs(x - riverCenterX(z));
+    if (!(bm.forest > 0.3 || (riverD > 17 && riverD < 40) || bm.scorched > 0.45)) continue;
+    if (roadDistance(x, z) < 6 || trenchCoverAt(x, z) > 0.1) continue;
+    const y = heightAt(x, z);
+    if (lp < LOGS && rng() < 0.62) {
+      dummy.position.set(x, y + 0.26, z);
+      dummy.rotation.set((rng() - 0.5) * 0.12, rng() * 6.28, (rng() - 0.5) * 0.12);
+      dummy.scale.set(0.7 + rng() * 0.8, 1, 1);
+      dummy.updateMatrix(); logs.setMatrixAt(lp++, dummy.matrix);
+    } else if (stp < LOGS) {
+      dummy.position.set(x, y - 0.05, z);
+      dummy.rotation.set((rng() - 0.5) * 0.1, rng() * 6.28, (rng() - 0.5) * 0.1);
+      dummy.scale.setScalar(0.8 + rng() * 0.7);
+      dummy.updateMatrix(); stumps.setMatrixAt(stp++, dummy.matrix);
+    }
+  }
+  logs.count = lp; stumps.count = stp;
+  logs.instanceMatrix.needsUpdate = stumps.instanceMatrix.needsUpdate = true;
+  logs.receiveShadow = stumps.receiveShadow = true;
+  group.add(logs, stumps);
 }
 
 function addRocks(group: THREE.Group, heightAt:(x:number,z:number)=>number, seed:number, rng:()=>number) {
@@ -1068,7 +1234,19 @@ function addGroundDetail(group: THREE.Group, heightAt:(x:number,z:number)=>numbe
   gravel.build(group,'gravel');
   // 4) 灌木丛（林缘/河岸/田边，深橄榄压扁球）
   const bushGeo=new THREE.IcosahedronGeometry(1,1);
-  const bushMat=new THREE.MeshStandardMaterial({ color:0x35422a, roughness:0.98, flatShading:true, envMapIntensity:0.18 });
+  { // 抖动顶点 + 顶部受光/底部压暗的顶点色，单球也有体积层次
+    const pa=bushGeo.attributes.position as THREE.BufferAttribute;
+    const jr=makeRng(seed+4242); const cols=new Float32Array(pa.count*3);
+    for(let i=0;i<pa.count;i++){
+      const k=0.78+jr()*0.45;
+      pa.setXYZ(i,pa.getX(i)*k,pa.getY(i)*k,pa.getZ(i)*k);
+      const top=THREE.MathUtils.clamp(pa.getY(i)*0.5+0.5,0,1);
+      const c=0.45+top*0.75; cols[i*3]=c*0.92; cols[i*3+1]=c; cols[i*3+2]=c*0.85;
+    }
+    bushGeo.setAttribute('color',new THREE.BufferAttribute(cols,3));
+    bushGeo.computeVertexNormals();
+  }
+  const bushMat=new THREE.MeshStandardMaterial({ color:0xffffff, vertexColors:true, roughness:0.98, flatShading:true, envMapIntensity:0.18 });
   const bushes=new ChunkedInstances(bushGeo,bushMat,true);
   const col=new THREE.Color();
   const BN=LOW_DETAIL?260:520;
@@ -1082,33 +1260,190 @@ function addGroundDetail(group: THREE.Group, heightAt:(x:number,z:number)=>numbe
     dummy.position.set(x,heightAt(x,z)+s*0.42,z);
     dummy.rotation.set(0,rng()*6.28,0);
     dummy.scale.set(s,s*(0.55+rng()*0.3),s); dummy.updateMatrix();
-    col.setHSL(0.26+rng()*0.05,0.3,0.15+rng()*0.08);
+    col.setHSL(0.25+rng()*0.06,0.34,0.2+rng()*0.1);
     bushes.add(x,z,dummy.matrix,col); bp2++;
   }
   bushes.build(group,'bushes');
+  // 5) 砖块散布：城镇与村落周边密度分级（红砖/灰砖混杂）
+  const brickGeo=new THREE.BoxGeometry(0.42,0.2,0.22);
+  const brickMat=new THREE.MeshStandardMaterial({ color:0xffffff, roughness:0.94, envMapIntensity:0.3 });
+  const bricks=new ChunkedInstances(brickGeo,brickMat,true,false);
+  const BRN=LOW_DETAIL?500:1100; let brp=0,brg=0;
+  while(brp<BRN&&brg<BRN*10){ brg++;
+    const x=(rng()-0.5)*624,z=(rng()-0.5)*624;
+    const bm=biomeAt(x,z,seed);
+    const near=Math.max(bm.urban, bm.scorched*0.55);
+    if(rng()>near*1.15) continue;
+    if(Math.abs(x-riverCenterX(z))<15) continue;
+    const s=0.8+rng()*1.5;
+    dummy.position.set(x,heightAt(x,z)+0.1,z);
+    dummy.rotation.set(rng()*0.6,rng()*6.28,rng()*0.6);
+    dummy.scale.set(s,s,s); dummy.updateMatrix();
+    col.setHex([0x8a4f3c,0x9a5f46,0x7d7468,0x6e5a4c][Math.floor(rng()*4)]);
+    bricks.add(x,z,dummy.matrix,col); brp++;
+  }
+  bricks.build(group,'bricks');
+  // 6) 泥浆车辙反光：走廊低洼段的湿泥长条，低粗糙度映天光
+  const mudGeo=new THREE.PlaneGeometry(1.1,4.2); mudGeo.rotateX(-Math.PI/2);
+  const mudMat=new THREE.MeshStandardMaterial({ color:0x3a3126, roughness:0.16, metalness:0, envMapIntensity:1.25, transparent:true, opacity:0.82, depthWrite:false, polygonOffset:true, polygonOffsetFactor:-1 });
+  const muds=new ChunkedInstances(mudGeo,mudMat,false,false);
+  const MN=LOW_DETAIL?220:460;
+  for(let i=0;i<MN;i++){
+    const c=corridors[Math.floor(rng()*corridors.length)];
+    const tt=rng(), x=c[0]+(c[2]-c[0])*tt+(rng()-0.5)*6, z=c[1]+(c[3]-c[1])*tt+(rng()-0.5)*6;
+    if(Math.abs(x-riverCenterX(z))<16) continue;
+    const ang=Math.atan2(c[2]-c[0],c[3]-c[1]);
+    for(const off of [-1.05,1.05]){
+      const px=x+Math.cos(ang)*off, pz=z-Math.sin(ang)*off;
+      dummy.position.set(px,heightAt(px,pz)+0.045,pz);
+      dummy.rotation.set(0,ang+(rng()-0.5)*0.1,0);
+      dummy.scale.set(1,1,0.7+rng()*0.9); dummy.updateMatrix();
+      muds.add(px,pz,dummy.matrix);
+    }
+  }
+  muds.build(group,'mud-ruts');
+  // 7) 路边草簇：土路与草地交界的枯黄草团，柔化道路边缘
+  const tuftGeo=new THREE.IcosahedronGeometry(0.55,0);
+  const tuftMat=new THREE.MeshStandardMaterial({ color:0xffffff, roughness:0.98, flatShading:true, envMapIntensity:0.16 });
+  const tufts=new ChunkedInstances(tuftGeo,tuftMat,true,false);
+  const TUN=LOW_DETAIL?600:1300; let tup=0,tug=0;
+  while(tup<TUN&&tug<TUN*12){ tug++;
+    const x=(rng()-0.5)*624,z=(rng()-0.5)*624;
+    const rd=roadDistance(x,z);
+    if(rd<4.6||rd>9.5) continue;
+    if(Math.abs(x-riverCenterX(z))<16) continue;
+    const bm=biomeAt(x,z,seed);
+    if(bm.urban>0.55||bm.field>0.6) continue;
+    const s=0.7+rng()*1.3;
+    dummy.position.set(x,heightAt(x,z)+s*0.22,z);
+    dummy.rotation.set(0,rng()*6.28,0);
+    dummy.scale.set(s,s*0.5,s); dummy.updateMatrix();
+    col.setHSL(0.16+rng()*0.1,0.32,0.24+rng()*0.1);
+    tufts.add(x,z,dummy.matrix,col); tup++;
+  }
+  tufts.build(group,'road-tufts');
+  // 8) 河岸石滩：沿两岸水线散布卵石带
+  const stoneGeo=new THREE.DodecahedronGeometry(0.5,0);
+  const stoneMat=pbrMaterial('rock',{seed:seed+31,repeat:1,color:0x8d8a80,roughness:0.72});
+  stoneMat.envMapIntensity=0.55; // 湿石微反光
+  const stones=new ChunkedInstances(stoneGeo,stoneMat,false,false);
+  const STN=LOW_DETAIL?500:1050;
+  for(let i=0;i<STN;i++){
+    const z=(rng()-0.5)*(FIELD_SIZE-16);
+    const side=rng()<0.5?-1:1;
+    const x=riverCenterX(z)+side*(13.5+rng()*7);
+    const s=0.35+rng()*1.25;
+    dummy.position.set(x,heightAt(x,z)+s*0.16,z);
+    dummy.rotation.set(rng()*3,rng()*6,rng()*3);
+    dummy.scale.set(s,s*0.62,s); dummy.updateMatrix();
+    stones.add(x,z,dummy.matrix);
+  }
+  stones.build(group,'bank-stones');
 }
 
-/** 远景山脊剪影：场外一圈低多边形山体，雾中形成纵深（单 InstancedMesh） */
+/** 远景：双层山环大气透视（近环深蓝绿、远环浅蓝灰）+ 远处林线带 + 鸟群 */
 function addBackdrop(group: THREE.Group, seed:number, rng:()=>number) {
   const geo=new THREE.ConeGeometry(1,1,7);
   geo.translate(0,0.5,0);
-  const mat=new THREE.MeshStandardMaterial({ color:0x4d5a63, roughness:1, flatShading:true, envMapIntensity:0.25 });
-  const N=64;
-  const inst=new THREE.InstancedMesh(geo,mat,N);
-  const dummy=new THREE.Object3D();
-  for(let i=0;i<N;i++){
-    const a=i/N*Math.PI*2+(rng()-0.5)*0.08;
-    const r=520+rng()*260;
-    const x=Math.cos(a)*r, z=Math.sin(a)*r;
-    const h=70+rng()*130, w=130+rng()*170;
-    dummy.position.set(x,-6,z);
-    dummy.scale.set(w,h,w*(0.7+rng()*0.6));
-    dummy.rotation.set(0,rng()*6.28,0);
-    dummy.updateMatrix(); inst.setMatrixAt(i,dummy.matrix);
+  // 顶点色：山脚深、山顶受光偏浅，配合实例色做大气透视分层
+  {
+    const pa=geo.attributes.position as THREE.BufferAttribute;
+    const cols=new Float32Array(pa.count*3);
+    for(let i=0;i<pa.count;i++){
+      const h=THREE.MathUtils.clamp(pa.getY(i),0,1);
+      const c=0.72+h*0.5; cols[i*3]=c*0.94; cols[i*3+1]=c; cols[i*3+2]=c*1.06;
+    }
+    geo.setAttribute('color',new THREE.BufferAttribute(cols,3));
   }
-  inst.instanceMatrix.needsUpdate=true;
-  inst.name='backdrop-ridge';
-  group.add(inst);
+  const mat=new THREE.MeshStandardMaterial({ color:0xffffff, vertexColors:true, roughness:1, flatShading:true, envMapIntensity:0.2 });
+  const dummy=new THREE.Object3D();
+  const col=new THREE.Color();
+  const rings=[
+    { n:52, rMin:470, rMax:640, hMin:55, hMax:150, cA:new THREE.Color(0x51655e), cB:new THREE.Color(0x647a72) },
+    { n:44, rMin:680, rMax:880, hMin:110, hMax:240, cA:new THREE.Color(0x8ba3b4), cB:new THREE.Color(0xa7bcc9) },
+  ];
+  for(const ring of rings){
+    const inst=new THREE.InstancedMesh(geo,mat,ring.n);
+    for(let i=0;i<ring.n;i++){
+      const a=i/ring.n*Math.PI*2+(rng()-0.5)*0.1;
+      const r=ring.rMin+rng()*(ring.rMax-ring.rMin);
+      const x=Math.cos(a)*r, z=Math.sin(a)*r;
+      const h=ring.hMin+rng()*(ring.hMax-ring.hMin), w=150+rng()*190;
+      dummy.position.set(x,-8,z);
+      dummy.scale.set(w,h,w*(0.65+rng()*0.6));
+      dummy.rotation.set(0,rng()*6.28,0);
+      dummy.updateMatrix(); inst.setMatrixAt(i,dummy.matrix);
+      col.copy(ring.cA).lerp(ring.cB,rng());
+      inst.setColorAt(i,col);
+    }
+    inst.instanceMatrix.needsUpdate=true;
+    if(inst.instanceColor) inst.instanceColor.needsUpdate=true;
+    inst.name='backdrop-ridge';
+    group.add(inst);
+  }
+  // 远处林线：场外针叶剪影带，衔接地平线与山环
+  const treeGeo=new THREE.ConeGeometry(3.2,11,6);
+  treeGeo.translate(0,5.5,0);
+  const treeMat=new THREE.MeshStandardMaterial({ color:0x3d5045, roughness:1, flatShading:true, envMapIntensity:0.15 });
+  const TN=LOW_DETAIL?220:420;
+  const treeline=new THREE.InstancedMesh(treeGeo,treeMat,TN);
+  for(let i=0;i<TN;i++){
+    const a=rng()*Math.PI*2;
+    const r=385+rng()*95;
+    const x=Math.cos(a)*r, z=Math.sin(a)*r;
+    const s=0.8+rng()*1.1;
+    dummy.position.set(x,-2,z);
+    dummy.scale.set(s,s*(0.85+rng()*0.6),s);
+    dummy.rotation.set(0,rng()*6.28,0);
+    dummy.updateMatrix(); treeline.setMatrixAt(i,dummy.matrix);
+    col.setHSL(0.32+rng()*0.04,0.24,0.2+rng()*0.08);
+    treeline.setColorAt(i,col);
+  }
+  treeline.instanceMatrix.needsUpdate=true;
+  if(treeline.instanceColor) treeline.instanceColor.needsUpdate=true;
+  treeline.name='backdrop-treeline';
+  group.add(treeline);
+
+  // 鸟群：两队 V 形点阵缓慢横越天空，翅膀以缩放呼吸模拟扇动（1 draw call）
+  const birdGeo=new THREE.BufferGeometry();
+  birdGeo.setAttribute('position',new THREE.BufferAttribute(new Float32Array([
+    -1.1,0,0.32, 0,0.16,-0.1, -0.12,0,-0.42,
+     1.1,0,0.32, 0.12,0,-0.42, 0,0.16,-0.1,
+  ]),3));
+  birdGeo.computeVertexNormals();
+  const birdMat=new THREE.MeshBasicMaterial({ color:0x2c3438, side:THREE.DoubleSide, fog:true });
+  const FLOCKS=[{n:13,h:118,r:430,speed:0.011,phase:0.4},{n:9,h:142,r:520,speed:-0.008,phase:2.6}];
+  const total=FLOCKS.reduce((a,f)=>a+f.n,0);
+  const birds=new THREE.InstancedMesh(birdGeo,birdMat,total);
+  birds.frustumCulled=false;
+  birds.name='birds';
+  const bd=new THREE.Object3D();
+  birds.onBeforeRender=()=>{
+    const time=performance.now()*0.001;
+    let idx=0;
+    for(const f of FLOCKS){
+      const a=f.phase+time*f.speed;
+      const cx=Math.cos(a)*f.r, cz=Math.sin(a)*f.r;
+      const heading=Math.atan2(-Math.sin(a)*Math.sign(f.speed),Math.cos(a)*Math.sign(f.speed));
+      const hx=Math.sin(heading), hz=Math.cos(heading);
+      const px=hz, pz=-hx;
+      for(let i=0;i<f.n;i++){
+        const rank=Math.ceil(i/2), side=i===0?0:(i%2?1:-1);
+        const back=rank*4.6, lat=side*rank*3.9;
+        bd.position.set(
+          cx-hx*back+px*lat,
+          f.h+Math.sin(time*0.9+i*1.7)*1.6-rank*0.35,
+          cz-hz*back+pz*lat);
+        bd.rotation.set(0,heading,Math.sin(time*7+i*2.3)*0.38);
+        const flap=1+Math.sin(time*7+i*2.3)*0.22;
+        bd.scale.set(flap,1,1);
+        bd.updateMatrix();
+        birds.setMatrixAt(idx++,bd.matrix);
+      }
+    }
+    birds.instanceMatrix.needsUpdate=true;
+  };
+  group.add(birds);
 }
 
 function addRoadMarkings(group: THREE.Group, heightAt:(x:number,z:number)=>number, seed:number) {

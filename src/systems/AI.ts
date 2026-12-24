@@ -28,6 +28,12 @@ export interface AiDeps {
   getEnemyComposition?: () => { id: string; category: string; air: boolean }[];
   // 可选接线：补给点归属计数（争夺优先级），未注入时用 getCaptureTargets 数量推断
   getCaptureState?: () => { own: number; enemy: number; neutral: number };
+  // 可选接线：敌方完整单位（集火指挥车/补给卡车）；未注入时该行为关闭
+  getEnemyUnitsFull?: () => Unit[];
+  // 可选接线：老兵等级（Tactical.veterancyOf）；未注入时按造价判断贵重单位
+  getVeterancy?: (u: Unit) => number;
+  // 可选接线：己方已占补给点坐标（占点布防投放点）；未注入时布防在 HQ 前沿
+  getOwnCapturePoints?: () => { x: number; z: number }[];
 }
 
 // 难度差异不只是钱：新兵反应慢、无侧翼/预备队、构成随机；
@@ -51,6 +57,12 @@ export class AiCommander {
   private reserveHeld = 0;
   private rng: () => number;
   private active = false;
+  // 佯攻：侦察幕/纵深波先在一翼造势，下一波突击打另一翼
+  private feintSide = 1;
+  private feintArmed = false;
+  private lastOwnZones = 0;
+  private garrisonCdUntil = 0;
+  private microAt = 0;
 
   constructor(deps: AiDeps, difficulty: Difficulty, seed = 99) {
     this.d = deps;
@@ -75,6 +87,7 @@ export class AiCommander {
     const behind = enemyGround.length > 0
       ? Math.min(0.35, Math.max(0, enemyGround.length / Math.max(4, own.length) - 1) * 0.3) : 0;
     this.d.addCreditRate(this.d.team, this.diff.income * (1 + behind));
+    if (now >= this.microAt) { this.microAt = now + 2.5; this.microManage(now); }
 
     if (now < this.nextWave) return;
     this.nextWave = now + this.diff.interval * (1.0 + this.rng() * 0.35);
@@ -102,12 +115,29 @@ export class AiCommander {
       return;
     }
 
+    // 占点布防：新占补给点后在据点投放碉堡/防空/布雷组合固守（冷却防刷）
+    const capState = this.d.getCaptureState?.();
+    if (capState && capState.own > this.lastOwnZones && now >= this.garrisonCdUntil
+        && credit > 420 && own.length < this.diff.cap - 3) {
+      this.garrisonCdUntil = now + 75;
+      this.deployGarrison(now);
+    }
+    if (capState) this.lastOwnZones = capState.own;
+
     const wave = this.composeWave(credit, kind, own, enemyGround);
     const targets = this.d.getCaptureTargets?.() || [];
     // 补给点争夺：优先最近（对红方即 z 最大/最靠前）的非己方据点
     const capTarget = targets.length
       ? [...targets].sort((a, b) => b.z - a.z)[0] : null;
-    if (kind === 'assault' || kind === 'exploitation') this.flankSide *= -1;
+    if (kind === 'screen' || kind === 'exploitation') {
+      this.feintSide = this.rng() < 0.5 ? -1 : 1;
+      this.feintArmed = this.diff.flank;
+      this.flankSide = this.feintSide; // 造势波次去佯攻翼
+    } else if (kind === 'assault') {
+      // 主攻打佯攻的反侧；无佯攻时沿用交替侧翼
+      this.flankSide = this.feintArmed ? -this.feintSide : -this.flankSide;
+      this.feintArmed = false;
+    }
 
     for (const def of wave) {
       if (!this.d.spendCredit(this.d.team, def.cost)) break;
@@ -166,6 +196,66 @@ export class AiCommander {
     }
     this.lastThreat = threat;
     this.waveIndex++;
+  }
+
+  // 微操（2.5 秒节流）：集火高价值目标、残血老兵/贵重单位后撤保存
+  private microManage(now: number) {
+    const own = this.d.getUnits(this.d.team);
+    const ownHq = this.d.getOwnHq?.();
+    // 老兵/贵重单位残血后撤：回 HQ 附近整补，不白送经验与造价
+    if (ownHq) {
+      for (const u of own) {
+        if (u.def.speed <= 0 || u.def.air || u.def.id === 'hq') continue;
+        const vet = this.d.getVeterancy?.(u) ?? 0;
+        const precious = vet >= 2 || u.def.cost >= 320;
+        if (precious && u.hp < u.maxHp * (vet >= 2 ? 0.38 : 0.26)
+            && now >= u.manualUntil) {
+          u.moveGoal = u.position.clone(); u.moveGoal.x = ownHq.x + (u.id % 5 - 2) * 14; u.moveGoal.z = ownHq.z + 30;
+          u.assaultMode = false; u.siegeTarget = null;
+          u.orderKind = 'retreat'; u.manualUntil = now + 9;
+        }
+      }
+    }
+    // 集火指挥车/补给卡车/雷达：抽调邻近机动单位猎杀（精英全开，老兵半开）
+    const enemies = this.d.getEnemyUnitsFull?.();
+    if (!enemies || this.diff.counter < 0.5) return;
+    const hv = enemies.filter(e => e.alive()
+      && (e.def.auraKind === 'command' || e.def.auraKind === 'supply' || e.def.id === 'radar'));
+    for (const target of hv.slice(0, 2)) {
+      const hunters = own
+        .filter(u => u.def.speed > 0 && u.def.damage > 0 && !u.def.air
+          && u.def.category === 'vehicle' && now >= u.manualUntil)
+        .sort((a, b) => a.position.distanceTo(target.position) - b.position.distanceTo(target.position))
+        .slice(0, 3);
+      for (const h of hunters) {
+        if (h.position.distanceTo(target.position) > 260) continue;
+        h.target = target;
+        h.moveGoal = target.position.clone();
+        h.assaultMode = true;
+        h.orderKind = 'attackMove';
+        h.manualUntil = now + 7;
+      }
+    }
+  }
+
+  // 占点布防包：碉堡+防空+布雷车投在新占据点（无坐标接线时 HQ 前沿）
+  private deployGarrison(now: number) {
+    const pts = this.d.getOwnCapturePoints?.() ?? [];
+    const ownHq = this.d.getOwnHq?.();
+    const at = pts.length ? pts[pts.length - 1]
+      : ownHq ? { x: ownHq.x, z: ownHq.z + 92 } : { x: 0, z: -60 };
+    const pack = ['bunker', 'aa_vehicle', 'minelayer'];
+    for (const id of pack) {
+      const def = DEF_BY_ID[id];
+      if (!def || !this.d.spendCredit(this.d.team, def.cost)) continue;
+      const a = this.rng() * Math.PI * 2;
+      const half = this.d.fieldHalf - 14;
+      const u = this.d.spawn(def, this.d.team,
+        Math.max(-half, Math.min(half, at.x + Math.cos(a) * 18)),
+        Math.max(-half, Math.min(half, at.z + Math.sin(a) * 18)));
+      this.d.onDeploy(u, true);
+      if (def.speed > 0) { u.moveGoal = u.position.clone(); u.manualUntil = now + 20; }
+    }
   }
 
   private composeWave(credit: number, kind: WaveKind, own: Unit[],

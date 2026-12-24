@@ -1,7 +1,7 @@
 // UI 系统：菜单、HUD、兵种卡片、小地图、选中面板、提示、结算
 import { roleMeta, statBar } from '../units/roles';
 import { PHASE_LABEL } from '../systems/Tactical';
-import { Game, SKILL_DEFS, SkillId, DeployQtyChoice } from '../core/Game';
+import { Game, SKILL_DEFS, SkillId, DeployQtyChoice, ACHIEVEMENTS, BattleReport } from '../core/Game';
 import type { QualityMode } from '../core/Quality';
 import { DEPLOYABLES, CATEGORY_LABEL, Category, UnitDef, DEF_BY_ID, TEAM_COLOR_CSS } from '../units/types';
 import { Difficulty } from '../systems/AI';
@@ -27,6 +27,22 @@ export function qualityBlockHtml(): string {
     <div class="quality-info">— FPS</div>
   </div>`;
 }
+
+
+/** 设置区块：音量滑杆（主/音效/音乐）+ 震屏/血条开关；事件委托统一处理 */
+export function settingsBlockHtml(): string {
+  const row = (k: string, label: string) =>
+    `<label class="set-row"><span>${label}</span><input type="range" min="0" max="100" data-vol="${k}"><b data-vol-val="${k}">80</b></label>`;
+  return `<div class="settings-block">
+    ${row('master', '主音量')}${row('sfx', '音效')}${row('music', '音乐')}
+    <div class="set-toggles">
+      <button class="set-toggle" data-setting="shake">镜头震动</button>
+      <button class="set-toggle" data-setting="healthBars">单位血条</button>
+    </div>
+  </div>`;
+}
+export interface ReinforcementChoice { id: string; name: string; desc?: string; icon?: string; }
+export interface CommanderSkillItem { id: string; name: string; desc?: string; cost?: number; cdLeft?: number; disabled?: boolean; }
 
 export class GameUI {
   /** 科技升级回调钩子（父级整合时赋值；未赋值时走 game.onTechUpgrade，再未接则占位提示） */
@@ -56,6 +72,10 @@ export class GameUI {
   private coarse = typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches;
   private returnedToMenu = false;
   private closeDrawer: () => void = () => {};
+  private tutStep = -1; // -1 未启动/已完成
+  private hintAt: Record<string, number> = {};
+  private onReinforcePick: ((id: string) => void) | null = null;
+  private onCommanderSkill: ((id: string) => void) | null = null;
   private setCardCollapsed: (v: boolean) => void = () => {};
 
   constructor(game: Game) {
@@ -76,10 +96,10 @@ export class GameUI {
       <div id="topbar">
         <div class="top-left">
           <div class="brand-mini">◆ <span>战争沙盘</span> <span style="color:#6f7d6d;font-size:11px">/ GOD OF WAR</span></div>
-          <div class="vs-badge" id="mode-badge">模式</div>
+          <div class="vs-badge" id="mode-badge">模式</div><div class="vs-badge weather-chip" id="weather-chip" style="display:none"></div>
         </div>
         <div class="top-right">
-          <div class="stat"><span class="l">指挥点</span><span class="v credit-num" id="credit">0</span></div>
+          <div class="stat"><span class="l">指挥点 <em id="income-rate">+0/s</em></span><span class="v credit-num" id="credit">0</span></div>
           <div class="stat"><span class="l">击毁</span><span class="v" id="kill">0</span></div>
           <div class="stat stat-loss"><span class="l">损失</span><span class="v" id="loss">0</span></div>
           <div class="stat"><span class="l">作战时长</span><span class="v" id="time">00:00</span></div>
@@ -126,6 +146,7 @@ export class GameUI {
         <div class="pnl corner panel" id="minimap-wrap">
           <div class="pnl-title"><span>战术地图</span><span class="map-tools"><b>◉ LIVE</b><button class="btn-mini" id="btn-map-size" title="放大/缩小小地图">⤢</button></span></div>
           <div id="minimap"><canvas width="380" height="380"></canvas></div>
+          <div class="map-legend"><span><i class="lg blue"></i>我军</span><span><i class="lg red"></i>敌军</span><span><i class="lg gold"></i>争夺</span><span><i class="lg gray"></i>烟幕</span><span>HQ 攻坚圈</span></div>
         </div>
         <div class="pnl corner panel">
           <div class="pnl-title"><span>视角</span></div>
@@ -170,6 +191,10 @@ export class GameUI {
             <li>打崩敌方司令部防线</li>
             <li>进驻敌方 HQ 争夺圈完成占领</li>
           </ul>
+        </div>
+        <div class="cmd-sec" id="commander-panel">
+          <div class="cmd-sec-t"><span>指挥官技能</span><b>COMMANDER</b></div>
+          <div class="tech-list" id="commander-list"><div class="hint">指挥官技能待命</div></div>
         </div>
         <div class="cmd-sec" id="quality-panel">
           <div class="cmd-sec-t"><span>画质设置</span><b>QUALITY</b></div>
@@ -246,6 +271,9 @@ export class GameUI {
           <button id="drawer-close" aria-label="关闭指挥抽屉">✕</button>
         </div>
       </div>
+      <div id="hit-arc"></div>
+      <div id="tutorial" style="display:none"></div>
+      <div id="reinforce" style="display:none"></div>
       <div id="aimbar"><span id="aim-label"></span><button class="btn primary" id="aim-confirm">确认</button><button class="btn" id="aim-cancel">取消</button></div>
       <div id="cardbar"><button id="card-toggle" aria-label="收起/展开部署栏">部署 ▾</button>
         <div id="deploy-qty" aria-label="部署数量">
@@ -371,7 +399,22 @@ export class GameUI {
     hud.querySelector('#deploy-cont')!.addEventListener('click', () =>
       this.game.setContinuousDeploy(!this.game.continuousDeploy));
     // 画质选项（菜单/暂停/指挥面板三处，事件委托统一处理）
+    this.root.addEventListener('input', (e) => {
+      const vol = (e.target as HTMLElement).closest('[data-vol]') as HTMLInputElement | null;
+      if (vol) {
+        const k = vol.dataset.vol as 'master' | 'sfx' | 'music';
+        this.game.setAudioVolume({ [k]: parseInt(vol.value, 10) / 100 });
+        this.syncSettings();
+      }
+    });
     this.root.addEventListener('click', (e) => {
+      const setBtn = (e.target as HTMLElement).closest('[data-setting]') as HTMLElement | null;
+      if (setBtn) {
+        const k = setBtn.dataset.setting as 'shake' | 'healthBars';
+        this.game.setSettings({ [k]: !this.game.settings[k] });
+        this.syncSettings();
+        return;
+      }
       const qb = (e.target as HTMLElement).closest('[data-quality]') as HTMLElement | null;
       if (qb) { this.game.setQualityMode(qb.dataset.quality as QualityMode); return; }
       const tb = (e.target as HTMLElement).closest('[data-tech]') as HTMLElement | null;
@@ -433,12 +476,15 @@ export class GameUI {
     this.pauseEl.innerHTML = `<div class="pause-box panel corner">
       <h2>已暂停</h2>
       ${qualityBlockHtml()}
+      ${settingsBlockHtml()}
+      <button class="btn ghost" id="pz-achieve">成就墙</button>
       <button class="btn primary" id="pz-resume">继续作战</button>
       <button class="btn" id="pz-restart">重新开始</button>
       <button class="btn ghost" id="pz-menu">返回主菜单</button>
     </div>`;
     this.root.appendChild(this.pauseEl);
     this.pauseEl.querySelector('#pz-resume')!.addEventListener('click', () => this.togglePause());
+    this.pauseEl.querySelector('#pz-achieve')!.addEventListener('click', () => this.openAchievements());
     this.pauseEl.querySelector('#pz-restart')!.addEventListener('click', () => { this.togglePause(); this.game.reset(); this.hideResult(); });
     this.pauseEl.querySelector('#pz-menu')!.addEventListener('click', () => { this.togglePause(); this.showMenu(); });
 
@@ -495,7 +541,12 @@ export class GameUI {
             <button class="btn primary" data-diff="veteran">老兵</button>
             <button class="btn" data-diff="elite">精英</button>
           </div>
+          <div class="meta-strip" id="meta-strip"></div>
           ${qualityBlockHtml()}
+          <details class="menu-settings"><summary>设置 · 音量 / 震屏 / 血条</summary>${settingsBlockHtml()}</details>
+          <button class="mode-btn" id="achieve-btn">
+            <span class="ic mono-ic">★</span><span><span class="t">成就墙</span><span class="d" id="achieve-sub">本地成就进度</span></span><span class="tag" id="achieve-count">0/12</span>
+          </button>
           <div style="height:4px"></div>
           <button class="btn primary" id="start-btn" style="padding:14px;font-size:15px">进入战场 →</button>
           <div class="menu-foot">
@@ -523,6 +574,8 @@ export class GameUI {
       }
     });
     el.querySelector('#lb-btn')!.addEventListener('click', () => this.openLeaderboard());
+    el.querySelector('#achieve-btn')!.addEventListener('click', () => this.openAchievements());
+    this.refreshMenuMeta();
 
     // 平台状态（带一次重试，规避首屏竞态）
     const dot = el.querySelector('#online-dot')!;
@@ -669,6 +722,8 @@ export class GameUI {
     const badge = this.hud.querySelector('#mode-badge')!;
     badge.innerHTML = mode === 'pve' ? `模式 <b>PVE</b> · ${this.difficulty === 'recruit' ? '新兵' : this.difficulty === 'veteran' ? '老兵' : '精英'}` : `模式 <b>PVP</b> · 实时对战`;
     this.toast(mode === 'pve' ? '攻坚战：打崩敌方 HQ 防线，再派兵占领！' : '攻坚战：等待房间玩家', 'good');
+    this.hintAt = {};
+    this.maybeStartTutorial();
   }
 
   private buildCommandPanel() {
@@ -927,6 +982,10 @@ export class GameUI {
       <div class="nm">${list.length} 个单位</div>
       <div class="hp-row"><span>平均完整度</span><b>${avgHp}%</b></div>
       <div class="bar"><i style="width:${avgHp}%"></i></div>
+      <div class="squad-strip">${list.slice(0, 14).map(u => {
+        const k = Math.max(0, Math.round(u.hp / u.maxHp * 100));
+        return `<span class="squad-av" title="${u.def.name} ${k}%"><i>${u.def.icon}</i><em><b style="width:${k}%"></b></em></span>`;
+      }).join('')}${list.length > 14 ? `<span class="squad-more">+${list.length - 14}</span>` : ''}</div>
       <div class="sel-meta" style="margin-top:8px"><span>构成</span>${comp}</div>
       <div class="hint" style="margin-top:6px;display:block">右键/点地编队移动 · F 推进 · H 固守 · R 撤退 · G 集火</div>
       <div class="sel-orders">
@@ -965,26 +1024,38 @@ export class GameUI {
     if (this.toastEl.children.length > 4) this.toastEl.firstChild?.remove();
   }
 
-  showResult(win: boolean, stats: { time:number; killed:number; lost:number; deployed:number }) {
+  showResult(win: boolean, stats: BattleReport | { time:number; killed:number; lost:number; deployed:number }) {
     const box = this.resultEl.querySelector('#result-box')!;
-    const mm = Math.floor(stats.time / 60).toString().padStart(2, '0');
-    const ss = Math.floor(stats.time % 60).toString().padStart(2, '0');
+    const r = stats as Partial<BattleReport> & { time:number; killed:number; lost:number; deployed:number };
+    const mm = Math.floor(r.time / 60).toString().padStart(2, '0');
+    const ss = Math.floor(r.time % 60).toString().padStart(2, '0');
+    const catLabel: Record<string, string> = { infantry:'步兵', vehicle:'装甲', aircraft:'空军', structure:'工事', support:'支援' };
+    const comp = (m?: Record<string, number>) => m && Object.keys(m).length
+      ? Object.entries(m).sort((a, b) => b[1] - a[1]).map(([k, v]) => `${catLabel[k] || k}×${v}`).join(' · ') : '—';
     box.innerHTML = `
-      <div class="verdict ${win ? 'win' : 'lose'}">${win ? 'VICTORY' : 'DEFEAT'}</div>
-      <div class="vsub">${win ? '敌方司令部已被占领 · 全面胜利' : '己方司令部失守 · 作战失败'}</div>
+      <div class="verdict ${win ? 'win' : 'lose'}">${win ? 'VICTORY' : 'DEFEAT'}${r.rank ? `<span class="rank-badge rank-${r.rank}">${r.rank}</span>` : ''}</div>
+      <div class="vsub">${r.reason || (win ? '敌方司令部已被占领 · 全面胜利' : '己方司令部失守 · 作战失败')}</div>
+      ${r.score != null ? `<div class="result-score">作战评分 <b>${r.score}</b>${this.game.meta.bestScore ? `<span>历史最高 ${this.game.meta.bestScore}（${this.game.meta.bestRank}）</span>` : ''}</div>` : ''}
       <div class="result-grid">
         <div class="s"><div class="l">作战时长</div><div class="v">${mm}:${ss}</div></div>
-        <div class="s"><div class="l">击毁</div><div class="v">${stats.killed}</div></div>
-        <div class="s"><div class="l">损失</div><div class="v">${stats.lost}</div></div>
-        <div class="s"><div class="l">部署</div><div class="v">${stats.deployed}</div></div>
+        <div class="s"><div class="l">击毁 / 损失</div><div class="v">${r.killed} / ${r.lost}</div></div>
+        <div class="s"><div class="l">战损比</div><div class="v">${r.kdRatio != null ? r.kdRatio.toFixed(2) : '—'}</div></div>
+        <div class="s"><div class="l">部署</div><div class="v">${r.deployed}</div></div>
         <div class="s"><div class="l">控制点</div><div class="v">${this.game.capture.ownedCount('blue')}/${this.game.capture.totalCount}</div></div>
+        <div class="s"><div class="l">支线目标</div><div class="v">${r.objectivesDone ?? 0}</div></div>
+      </div>
+      <div class="result-detail">
+        <div><span>击毁构成</span><b>${comp(r.killsByCat)}</b></div>
+        <div><span>损失构成</span><b>${comp(r.lostByCat)}</b></div>
+        <div><span>MVP 单位</span><b>${r.mvp ? `${r.mvp.name}（${r.mvp.code}）· 击毁 ${r.mvp.kills}` : '—'}</b></div>
+        <div><span>战术支援</span><b>释放 ${r.skillsUsed ?? 0} 次</b></div>
       </div>
       <div class="btnrow">
-        <button class="btn primary" id="res-again">再战一场</button>
+        <button class="btn primary" id="res-again">再来一局</button>
         <button class="btn" id="res-menu">返回主菜单</button>
       </div>`;
     this.resultEl.style.display = 'flex';
-    box.querySelector('#res-again')!.addEventListener('click', () => { this.game.reset(); this.hideResult(); });
+    box.querySelector('#res-again')!.addEventListener('click', () => { this.game.reset(); this.hideResult(); this.maybeStartTutorial(); });
     box.querySelector('#res-menu')!.addEventListener('click', () => { this.hideResult(); this.showMenu(); });
   }
 
@@ -993,6 +1064,7 @@ export class GameUI {
     this.returnedToMenu = true;
     const m = this.root.querySelector('#menu') as HTMLElement;
     if (m) { m.style.display = 'flex'; m.scrollTop = 0; }
+    this.refreshMenuMeta();
     this.hud.style.display = 'none';
     this.hideAimConfirm();
     this.hideCardInfo();
@@ -1077,6 +1149,10 @@ export class GameUI {
     const game = this.game;
     if (game.getActiveCard()) this.syncDeployQty();
     this.creditEl.textContent = String(game.getCredit());
+    const ir = this.hud.querySelector('#income-rate');
+    if (ir) ir.textContent = `+${game.getIncomeRate().toFixed(1)}/s`;
+    this.updateHitArc();
+    this.contextHints();
     const t = game.getElapsed();
     this.timeEl.textContent = `${Math.floor(t/60).toString().padStart(2,'0')}:${Math.floor(t%60).toString().padStart(2,'0')}`;
     this.killEl.textContent = String(game.getKills('red'));
@@ -1152,6 +1228,8 @@ export class GameUI {
       b.classList.toggle('unaffordable', !st.affordable && st.cdLeft <= 0);
       b.classList.toggle('aiming', st.aiming);
       if (cd) cd.textContent = st.cdLeft > 0 ? `${Math.ceil(st.cdLeft)}s` : st.aiming ? '瞄准中' : '';
+      const total = SKILL_DEFS[id].cooldown;
+      (b as HTMLElement).style.setProperty('--cd', st.cdLeft > 0 ? String(Math.min(1, st.cdLeft / total)) : '0');
     });
   }
 
@@ -1360,6 +1438,204 @@ export class GameUI {
     ctx.font = 'bold 11px ui-monospace, monospace';
     ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
     ctx.fillText('N▲', W - 18, 13);
+  }
+
+
+  // ===== 元进度 / 成就 / 设置 =====
+  refreshMenuMeta() {
+    const m = this.game.meta;
+    const strip = this.root.querySelector('#meta-strip');
+    if (strip) {
+      const wr = m.games ? Math.round(m.wins / m.games * 100) : 0;
+      strip.innerHTML = `<span>胜场 <b>${m.wins}</b>/${m.games}（${wr}%）</span><span>累计击毁 <b>${m.kills}</b></span>` +
+        `<span>最高分 <b>${m.bestScore || '—'}</b>${m.bestScore ? ` · ${m.bestRank} 级` : ''}</span>`;
+    }
+    const unlocked = Object.keys(m.achievements).length;
+    const cnt = this.root.querySelector('#achieve-count');
+    if (cnt) cnt.textContent = `${unlocked}/${ACHIEVEMENTS.length}`;
+    const sub = this.root.querySelector('#achieve-sub');
+    if (sub) sub.textContent = unlocked ? `已解锁 ${unlocked} 项 · 点击查看成就墙` : '首胜 / 歼甲 / 占点 / 老兵满级…';
+    this.syncSettings();
+  }
+  syncSettings() {
+    const v = this.game.audioVolume;
+    this.root.querySelectorAll('[data-vol]').forEach(el => {
+      const k = (el as HTMLElement).dataset.vol as keyof typeof v;
+      (el as HTMLInputElement).value = String(Math.round(v[k] * 100));
+    });
+    this.root.querySelectorAll('[data-vol-val]').forEach(el => {
+      const k = (el as HTMLElement).dataset.volVal as keyof typeof v;
+      el.textContent = String(Math.round(v[k] * 100));
+    });
+    this.root.querySelectorAll('[data-setting]').forEach(el => {
+      const k = (el as HTMLElement).dataset.setting as 'shake' | 'healthBars';
+      el.classList.toggle('active', !!this.game.settings[k]);
+    });
+  }
+  openAchievements() {
+    const m = this.game.meta;
+    const cards = ACHIEVEMENTS.map(a => {
+      const at = m.achievements[a.id];
+      return `<div class="ach-card ${at ? 'unlocked' : 'locked'}">
+        <span class="ach-ic">${a.icon}</span>
+        <span class="ach-txt"><b>${a.name}</b><small>${a.desc}</small>
+        ${at ? `<small class="ach-date">${new Date(at).toLocaleDateString('zh-CN')} 解锁</small>` : ''}</span>
+      </div>`;
+    }).join('');
+    this.makeModal('成就墙', `<div class="net-sub">已解锁 <b>${Object.keys(m.achievements).length} / ${ACHIEVEMENTS.length}</b> · 胜场 ${m.wins} · 累计击毁 ${m.kills} · 占点 ${m.captures}</div>
+      <div class="ach-grid">${cards}</div>`);
+  }
+  achievementToast(name: string, desc: string, icon: string) {
+    const item = document.createElement('div');
+    item.className = 'toast-item achieve';
+    item.innerHTML = `<b>${icon} 成就解锁 · ${name}</b><span>${desc}</span>`;
+    this.toastEl?.appendChild(item);
+    const t = window.setTimeout(() => {
+      item.style.opacity = '0'; item.style.transition = 'opacity .4s';
+      setTimeout(() => item.remove(), 400);
+    }, 4200);
+    this.toastTimers.push(t);
+    this.refreshMenuMeta();
+  }
+
+  // ===== 新手引导（分步，可跳过，localStorage: war_tutorial_done） =====
+  private tutSteps = [
+    { ev: 'deploy', title: '① 部署兵力', text: '点底部兵种卡选数量，再点己方半场（或拖线）一次放出编队。先补一支装甲+步兵混编。', hl: '#cardbar' },
+    { ev: 'advance', title: '② 进攻推进', text: '框选编队后按 F（或指令抽屉「进攻推进」），全军向敌司令部攻击移动；学说 1/2/3 切换全军姿态。', hl: '#orderbar' },
+    { ev: 'skill', title: '③ 战术支援', text: '炮火 Z / 烟幕 X / 空袭 C：先选落点再确认。烟幕压制敌军、掩护推进，炮火空袭注意友军伤害。', hl: '#skillbar' },
+    { ev: 'capture', title: '④ 争夺补给点', text: '派兵进驻地图上的补给点圈内占领，收入提升、还能在点内前沿部署。打崩敌 HQ 防线后进驻争夺圈获胜。', hl: '#minimap-wrap' },
+  ];
+  private maybeStartTutorial() {
+    try { if (localStorage.getItem('war_tutorial_done')) return; } catch { return; }
+    this.tutStep = 0;
+    this.renderTutorial();
+  }
+  /** Game 事件钩子：deploy / advance / skill / capture 推进引导 */
+  onBattleEvent(ev: string) {
+    if (this.tutStep < 0 || this.tutStep >= this.tutSteps.length) return;
+    if (this.tutSteps[this.tutStep].ev === ev) {
+      this.tutStep++;
+      if (this.tutStep >= this.tutSteps.length) this.finishTutorial(true);
+      else this.renderTutorial();
+    }
+  }
+  private renderTutorial() {
+    const el = this.hud.querySelector('#tutorial') as HTMLElement;
+    if (!el || this.tutStep < 0) return;
+    const s = this.tutSteps[this.tutStep];
+    el.style.display = 'block';
+    el.innerHTML = `<div class="tut-box panel corner">
+      <div class="tut-head"><b>${s.title}</b><span>${this.tutStep + 1}/${this.tutSteps.length}</span></div>
+      <p>${s.text}</p>
+      <div class="tut-btns"><button class="btn ghost" id="tut-skip">跳过引导</button>
+      <button class="btn primary" id="tut-next">${this.tutStep === this.tutSteps.length - 1 ? '完成' : '知道了，下一步'}</button></div></div>`;
+    this.hud.querySelectorAll('.tut-highlight').forEach(n => n.classList.remove('tut-highlight'));
+    const hl = this.coarse && s.ev === 'advance' ? '#cmd-fab' : s.hl;
+    this.hud.querySelector(hl)?.classList.add('tut-highlight');
+    el.querySelector('#tut-skip')!.addEventListener('click', () => this.finishTutorial(false));
+    el.querySelector('#tut-next')!.addEventListener('click', () => {
+      this.tutStep++;
+      if (this.tutStep >= this.tutSteps.length) this.finishTutorial(true);
+      else this.renderTutorial();
+    });
+  }
+  private finishTutorial(done: boolean) {
+    this.tutStep = -1;
+    try { localStorage.setItem('war_tutorial_done', '1'); } catch {}
+    const el = this.hud.querySelector('#tutorial') as HTMLElement;
+    if (el) el.style.display = 'none';
+    this.hud.querySelectorAll('.tut-highlight').forEach(n => n.classList.remove('tut-highlight'));
+    if (done) this.toast('引导完成 · 祝指挥顺利，指挥官', 'good');
+  }
+
+  // ===== 情境提示（克制：每类每局至多一次量级，间隔节流） =====
+  private contextHints() {
+    const game = this.game;
+    if (game.gameOver || game.paused) return;
+    const now = game.getElapsed();
+    const fire = (key: string, gap: number, msg: string) => {
+      if (now - (this.hintAt[key] ?? -999) < gap) return false;
+      this.hintAt[key] = now;
+      this.toast(msg, 'warn');
+      return true;
+    };
+    // 指挥点积压：提醒部署/科技
+    if (game.getCredit() >= 900 && game.getUnitCount('blue') < 34) {
+      if (fire('credit', 120, '指挥点积压：部署增援或在指令抽屉升级科技')) return;
+    }
+    // 我军被压制：提示烟幕
+    const suppressed = game.units.some(u => u.team === 'blue' && u.alive() && game.tactical.suppressionOf(u) > 0.65);
+    if (suppressed && game.skillState('smoke').cdLeft <= 0 && game.getCredit() >= 60) {
+      if (fire('smoke', 90, '前线被火力压制：释放烟幕（X）掩护推进或撤退')) return;
+    }
+    // 后勤断裂：提示补给
+    const starved = game.units.filter(u => u.team === 'blue' && u.alive() && !u.def.air && u.def.id !== 'hq')
+      .filter(u => game.tactical.logisticsOf(u) < 0.38).length;
+    if (starved >= 4) {
+      if (fire('logistics', 120, `${starved} 个单位断补给：夺取补给点或部署补给卡车伴随`)) return;
+    }
+    // 防线突破：提示进驻
+    const enemySiege = game.siege.states.find(s => s.team === 'red');
+    if (enemySiege?.breached && !enemySiege.contested && enemySiege.progress < 0.05) {
+      fire('breach', 60, '敌 HQ 防线已突破：派步兵/装甲进驻争夺圈完成占领');
+    }
+  }
+
+  // ===== 受击方向红弧 =====
+  private updateHitArc() {
+    const el = this.hud.querySelector('#hit-arc') as HTMLElement;
+    if (!el) return;
+    const now = performance.now();
+    const marks = this.game.hitMarkers.filter(m => now - m.at < 1600);
+    if (!marks.length) { el.style.opacity = '0'; return; }
+    const m = marks[marks.length - 1];
+    const fade = 1 - (now - m.at) / 1600;
+    el.style.opacity = String(Math.max(0, fade) * 0.9);
+    el.style.transform = `translate(-50%,-50%) rotate(${m.angle}rad)`;
+  }
+
+  // ===== 同事系统容器：增援三选一 / 指挥官技能 / 天气 =====
+  /** 增援三选一弹窗：父级在增援事件时调用，onPick 回调选择 id */
+  renderReinforcement(choices: ReinforcementChoice[], onPick: (id: string) => void, title = '增援抵达 · 选择一支') {
+    const el = this.hud.querySelector('#reinforce') as HTMLElement;
+    if (!el) return;
+    this.onReinforcePick = onPick;
+    el.style.display = 'flex';
+    el.innerHTML = `<div class="reinforce-box panel corner"><h3>${title}</h3>
+      <div class="reinforce-row">${choices.map(c => `
+        <button class="reinforce-card" data-reinforce="${c.id}">
+          <span class="rc-ic">${c.icon || '◆'}</span><b>${c.name}</b>
+          ${c.desc ? `<small>${c.desc}</small>` : ''}</button>`).join('')}
+      </div></div>`;
+    el.querySelectorAll('[data-reinforce]').forEach(b => b.addEventListener('click', () => {
+      el.style.display = 'none';
+      this.onReinforcePick?.((b as HTMLElement).dataset.reinforce!);
+    }));
+  }
+  hideReinforcement() {
+    const el = this.hud?.querySelector('#reinforce') as HTMLElement;
+    if (el) el.style.display = 'none';
+  }
+  /** 指挥官技能列表（指挥面板容器）：父级灌数据 + 点击回调 */
+  renderCommanderSkills(items: CommanderSkillItem[], onUse?: (id: string) => void) {
+    if (onUse) this.onCommanderSkill = onUse;
+    const list = this.hud?.querySelector('#commander-list');
+    if (!list) return;
+    list.innerHTML = items.length ? items.map(it => `
+      <button class="tech-btn" data-commander="${it.id}" ${it.disabled || (it.cdLeft ?? 0) > 0 ? 'disabled' : ''}>
+        <span class="tech-name">${it.name}</span>
+        ${it.desc ? `<span class="tech-desc">${it.desc}</span>` : ''}
+        <span class="tech-cost">${(it.cdLeft ?? 0) > 0 ? Math.ceil(it.cdLeft!) + 's' : it.cost != null ? '◈' + it.cost : ''}</span>
+      </button>`).join('') : '<div class="hint">指挥官技能待命</div>';
+    list.querySelectorAll('[data-commander]').forEach(b => b.addEventListener('click', () =>
+      this.onCommanderSkill?.((b as HTMLElement).dataset.commander!)));
+  }
+  /** 天气 chip（顶栏）：传空字符串隐藏 */
+  setWeather(text: string) {
+    const el = this.hud?.querySelector('#weather-chip') as HTMLElement;
+    if (!el) return;
+    el.textContent = text;
+    el.style.display = text ? '' : 'none';
   }
 
   dispose() {

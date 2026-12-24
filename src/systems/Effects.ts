@@ -10,7 +10,8 @@ export type WeaponKind =
   | 'rocket' | 'missile' | 'bomb' | 'at' | 'aa' | 'generic';
 
 export interface ImpactOpts {
-  surface?: 'armor' | 'ground' | 'air' | 'soft';
+  surface?: 'armor' | 'ground' | 'air' | 'soft' | 'structure';
+  penetration?: boolean; // 穿甲：金属射流火柱 + 大量碎屑
   dir?: THREE.Vector3;      // 入射方向（火花反射锥）
   groundY?: number;
 }
@@ -456,8 +457,9 @@ export class Effects {
     const life = Math.max(0.05, dist / speed);
     const width = kind === 'autocannon' ? 0.2 : kind === 'sniper' ? 0.11 : kind === 'mg' ? 0.13 : 0.15;
     const len = Math.min(4.2, Math.max(1.1, speed * 0.022));
+    // 弹道下坠：中段轻微下沉（负 arc），远距离曳光不再是笔直激光线
     this.make('tracer', { pos: from, from, to, life, size: width, sizeEnd: width * 0.85,
-      stretch: len, color, onHit });
+      stretch: len, color, arc: -Math.min(1.1, dist * 0.005), onHit });
   }
 
   // ===== 炮弹：抛物线飞行，带微光与稀疏尾迹，落点爆炸 =====
@@ -505,6 +507,19 @@ export class Effects {
       }
       return;
     }
+    if (surface === 'structure') {
+      // 建筑受击掉渣：混凝土碎块 + 灰尘瀑布沿墙面坠落
+      for (let i = 0; i < this.n(9); i++) {
+        _v2.set(rnd(-2.6, 2.6), rnd(-0.5, 2.2), rnd(-2.6, 2.6));
+        this.make('debris', { pos, vel: _v2, life: rnd(0.7, 1.4), size: rnd(0.16, 0.42) * scale,
+          sizeEnd: 0.1, color: i % 2 ? 0x9a968a : 0x777264, gravity: 22, drag: 0.2,
+          spin: rnd(-8, 8), floorY: opts.groundY ?? pos.y - 3 });
+      }
+      for (let i = 0; i < 4; i++)
+        this.puff(pos, _v2.set(rnd(-1, 1), rnd(-0.6, 0.4), rnd(-1, 1)),
+          rnd(1.0, 1.8), 0.55 * scale, 2.4 * scale, 0xb0aa9a, 0.4, 0.9);
+      return;
+    }
     // 装甲/软目标/空中：火花沿反射锥飞溅（入射方向反射 + 法线散射）
     const inc = opts.dir ? _dir.copy(opts.dir).normalize() : _dir.set(0, 0, 1);
     const sparks = this.n(surface === 'armor' ? 14 : 8);
@@ -515,6 +530,29 @@ export class Effects {
       this.make('spark', { pos, vel: _v2, life: rnd(0.18, 0.45), size: 0.05,
         stretch: rnd(0.6, 1.4), color: surface === 'armor' ? 0xffd9a0 : 0xffb45c,
         gravity: 19, drag: 0.55, floorY: opts.groundY ?? -Infinity });
+    }
+    // 金属碎屑：暗色小片与火花同飞，落地沉降
+    for (let i = 0; i < this.n(surface === 'armor' ? 6 : 2); i++) {
+      _v2.set(-inc.x * rnd(0.1, 0.6) + rnd(-0.8, 0.8), rnd(0.3, 1.1), -inc.z * rnd(0.1, 0.6) + rnd(-0.8, 0.8))
+        .normalize().multiplyScalar(rnd(5, 13) * scale);
+      this.make('debris', { pos, vel: _v2, life: rnd(0.5, 1.0), size: rnd(0.08, 0.2) * scale,
+        sizeEnd: 0.06, color: 0x4a4c46, gravity: 24, drag: 0.3, spin: rnd(-14, 14),
+        floorY: opts.groundY ?? -Infinity });
+    }
+    if (opts.penetration) {
+      // 穿甲射流：白热金属火柱沿入射方向喷入 + 喷溅火舌
+      _v.copy(pos).addScaledVector(inc, 0.7 * scale);
+      this.make('fire', { pos: _v, vel: _v2.copy(inc).multiplyScalar(6), life: 0.32,
+        size: 0.55 * scale, sizeEnd: 1.5 * scale, color: 0xffe6b0, drag: 1.6,
+        rotVel: rnd(-4, 4), alphaMul: 0.95 });
+      this.flashLight(pos, 0xffd9a0, 60 * scale, 26, 0.18);
+      for (let i = 0; i < this.n(10); i++) {
+        _v2.copy(inc).multiplyScalar(rnd(8, 18));
+        _v2.x += rnd(-3, 3); _v2.y += rnd(-1, 4); _v2.z += rnd(-3, 3);
+        this.make('spark', { pos, vel: _v2, life: rnd(0.25, 0.6), size: 0.06,
+          stretch: rnd(1.2, 2.4), color: 0xfff0c0, gravity: 16, drag: 0.4,
+          floorY: opts.groundY ?? -Infinity });
+      }
     }
     for (let i = 0; i < 3; i++) {
       this.puff(pos, _v2.set(rnd(-1.2, 1.2), rnd(1.4, 2.8), rnd(-1.2, 1.2)),
@@ -585,6 +623,15 @@ export class Effects {
         rnd(2.2, 4.2), rnd(0.9, 1.5) * s, rnd(3.6, 5.6) * s,
         i % 4 === 0 ? 0x6e6a60 : 0x5a564e, 0.55, -0.55);
     }
+    // 5b) 爆炸后持续火点：地面散布余火 + 上升火星（数秒）
+    if (onGround) for (let i = 0; i < this.n(5 * s); i++) {
+      _v.set(pos.x + rnd(-2.4, 2.4) * s, groundY + rnd(0.15, 0.5), pos.z + rnd(-2.4, 2.4) * s);
+      this.make('fire', { pos: _v, vel: _v2.set(rnd(-0.3, 0.3), rnd(0.8, 1.8), rnd(-0.3, 0.3)),
+        life: rnd(1.2, 2.8), size: rnd(0.35, 0.7) * s, sizeEnd: 0.12,
+        color: 0xff8a34, gravity: -1.4, drag: 0.7, rotVel: rnd(-3, 3), alphaMul: 0.8 });
+      this.make('spark', { pos: _v, vel: _v2.set(rnd(-1, 1), rnd(2.5, 5), rnd(-1, 1)),
+        life: rnd(0.7, 1.4), size: 0.045, stretch: 0.5, color: 0xffc36a, gravity: 3.5, drag: 0.8 });
+    }
     // 6) 弹坑 + 焦痕：大口径更明显、持续更久（土层削弱痕迹）
     if (onGround && s > 0.55) {
       const craterR = (1.45 + caliber * 1.05) * s * rnd(0.86, 1.14);
@@ -625,6 +672,37 @@ export class Effects {
       if (level === 2 && Math.random() < 0.35)
         this.flashLight(_v, 0xff8a3c, 55 * scale, 28, 0.28);
     }
+  }
+
+  // 涉水/泥溅：轮履带后方水花与泥点（低洼/河岸）
+  splash(pos: THREE.Vector3, scale = 1, back?: THREE.Vector3, muddy = false) {
+    for (let i = 0; i < this.n(7); i++) {
+      _v.set(pos.x + rnd(-1.3, 1.3) * scale, pos.y + 0.12, pos.z + rnd(-1.3, 1.3) * scale);
+      _v2.set(rnd(-2.2, 2.2), rnd(2.2, 5.2), rnd(-2.2, 2.2));
+      if (back) _v2.addScaledVector(back, rnd(2, 4.5));
+      this.make('debris', { pos: _v, vel: _v2, life: rnd(0.4, 0.8), size: rnd(0.07, 0.16) * scale,
+        sizeEnd: 0.05, color: muddy ? 0x5c4c36 : 0xa8c4cc, gravity: 20, drag: 0.35,
+        spin: rnd(-6, 6), floorY: pos.y });
+    }
+    this.puff(pos, _v2.set(rnd(-0.6, 0.6), rnd(0.8, 1.6), rnd(-0.6, 0.6)),
+      rnd(0.6, 1.0), 0.7 * scale, 2.0 * scale, muddy ? 0x7a6a50 : 0xc4d2d4, 0.3, 0.6);
+  }
+
+  // 飞机尾迹凝结：双发白色凝结线（桌面/非粗指针）
+  contrail(pos: THREE.Vector3, back: THREE.Vector3, scale = 1) {
+    if (this.coarse) return;
+    for (const s of [-1, 1]) {
+      _v.set(pos.x - back.z * s * 1.1 * scale, pos.y + rnd(-0.1, 0.1), pos.z + back.x * s * 1.1 * scale);
+      this.puff(_v, _v2.copy(back).multiplyScalar(rnd(1.5, 3)).setY(rnd(-0.2, 0.2)),
+        rnd(1.6, 2.6), 0.32 * scale, 1.7 * scale, 0xf2f4f4, 0.34, 0.02);
+    }
+  }
+
+  // 履带压痕/草丛压倒暗带：沿行进方向的长条焦痕贴花（复用 scorch 池）
+  trackMark(pos: THREE.Vector3, heading: number, width = 2.6, length = 5) {
+    const p = this.make('scorch', { pos, life: rnd(14, 22), size: width * 0.5,
+      sizeEnd: width * 0.5, stretch: length * 0.5, color: 0x4a4234, alphaMul: 0.34 });
+    if (p) p.rot = -heading;
   }
 
   // 跳弹：装甲表面斜飞的亮 streak
@@ -695,7 +773,7 @@ export class Effects {
         pool.write(p, Math.min(1, k * 4) * p.alphaMul, scale, _q, p.stretch);
         // 尾迹：导弹浓烟+尾焰，炮弹稀疏微烟，曳光无尾迹（stretch 区分）
         p.trailTick -= dt;
-        if (p.trailTick <= 0 && !p.missile && p.arc === 0 && !this.coarse) {
+        if (p.trailTick <= 0 && !p.missile && p.arc <= 0 && !this.coarse) {
           // 曳光辉光拖尾：黄昏下每发曳光都拖一条短暂光痕
           p.trailTick = 0.028;
           _v.copy(p.pos).addScaledVector(_dir, -p.stretch * 0.55);
@@ -710,8 +788,11 @@ export class Effects {
             this.puff(p.pos, _v2.set(rnd(-0.5, 0.5), rnd(0.3, 1.0), rnd(-0.5, 0.5)),
               rnd(0.9, 1.5), 0.42, 1.9, 0xd2ccc0, 0.44, -0.1);
           } else {
+            // 炮弹呼啸视觉：弹头微光 + 尾迹烟线，高速下坠段更醒目
+            this.make('glow', { pos: p.pos, life: 0.09, size: 0.85, sizeEnd: 0.3,
+              color: 0xffd9a0, alphaMul: 0.55 });
             this.puff(p.pos, _v2.set(rnd(-0.3, 0.3), rnd(0.2, 0.6), rnd(-0.3, 0.3)),
-              0.4, 0.2, 0.55, 0xb5a98e, 0.26, 0);
+              0.45, 0.22, 0.7, 0xcabfa4, 0.3, 0);
           }
         }
       } else if (p.kind === 'ring') {
@@ -728,7 +809,8 @@ export class Effects {
         pool.write(p, p.alphaMul, r, _q, 0, Math.max(0.001, depthY));
       } else if (p.kind === 'scorch') {
         const fade = t < 0.82 ? 1 : k / 0.18;
-        pool.write(p, Math.min(1, t * 9) * fade * p.alphaMul, scale, null);
+        if (p.stretch > 0) { _q.setFromAxisAngle(_up, p.rot); pool.write(p, Math.min(1, t * 9) * fade * p.alphaMul, scale, _q, p.stretch); }
+        else pool.write(p, Math.min(1, t * 9) * fade * p.alphaMul, scale, null);
       } else {
         p.vel.y -= p.gravity * dt;
         if (p.drag) p.vel.multiplyScalar(Math.max(0, 1 - p.drag * dt));

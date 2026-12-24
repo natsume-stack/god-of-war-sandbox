@@ -288,4 +288,70 @@ export function buildTrenchVisuals(group: THREE.Group, heightAt: (x:number,z:num
     mesh.receiveShadow = true;
     group.add(mesh);
   }
+
+  // --- 壕壁护板 + 弹药箱 + 观察潜望镜（前沿壕生活细节） ---
+  {
+    const LOWT = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      && window.matchMedia('(pointer: coarse)').matches;
+    const revet: { x:number;y:number;z:number;ry:number;rz:number }[] = [];
+    const crates: { x:number;y:number;z:number;ry:number;s:number }[] = [];
+    const scopes: { x:number;y:number;z:number;ry:number }[] = [];
+    for (const line of TRENCH_LINES) {
+      if (line.role === 'reserve') continue;
+      const sign = line.team === 'blue' ? -1 : 1;
+      for (let x = -290; x <= 290; x += LOWT ? 9 : 5.5) {
+        if (rng() < 0.42) continue;
+        const lz = lineZ(line, x);
+        const wz = lz + sign * (line.halfWidth + 0.15);
+        revet.push({ x: x + (rng()-0.5)*1.4, y: heightAt(x, wz) - 0.15, z: wz,
+          ry: (rng()-0.5)*0.14, rz: (rng()-0.5)*0.1 });
+        if (rng() < 0.16) {
+          const cz = lz - sign * (line.halfWidth + 0.9);
+          crates.push({ x: x + (rng()-0.5)*3, y: heightAt(x, cz) + 0.32, z: cz,
+            ry: rng()*6.28, s: 0.85 + rng()*0.4 });
+        }
+        if (rng() < 0.05) {
+          const sz = lz + sign * (line.halfWidth + 0.55);
+          scopes.push({ x, y: heightAt(x, sz) + 1.15, z: sz, ry: sign > 0 ? 0 : Math.PI });
+        }
+      }
+    }
+    const revetMat = pbrMaterial('dirt', { seed: seed + 51, repeat: 1, color: 0x77603f, roughness: 0.88 });
+    revetMat.envMapIntensity = 0.42; revetMat.aoMapIntensity = 0.75;
+    const revetMesh = new THREE.InstancedMesh(new THREE.BoxGeometry(2.6, 1.5, 0.14), revetMat, Math.max(1, revet.length));
+    revet.forEach((r, i) => {
+      dummy.position.set(r.x, r.y, r.z);
+      dummy.rotation.set(0, r.ry, r.rz);
+      dummy.scale.setScalar(1);
+      dummy.updateMatrix(); revetMesh.setMatrixAt(i, dummy.matrix);
+    });
+    revetMesh.count = revet.length;
+    revetMesh.instanceMatrix.needsUpdate = true;
+    revetMesh.receiveShadow = true;
+    group.add(revetMesh);
+    const crateMat = pbrMaterial('fabric', { seed: seed + 52, repeat: 1, color: 0x6d7248, roughness: 0.8 });
+    crateMat.envMapIntensity = 0.5; crateMat.aoMapIntensity = 0.75;
+    const crateMesh = new THREE.InstancedMesh(new RoundedBoxGeometry(0.95, 0.62, 0.6, 1, 0.04), crateMat, Math.max(1, crates.length));
+    crates.forEach((c, i) => {
+      dummy.position.set(c.x, c.y, c.z);
+      dummy.rotation.set(0, c.ry, 0);
+      dummy.scale.setScalar(c.s);
+      dummy.updateMatrix(); crateMesh.setMatrixAt(i, dummy.matrix);
+    });
+    crateMesh.count = crates.length;
+    crateMesh.instanceMatrix.needsUpdate = true;
+    crateMesh.receiveShadow = true;
+    group.add(crateMesh);
+    const scopeMat = new THREE.MeshStandardMaterial({ color: 0x4c5548, roughness: 0.42, metalness: 0.65, envMapIntensity: 1.1 });
+    const scopeMesh = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.07, 0.07, 1.5, 6), scopeMat, Math.max(1, scopes.length));
+    scopes.forEach((s, i) => {
+      dummy.position.set(s.x, s.y, s.z);
+      dummy.rotation.set(0.12, s.ry, 0);
+      dummy.scale.setScalar(1);
+      dummy.updateMatrix(); scopeMesh.setMatrixAt(i, dummy.matrix);
+    });
+    scopeMesh.count = scopes.length;
+    scopeMesh.instanceMatrix.needsUpdate = true;
+    group.add(scopeMesh);
+  }
 }

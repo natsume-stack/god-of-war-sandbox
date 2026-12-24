@@ -37,6 +37,32 @@ export const TECH_DEFS: TechDef[] = [
 ];
 export interface TechStateEntry extends TechDef { level: number; maxLevel: number; nextCost: number | null; }
 
+// ===== 指挥官技能（World in Conflict 式战术援助）=====
+// 现有炮火/烟幕/空袭在 Game 层；以下五项为新增，状态与冷却在此维护，
+// 效果执行在 TacticalSystem.applyCommanderSkill（4Hz 结算，无需改 Combat）。
+export type CommanderSkillId = 'reconScan' | 'cluster' | 'emp' | 'fieldRepair' | 'airdrop';
+export interface CommanderSkillDef {
+  id: CommanderSkillId; name: string; code: string; desc: string;
+  cost: number; cooldown: number; radius: number; delay: number;
+  targeted: boolean; // false=全图/即时技能，不需要选落点
+}
+export const COMMANDER_SKILLS: CommanderSkillDef[] = [
+  { id:'reconScan', name:'侦察扫描', code:'SCAN', cost:90, cooldown:75, radius:0, delay:0.4, targeted:false,
+    desc:'卫星/无人机全图扫描：所有敌军被指示 8 秒，远程火力精度拉满' },
+  { id:'cluster', name:'集束弹药', code:'CBU', cost:160, cooldown:70, radius:46, delay:1.8, targeted:true,
+    desc:'大面积子母弹覆盖：对步兵/支援单位毁灭性打击，对装甲效果有限' },
+  { id:'emp', name:'电磁脉冲', code:'EMP', cost:140, cooldown:80, radius:55, delay:1.0, targeted:true,
+    desc:'大范围电磁干扰：敌军射速与命中瘫痪 6 秒，无人机/巡飞弹受创更重' },
+  { id:'fieldRepair', name:'紧急维修', code:'REP', cost:130, cooldown:65, radius:48, delay:0.6, targeted:true,
+    desc:'维修队空投：范围内友军 4 秒内恢复 160 点耐久（上限 95%）' },
+  { id:'airdrop', name:'增援空投', code:'DROP', cost:220, cooldown:110, radius:26, delay:2.4, targeted:true,
+    desc:'伞降编队（步枪×2+突击+反坦克+工兵）空降至指定区域，落点须在己方半场' },
+];
+export interface CommanderSkillState extends CommanderSkillDef {
+  cdLeft: number; affordable: boolean; ready: boolean;
+}
+export interface SkillRequest { id: CommanderSkillId; team: Team; x: number; z: number; }
+
 export class CommandSystem {
   doctrine: Doctrine = 'assault';
   private tech: Record<TechId, number> = { armor: 0, firepower: 0, mobility: 0, aa: 0, logistics: 0 };
@@ -112,6 +138,37 @@ export class CommandSystem {
   aaDamageFactor(): number { return 1 + this.tech.aa * 0.10; }
   /** 补给半径倍率（TacticalContext.supplyRadiusMul 接线） */
   supplyRadiusFactor(): number { return 1 + this.tech.logistics * 0.18; }
+
+  // ===== 指挥官技能状态 =====
+  private skillCdUntil: Record<CommanderSkillId, number> =
+    { reconScan: 0, cluster: 0, emp: 0, fieldRepair: 0, airdrop: 0 };
+  /** UI 渲染用：五项新技能的价格/冷却/可负担状态（points 为当前指挥点） */
+  skillsState(now: number, points: number): CommanderSkillState[] {
+    return COMMANDER_SKILLS.map(d => {
+      const cdLeft = Math.max(0, this.skillCdUntil[d.id] - now);
+      return { ...d, cdLeft, affordable: points >= d.cost, ready: cdLeft <= 0 && points >= d.cost };
+    });
+  }
+  /**
+   * 使用技能：校验冷却与指挥点，成功时进入冷却并返回 request；
+   * 父级负责扣 cost 并把 request 交给 tactical.applyCommanderSkill(request, units, now)。
+   * targeted=false 的技能 x/z 可传 0。
+   */
+  useSkill(id: CommanderSkillId, now: number, points: number, x = 0, z = 0, team: Team = 'blue'):
+      { ok: boolean; cost: number; reason?: string; request?: SkillRequest } {
+    const def = COMMANDER_SKILLS.find(d => d.id === id);
+    if (!def) return { ok: false, cost: 0, reason: '未知技能' };
+    if (now < this.skillCdUntil[id])
+      return { ok: false, cost: 0, reason: `冷却中（${Math.ceil(this.skillCdUntil[id] - now)} 秒）` };
+    if (points < def.cost) return { ok: false, cost: 0, reason: '指挥点不足' };
+    this.skillCdUntil[id] = now + def.cooldown;
+    this.onOrder(`指挥官技能：${def.name}`);
+    return { ok: true, cost: def.cost, request: { id, team, x, z } };
+  }
+  /** 取消冷却（PVP 对手技能或测试用） */
+  resetSkillCooldowns() {
+    for (const d of COMMANDER_SKILLS) this.skillCdUntil[d.id] = 0;
+  }
 
   // ===== 战术预案 =====
   setDoctrine(d: Doctrine) {
@@ -263,5 +320,6 @@ export class CommandSystem {
     this.doctrine = 'assault';
     this.allocation = { industry: 34, finance: 33, tech: 33 };
     this.lastOrder = 0;
+    this.resetSkillCooldowns();
   }
 }

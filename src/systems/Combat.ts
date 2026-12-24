@@ -229,15 +229,38 @@ export class Combat {
           effects.burning(_v1, Math.max(0.8, u.def.scale * 0.75), hpK < 0.28 ? 1 : 0);
         }
       }
-      // 车辆移动扬尘：履带/轮式尘土，低洼湿地扬深色泥尘
+      // 车辆移动扬尘：强度/频率随速度，地面类型决定尘色；低洼涉水泥溅，履带留压痕
       if (!u.def.air && u.def.speed > 0 && u.state === 'moving' && u.speedNow > 1.6) {
         u.dustTick -= dt;
         if (u.dustTick <= 0) {
-          u.dustTick = effects.coarse ? 0.34 : 0.17;
+          const spdK = Math.min(1.8, u.speedNow / 6);
+          u.dustTick = (effects.coarse ? 0.34 : 0.17) / spdK;
           const gy = this.d.heightAt(u.position.x, u.position.z);
           _v1.set(u.position.x, gy + 0.25, u.position.z);
           _v2.set(-Math.sin(u.group.rotation.y), 0, -Math.cos(u.group.rotation.y));
-          effects.dust(_v1, Math.max(0.9, u.def.scale * 0.85), gy < -1.6 ? 0x5e5240 : 0x9a8266, _v2);
+          const wet = gy < -1.6;
+          effects.dust(_v1, Math.max(0.9, u.def.scale * 0.85) * (0.7 + spdK * 0.45),
+            wet ? 0x5e5240 : 0x9a8266, _v2);
+          if (wet) effects.splash(_v1, Math.max(0.9, u.def.scale * 0.8), _v2, gy > -3.2);
+        }
+        // 履带压痕/草丛压倒暗带（仅履带车辆，约每 4m 一段）
+        if (u.def.category === 'vehicle' || u.def.id === 'tos' || u.def.id === 'artillery') {
+          u.trailTick -= dt * u.speedNow;
+          if (u.trailTick <= 0) {
+            u.trailTick = 4.2;
+            const gy = this.d.heightAt(u.position.x, u.position.z);
+            _v1.set(u.position.x, gy + 0.06, u.position.z);
+            effects.trackMark(_v1, u.group.rotation.y, 3.4 * u.def.scale, 5.2);
+          }
+        }
+      }
+      // 固定翼尾迹凝结（高速时双发白线）
+      if (u.def.air && (u.def.id === 'fighter' || u.def.id === 'bomber') && u.speedNow > 7) {
+        u.trailTick -= dt;
+        if (u.trailTick <= 0) {
+          u.trailTick = 0.09;
+          _v2.set(-Math.sin(u.group.rotation.y), 0, -Math.cos(u.group.rotation.y));
+          effects.contrail(u.position, _v2, u.def.scale);
         }
       }
 
@@ -474,9 +497,11 @@ export class Combat {
         if (!target.alive()) { this.d.effects.impact(to, 0x9a8f7a, 0.6, { surface: 'ground', groundY }); return; }
         const cover = this.d.coverAt(target.position.x, target.position.z);
         const killed = target.applyDamage(dmg * (1 - cover * 0.65), this.d.now());
-        const surface = target.def.air ? 'air' : target.def.armor >= 0.28 ? 'armor' : 'soft';
+        const surface = target.def.air ? 'air' : target.def.category === 'structure' ? 'structure'
+          : target.def.armor >= 0.28 ? 'armor' : 'soft';
         this.d.effects.impact(to, 0xffd08a, wk === 'autocannon' ? 1.15 : 0.8,
-          { surface, dir: shotDir, groundY });
+          { surface, dir: shotDir, groundY,
+            penetration: surface === 'armor' && (wk === 'tank' || wk === 'at' || wk === 'autocannon') && Math.random() < 0.55 });
         if (surface === 'armor' && Math.random() < 0.4) this.d.effects.ricochet(to, shotDir);
         if (killed) this.onKill(target, u);
       }, wk);
