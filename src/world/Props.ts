@@ -5,6 +5,7 @@ import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeom
 import { pbrMaterial } from './Textures';
 import { makeRng } from './noise';
 import { trenchCoverAt, trenchMudAt } from './Trenches';
+import { perfTuning } from '../core/Quality';
 
 type H = (x: number, z: number) => number;
 
@@ -55,6 +56,7 @@ function instanced(group: THREE.Group, geo: THREE.BufferGeometry, material: THRE
     if (it.color !== undefined) inst.setColorAt(i, tint.setHex(it.color));
   });
   inst.count = items.length;
+  inst.instanceMatrix.setUsage(THREE.StaticDrawUsage);
   inst.instanceMatrix.needsUpdate = true;
   if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
   inst.castShadow = cast; inst.receiveShadow = true;
@@ -1035,5 +1037,26 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
       mat('fabric', seed+86, 0xffffff, 0, 0.94, 0.35), clutter, false);
   }
 
+  // 距离 LOD：局部集（包围球半径<100m，如城镇细节/街道杂物）远距整集剔除；
+  // 跨全图集（龙牙/沙袋带等）保留——整集剔除会跳变且本就只有 1 个 draw call。
+  const lodSets: { inst: THREE.InstancedMesh; cx: number; cz: number; r: number }[] = [];
+  p.traverse((o) => {
+    const inst = o as THREE.InstancedMesh;
+    if (!inst.isInstancedMesh) return;
+    inst.computeBoundingSphere();
+    const bs = inst.boundingSphere;
+    if (bs && bs.radius < 100 && inst.count > 0) {
+      lodSets.push({ inst, cx: bs.center.x, cz: bs.center.z, r: bs.radius });
+    }
+  });
+  if (lodSets.length) {
+    perfTuning.lodCallbacks.push((cam) => {
+      for (const s of lodSets) {
+        const limit = Math.min(430, perfTuning.cullDistance) + s.r;
+        const d = Math.hypot(cam.x - s.cx, cam.z - s.cz);
+        s.inst.visible = s.inst.visible ? d < limit + 24 : d < limit;
+      }
+    });
+  }
   group.add(p);
 }

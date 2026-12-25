@@ -491,6 +491,39 @@ export class AudioEngine {
     window.setTimeout(() => { try { tr.src.stop(); tr.lfo.stop(); } catch { /* noop */ } }, 350);
   }
 
+  /** 弹丸呼啸过耳：missDist 为弹道离相机最近距离（米），越近越尖锐压迫。父级在曳光近掠相机时调用 */
+  playWhizBy(missDist: number) {
+    if (!this.ctx || !this.enabled || this.ctx.state !== 'running') return;
+    if (missDist > 26 || !this.ok('whiz', 90)) return;
+    const savedDelay = this.delaySec, savedFreq = this.freqScale;
+    this.delaySec = 0; this.freqScale = 1;
+    const closeness = Math.max(0, 1 - missDist / 26);
+    const g = 0.05 + closeness * closeness * 0.34;
+    // 超音速激波裂响 + 多普勒下滑呼啸
+    this.burst(0.035, 4200, g * 0.9, 'highpass', 0, 0.001);
+    this.burst(0.22, 900 + closeness * 1600, g, 'bandpass', 380, 0.012, undefined, 0.012, 2.2);
+    this.tone(0.2, 2100 + closeness * 1400, 620, g * 0.32, 'sine', undefined, 0.01, 0.008);
+    this.delaySec = savedDelay; this.freqScale = savedFreq;
+  }
+  private duckUntil = 0;
+  /** 近距离爆炸压限感：短暂压低 sfx 总线 + 克制耳鸣高频（dist<50 时由 explosion 触发） */
+  private nearBlastDuck(dist: number) {
+    if (!this.ctx || !this.sfxBus || dist > 52) return;
+    const now = this.ctx.currentTime;
+    if (now < this.duckUntil) return;
+    this.duckUntil = now + 0.9;
+    const depth = Math.max(0.25, 1 - (1 - dist / 52) * 0.62);
+    this.sfxBus.gain.cancelScheduledValues(now);
+    this.sfxBus.gain.setValueAtTime(this.sfxVol, now);
+    this.sfxBus.gain.exponentialRampToValueAtTime(Math.max(0.05, this.sfxVol * depth), now + 0.03);
+    this.sfxBus.gain.exponentialRampToValueAtTime(this.sfxVol, now + 1.15);
+    // 耳鸣：6.2kHz 极低增益衰减，不刺耳
+    const savedDelay = this.delaySec;
+    this.delaySec = 0;
+    this.tone(1.5, 6200, 6050, 0.016 * (1 - dist / 52), 'sine', undefined, 0.05, 0.02);
+    this.delaySec = savedDelay;
+  }
+
   // ================= 武器 / 爆炸 =================
   // dist：声源到相机的距离（米），用于衰减
   play(kind: SfxKind, dist = 0) {
@@ -502,6 +535,18 @@ export class AudioEngine {
     this.delaySec = (kind === 'cannon' || kind === 'artillery' || kind === 'explosion')
       ? Math.min(0.85, dist / 343) : Math.min(0.3, dist / 343);
     const near = this.freqScale;
+    const close = dist < 65 ? Math.max(0, 1 - dist / 65) : 0; // 近景压迫感系数
+    if (close > 0 && (kind === 'cannon' || kind === 'artillery' || kind === 'explosion')) {
+      // 胸腔低频冲击（近距离才有，远处自动消失）
+      this.tone(0.5, 52, 24, 0.75 * close * att, 'sine');
+      this.burst(0.22, 240, 0.4 * close * att, 'lowpass', 70);
+    }
+    if (close > 0.25 && (kind === 'rifle' || kind === 'mg')) {
+      // 枪机机械声：金属咔哒 + 弹壳落地
+      this.burst(0.03, 3400, 0.1 * close, 'bandpass', 0, 0.001, undefined, 0.045, 3);
+      this.later(180 + Math.random() * 160, () =>
+        this.burst(0.025, 5200, 0.035 * close, 'bandpass', 0, 0.001, undefined, 0, 4));
+    }
     switch (kind) {
       case 'rifle': {
         if (!this.ok('rifle', 80)) return;
@@ -528,6 +573,7 @@ export class AudioEngine {
       }
       case 'cannon': {
         if (!this.ok('cannon', 130)) return;
+        if (close > 0.2) this.later(420, () => this.burst(0.09, 1900, 0.12 * close, 'bandpass', 700, 0.004, undefined, 0, 1.6)); // 退壳/装填机械声
         this.burst(0.09, 2700, 0.42 * att * near, 'highpass');          // 炮口冲击波脆响
         this.tone(0.42, 118, 34, 0.85 * att);                            // 膛压低频轰鸣
         this.burst(0.38, 850, 0.55 * att, 'lowpass', 150);
@@ -547,6 +593,7 @@ export class AudioEngine {
       }
       case 'explosion': {
         if (!this.ok('explosion', 150)) return;
+        this.nearBlastDuck(dist);
         this.burst(0.08, 3100, 0.5 * att * near, 'highpass');           // 爆轰瞬态
         this.tone(1.05, 78, 21, 1.05 * att);                             // 地面传导低频
         this.burst(1.0, 680, 0.9 * att, 'lowpass', 75, 0.004);           // 火球轰鸣

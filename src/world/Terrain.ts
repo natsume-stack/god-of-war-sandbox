@@ -6,6 +6,7 @@ import { fbm, ridgedNoise, makeRng } from './noise';
 import { getPBR, pbrMaterial } from './Textures';
 import { trenchHeightDelta, trenchMudAt, trenchCoverAt, buildTrenchVisuals } from './Trenches';
 import { buildProps } from './Props';
+import { perfTuning } from '../core/Quality';
 
 export const FIELD_SIZE = 640;
 // 256 段（2.5m 网格）配合预计算高度查表
@@ -407,7 +408,6 @@ export function createTerrain(scene: THREE.Scene, seed = 1337): TerrainData {
         attribute vec3 tint;
         attribute vec4 aInfo;
         attribute vec4 aInfo2;
-        varying vec4 vInfo2;
         varying vec4 vSplat;
         varying vec3 vTint;
         varying vec4 vInfo;
@@ -428,6 +428,7 @@ export function createTerrain(scene: THREE.Scene, seed = 1337): TerrainData {
         varying vec4 vSplat;
         varying vec3 vTint;
         varying vec4 vInfo;
+        varying vec4 vInfo2;
         varying vec2 vWorldUv;
         varying vec3 vWPos;
         uniform sampler2D tGrass, tDirt, tRock, tSand, tDetail;
@@ -512,10 +513,11 @@ export function createTerrain(scene: THREE.Scene, seed = 1337): TerrainData {
   const mesh = new THREE.Mesh(geo, material);
   mesh.receiveShadow = true;
   mesh.name = 'terrain';
-  mesh.onBeforeRender = () => {
+  mesh.onBeforeRender = (_r, _s, camera) => {
     const t = performance.now() * 0.001;
     if (meshCloudUniform) meshCloudUniform.value = t;
     for (const s of windShaders) if (s.uniforms.uWindTime) s.uniforms.uWindTime.value = t;
+    if (camera) lodTick(camera as THREE.Camera);
   };
   group.add(mesh);
 
@@ -620,8 +622,75 @@ export function createTerrain(scene: THREE.Scene, seed = 1337): TerrainData {
   };
 }
 
-// 将植被按 4×4 空间分块：相机拉近时视锥剔除掉大部分块，大幅降低绘制与阴影开销
-const CHUNKS = 4;
+
+// ===== 距离 LOD/剔除（前沿优化，质量观感不变）=====
+// 小件（草/花/碎石/脚印…）在 >240m 时单实例不足 2px，整块剔除纯赚；
+// 低视角下视野纵深大，远景块占大头，剔除收益最大。分块 8×8（80m/块）
+// 配合距离阈值，近景块全量保留、远景块整块不进管线（含阴影 pass）。
+interface LodEntry {
+  inst: THREE.InstancedMesh;
+  cx: number; cz: number; radius: number;
+  full: number;        // 全量实例数
+  maxDist: number;     // 类别剔除距离（米，另受 perfTuning.cullDistance 封顶）
+  densityScaled: boolean; // 是否随 vegDensity 缩 count（植被类）
+}
+const lodEntries: LodEntry[] = [];
+/** 类别剔除距离：按实例视觉尺寸分级（雾从 280m 起，远处小件本就被雾吃掉） */
+const LOD_DIST: Record<string, number> = {
+  grass: 250, 'tall-grass': 230, wildflowers: 200, fields: 360, reeds: 340,
+  bushes: 380, 'road-tufts': 220, 'charred-tufts': 240, footprints: 170,
+  gravel: 200, bricks: 240, 'soil-clods': 210, 'bank-stones': 260,
+  'scattered-ammo': 200, 'scattered-helmets': 200, 'scattered-rifles': 200,
+  'mud-ruts': 300, 'dust-patches': 320, 'mud-pools': 340, 'ditch-water': 300,
+  'gully-strips': 360, 'charred-debris': 340, 'scree-skirts': 320,
+  'rock-outcrops': 460, 'crater-clods': 320, 'crater-puddles': 340,
+  tracks: 380, 'track-bands': 380, scorch: 520,
+};
+const DENSITY_SCALED = new Set(['grass', 'tall-grass', 'wildflowers', 'fields', 'reeds', 'bushes', 'road-tufts', 'charred-tufts']);
+let lodLastTick = 0;
+let lodLastCamX = 1e9, lodLastCamZ = 1e9, lodLastDensity = -1, lodLastCull = -1;
+/** 节流 LOD tick：相机移动 >12m 或调谐变化时才重算（约 6Hz 上限），平时零开销 */
+function lodTick(camera: THREE.Camera) {
+  const now = performance.now();
+  const cx = camera.position.x, cz = camera.position.z;
+  const moved = Math.hypot(cx - lodLastCamX, cz - lodLastCamZ);
+  const tuningChanged = lodLastDensity !== perfTuning.vegDensity || lodLastCull !== perfTuning.cullDistance;
+  if (!tuningChanged && (moved < 12 || now - lodLastTick < 160)) return;
+  lodLastTick = now; lodLastCamX = cx; lodLastCamZ = cz;
+  lodLastDensity = perfTuning.vegDensity; lodLastCull = perfTuning.cullDistance;
+  let visChunks = 0, visInst = 0, totInst = 0;
+  for (const e of lodEntries) {
+    totInst += e.full;
+    const limit = Math.min(e.maxDist, perfTuning.cullDistance) + e.radius;
+    const d = Math.hypot(cx - e.cx, cz - e.cz);
+    // 滞回 24m 防边界闪烁
+    const vis = e.inst.visible ? d < limit + 24 : d < limit;
+    e.inst.visible = vis;
+    if (vis) {
+      visChunks++;
+      const n = e.densityScaled ? Math.max(1, Math.floor(e.full * perfTuning.vegDensity)) : e.full;
+      if (e.inst.count !== n) e.inst.count = n;
+      visInst += n;
+    }
+  }
+  perfTuning.stats.lodChunks = lodEntries.length;
+  perfTuning.stats.lodVisibleChunks = visChunks;
+  perfTuning.stats.lodInstances = totInst;
+  perfTuning.stats.lodVisibleInstances = visInst;
+  for (const cb of perfTuning.lodCallbacks) cb(camera.position);
+  // 可选 perf 日志：localStorage war-perf=1 时每 tick 打印（默认关）
+  try {
+    if (localStorage.getItem('war-perf') === '1') {
+      const s = perfTuning.stats;
+      console.info(`[perf] drawCalls=${s.drawCalls} tris=${(s.triangles / 1e6).toFixed(2)}M ` +
+        `lodChunks=${s.lodVisibleChunks}/${s.lodChunks} lodInst=${s.lodVisibleInstances}/${s.lodInstances} ` +
+        `shadowUpdates=${s.shadowUpdates}`);
+    }
+  } catch { /* ignore */ }
+}
+
+// 将植被按 8×8 空间分块（80m/块）：视锥剔除 + 距离 LOD 双重过滤，低视角远景整块不绘制
+const CHUNKS = 8;
 class ChunkedInstances {
   private matrices: THREE.Matrix4[][] = Array.from({ length: CHUNKS * CHUNKS }, () => []);
   private colors: THREE.Color[][];
@@ -654,10 +723,21 @@ class ChunkedInstances {
         if (this.colors.length && this.colors[i][k]) inst.setColorAt(k, this.colors[i][k]);
       }
       inst.instanceMatrix.needsUpdate = true;
+      inst.instanceMatrix.setUsage(THREE.StaticDrawUsage);
       if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
       inst.computeBoundingSphere();
       inst.name = name;
       group.add(inst);
+      // 注册距离 LOD：块中心/半径取包围球，类别决定剔除距离
+      const bs = inst.boundingSphere;
+      if (bs && this.chunked) {
+        lodEntries.push({
+          inst, cx: bs.center.x, cz: bs.center.z, radius: bs.radius,
+          full: arr.length,
+          maxDist: LOD_DIST[name] ?? (name.startsWith('craters-') ? 460 : 400),
+          densityScaled: DENSITY_SCALED.has(name),
+        });
+      }
     }
   }
 }
@@ -2090,28 +2170,57 @@ export function createSky(scene: THREE.Scene, lowQuality = false): SkyBundle {
   sun.shadow.radius = 2;
   scene.add(sun); scene.add(sun.target);
 
-  // 阴影跟随：用相机视线与地面交点估算注视中心，按纹素网格吸附防抖动。
-  // 挂在 sky.onBeforeRender 上自驱动，无需 Game/CameraRig 接线。
+  // 阴影调度（前沿优化）：① 范围随相机高度自适应——低视角只需近场高清阴影，
+  // 同一张 4096 图覆盖 120m 半径时纹素密度比覆盖 205m 高 1.7 倍且投射者大减；
+  // 高空部署视角放宽到 280m 保全图阴影。② 更新节流——shadowMap.autoUpdate=false，
+  // 按 perfTuning.shadowHz 置 needsUpdate（顶档 60Hz=每帧，观感不变；降级档 30/20/15Hz，
+  // 单位影子以该频率刷新，省下整遍阴影 pass 的 draw call）。焦点大跳时立即刷新防穿帮。
   const _fwd = new THREE.Vector3();
   const _focus = new THREE.Vector3(0, 0, 0);
-  const texel = (s * 2) / (lowQuality ? 2048 : 4096);
+  let shadowExtent = s;
+  let lastShadowAt = 0;
+  let shadowPrimed = false;
   const prevSkyHook = sky.onBeforeRender;
   sky.onBeforeRender = (renderer, sceneArg, camera) => {
     prevSkyHook?.call(sky, renderer, sceneArg, camera, sky.geometry, skyMat, null as any);
+    const gl = renderer as THREE.WebGLRenderer;
+    if (gl.shadowMap.autoUpdate) { gl.shadowMap.autoUpdate = false; gl.shadowMap.needsUpdate = true; }
     camera.getWorldDirection(_fwd);
+    let focusJumped = false;
     if (_fwd.y < -0.05) {
       const t = Math.min(620, -camera.position.y / _fwd.y);
       _focus.copy(camera.position).addScaledVector(_fwd, t);
       _focus.x = THREE.MathUtils.clamp(_focus.x, -320, 320);
       _focus.z = THREE.MathUtils.clamp(_focus.z, -320, 320);
       _focus.y = 0;
+      const texel = (shadowExtent * 2) / Math.max(512, sun.shadow.mapSize.x);
       _focus.x = Math.round(_focus.x / (texel * 4)) * texel * 4;
       _focus.z = Math.round(_focus.z / (texel * 4)) * texel * 4;
       if (sun.target.position.distanceToSquared(_focus) > 1) {
+        focusJumped = sun.target.position.distanceToSquared(_focus) > 60 * 60;
         sun.target.position.copy(_focus);
         sun.position.copy(_focus).addScaledVector(SUN_DIR, 420);
         sun.target.updateMatrixWorld();
       }
+    }
+    // 范围自适应（滞回 ±15% 防抖动切换）
+    const camH = camera.position.y;
+    const wantExtent = camH < 55 ? 125 : camH < 130 ? 175 : camH < 260 ? 225 : 285;
+    if (Math.abs(wantExtent - shadowExtent) > shadowExtent * 0.15) {
+      shadowExtent = wantExtent;
+      const c = sun.shadow.camera;
+      c.left = -shadowExtent; c.right = shadowExtent;
+      c.top = shadowExtent; c.bottom = -shadowExtent;
+      c.updateProjectionMatrix();
+      focusJumped = true;
+    }
+    const now = performance.now();
+    const interval = 1000 / Math.max(5, perfTuning.shadowHz);
+    if (!shadowPrimed || focusJumped || now - lastShadowAt >= interval) {
+      gl.shadowMap.needsUpdate = true;
+      lastShadowAt = now;
+      shadowPrimed = true;
+      perfTuning.stats.shadowUpdates++;
     }
   };
 

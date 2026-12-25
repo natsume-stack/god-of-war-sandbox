@@ -5,6 +5,7 @@ import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import { pbrMaterial } from './Textures';
 import { makeRng } from './noise';
+import { perfTuning } from '../core/Quality';
 
 export interface TrenchLine {
   team: 'blue' | 'red';
@@ -108,6 +109,7 @@ export function trenchMudAt(x: number, z: number): number {
 
 // ===== 视觉几何：沙袋胸墙 / 铁丝网 / 木板 =====
 export function buildTrenchVisuals(group: THREE.Group, heightAt: (x:number,z:number)=>number, seed: number) {
+  const _childStart = group.children.length;
   const rng = makeRng(seed + 4400);
 
   // --- 沙袋胸墙与背墙 ---
@@ -395,5 +397,29 @@ export function buildTrenchVisuals(group: THREE.Group, heightAt: (x:number,z:num
     sumpMesh.count = sumps.length;
     sumpMesh.instanceMatrix.needsUpdate = true;
     group.add(sumpMesh);
+  }
+  // 距离 LOD：战壕小件集（弹药箱/潜望镜/集水坑等局部集）远距剔除；
+  // 沙袋墙/铁丝网等跨图长带保留（1 draw call，剔除会跳变）。
+  const lodSets: { inst: THREE.InstancedMesh; cx: number; cz: number; r: number }[] = [];
+  for (let i = _childStart; i < group.children.length; i++) {
+    group.children[i].traverse((o) => {
+      const inst = o as THREE.InstancedMesh;
+      if (!inst.isInstancedMesh) return;
+      inst.instanceMatrix.setUsage(THREE.StaticDrawUsage);
+      inst.computeBoundingSphere();
+      const bs = inst.boundingSphere;
+      if (bs && bs.radius < 100 && inst.count > 0) {
+        lodSets.push({ inst, cx: bs.center.x, cz: bs.center.z, r: bs.radius });
+      }
+    });
+  }
+  if (lodSets.length) {
+    perfTuning.lodCallbacks.push((cam) => {
+      for (const s of lodSets) {
+        const limit = Math.min(400, perfTuning.cullDistance) + s.r;
+        const d = Math.hypot(cam.x - s.cx, cam.z - s.cz);
+        s.inst.visible = s.inst.visible ? d < limit + 24 : d < limit;
+      }
+    });
   }
 }

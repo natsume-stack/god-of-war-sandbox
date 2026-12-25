@@ -6,6 +6,7 @@
 // Composer 渲染目标 HalfFloat + MSAA samples（high 4 / medium 2）。
 // 全部动态加载，不进首屏包。
 import * as THREE from 'three';
+import { perfTuning } from '../core/Quality';
 
 type ComposerBundle = {
   composer: import('three/examples/jsm/postprocessing/EffectComposer.js').EffectComposer;
@@ -69,6 +70,7 @@ export class PostFX {
   // 默认拉满 high（含移动端）；帧率扛不住由 QualityGovernor 阶梯降级，不再预先阉割
   quality: 'low' | 'medium' | 'high' = 'high';
   gtaoEnabled = true; // 与 quality 同步：high 时 GTAO 开启
+  private gtaoScaleApplied = 0; // 当前 GTAO 实际分辨率缩放（与 perfTuning 对账）
 
   constructor(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.PerspectiveCamera, w: number, h: number) {
     this.renderer = renderer;
@@ -105,6 +107,24 @@ export class PostFX {
     }
   }
 
+  /** GTAO 半分辨率：AO 是低频接触信号，半分辨率渲染 + Poisson 去噪后上采样，
+   *  观感与全分辨率几乎一致，填充成本降 ~75%（含法线/深度 GBuffer 重渲）。
+   *  composer.setSize 会把所有 pass 拉回全尺寸，故每次尺寸/质量变更后都要重申。 */
+  private applyGtaoScale() {
+    if (!this.bundle) return;
+    const scale = perfTuning.gtaoScale;
+    const pr = this.renderer.getPixelRatio();
+    const w = Math.max(64, Math.round(this.width * pr * scale));
+    const h = Math.max(64, Math.round(this.height * pr * scale));
+    this.bundle.gtao.setSize(w, h);
+    this.gtaoScaleApplied = scale;
+  }
+  /** 父级可显式设置（QualityGovernor 已通过 perfTuning 自动驱动，此为手动覆盖口） */
+  setGtaoScale(scale: number) {
+    perfTuning.gtaoScale = THREE.MathUtils.clamp(scale, 0.25, 1);
+    this.applyGtaoScale();
+  }
+
   private applyQualityParams() {
     if (!this.bundle) return;
     const high = this.quality === 'high';
@@ -117,6 +137,7 @@ export class PostFX {
     this.bundle.bloom.threshold = high ? 0.92 : 0.95; // 只给火光
     this.bundle.grade.uniforms.uVignette.value = high ? 0.16 : 0.12;
     this.bundle.grade.uniforms.uGrain.value = high ? 0.008 : 0.005;
+    this.applyGtaoScale();
   }
 
   private async ensureComposer() {
@@ -190,15 +211,22 @@ export class PostFX {
       this.bundle.composer.setSize(w, h);
       this.bundle.bloom.setSize(w, h);
       this.bundle.grade.uniforms.uAspect.value = w / Math.max(1, h);
+      this.applyGtaoScale(); // composer.setSize 已把 GTAO 拉回全尺寸，重申半分辨率
     }
   }
 
   render(dt: number) {
+    // GTAO 分辨率档变化（QualityGovernor 降级）时同步，平时零开销对账
+    if (this.bundle && this.gtaoScaleApplied !== perfTuning.gtaoScale) this.applyGtaoScale();
     if (this.enabled && this.quality !== 'low' && this.bundle) {
       this.bundle.grade.uniforms.uTime.value = performance.now() * 0.001;
       this.bundle.composer.render(dt);
     }
     else this.renderer.render(this.scene, this.camera);
+    // perf 计数：renderer.info 是上一帧全链（含阴影/GTAO GBuffer）的真实 draw call/三角面
+    const info = this.renderer.info.render;
+    perfTuning.stats.drawCalls = info.calls;
+    perfTuning.stats.triangles = info.triangles;
   }
 
   /** 全场景纹理各向异性拉满（上限 16）：掠射角下地形/道路/屋顶纹理保持锐利。

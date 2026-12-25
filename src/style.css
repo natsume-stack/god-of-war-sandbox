@@ -919,3 +919,161 @@ input[type=range]{touch-action:pan-y}
   .rank-badge{width:40px;height:40px;font-size:26px}
   .set-toggle{min-height:44px}
 }
+
+/* ============================================================
+   原创设计系统「野战指挥所 · 等高线地形图 · 军用模板字」
+   深墨绿/炭黑 + 骨白 + 信号橙 #ff7a1a + 军用黄；切角/细线网格/图幅编号
+   ============================================================ */
+:root{
+  --bg:#0a0d0a; --panel:rgba(13,17,13,.94); --panel-2:rgba(19,24,18,.96);
+  --line:rgba(196,204,178,.20); --line-hot:rgba(255,122,26,.65);
+  --txt:#ece7d8; --dim:#9aa08d; --accent:#ff7a1a; --accent-2:#d8b45a;
+  --gold:#e8c832; --danger:#e2483a;
+  --cut:polygon(0 0,calc(100% - 14px) 0,100% 14px,100% 100%,14px 100%,0 calc(100% - 14px));
+  --cut-sm:polygon(0 0,calc(100% - 8px) 0,100% 8px,100% 100%,8px 100%,0 calc(100% - 8px));
+  --contour:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='360' height='360' viewBox='0 0 360 360'%3E%3Cg fill='none' stroke='%23c4ccb2' stroke-opacity='.13'%3E%3Cpath d='M-20 90 C70 40 150 120 240 80 S360 60 390 90'/%3E%3Cpath d='M-20 130 C80 80 160 160 250 118 S360 100 390 130'/%3E%3Cpath d='M-20 175 C90 125 170 205 260 160 S360 145 390 175'/%3E%3Cpath d='M-20 225 C100 175 180 255 270 208 S360 195 390 225'/%3E%3Cpath d='M-20 280 C110 230 190 310 280 262 S360 250 390 280'/%3E%3Ccircle cx='285' cy='70' r='26'/%3E%3Ccircle cx='285' cy='70' r='46'/%3E%3Ccircle cx='285' cy='70' r='68'/%3E%3Ccircle cx='60' cy='320' r='22'/%3E%3Ccircle cx='60' cy='320' r='42'/%3E%3C/g%3E%3C/svg%3E");
+}
+::selection{background:#ff7a1a;color:#14100a}
+*{scrollbar-width:thin;scrollbar-color:#4a5240 transparent}
+::-webkit-scrollbar{width:6px;height:6px}
+::-webkit-scrollbar-track{background:rgba(0,0,0,.35)}
+::-webkit-scrollbar-thumb{background:#4a5240;border:1px solid #141810}
+::-webkit-scrollbar-thumb:hover{background:#ff7a1a}
+
+/* 面板：去玻璃拟态 → 墨绿图板 + 切角 + 细线网格 */
+.panel{background:var(--contour),linear-gradient(165deg,var(--panel-2),var(--panel));
+  border:1px solid var(--line);backdrop-filter:none;box-shadow:0 10px 28px rgba(0,0,0,.55);
+  clip-path:var(--cut)}
+.corner::before,.corner::after{border-color:var(--accent);opacity:.9}
+.btn{clip-path:var(--cut-sm);background:rgba(236,231,216,.05);border:1px solid var(--line);
+  letter-spacing:.14em}
+.btn:hover{background:rgba(255,122,26,.16);border-color:var(--accent);color:#fff}
+.btn.primary{background:var(--accent);color:#181008;border-color:#ffb27a}
+.btn.primary:hover{filter:brightness(1.1)}
+.icon-btn,.speed-btn,.tool-btn,.order-btn,.doc-btn,.skill-btn,.tech-btn,.dq-chip,
+.quality-btn,.set-toggle,.cat-tab,.mode-btn,.reinforce-card,.ach-card{clip-path:var(--cut-sm)}
+.icon-btn:hover,.tool-btn.active,.order-btn:hover,.doc-btn.active,.dq-chip.active,
+.quality-btn.active,.set-toggle.active,.speed-btn.active,.cat-tab.active{
+  background:var(--accent);color:#181008;border-color:#ffb27a}
+.doc-btn.active,.order-btn:hover{color:#181008}
+.skill-btn.aiming{border-color:var(--accent);background:rgba(255,122,26,.22)}
+kbd{border-radius:0!important}
+
+/* 主菜单：地形图图幅 */
+#menu{background:var(--contour),radial-gradient(ellipse at 62% 26%,rgba(38,48,34,.55),rgba(5,7,5,.94) 74%)}
+#menu::before{content:'WAR-01 · EAST EUROPEAN PLAIN · SHEET 01 / 01';position:absolute;top:16px;left:20px;
+  font-family:var(--font-d);font-size:11px;letter-spacing:.34em;color:rgba(236,231,216,.5)}
+#menu::after{opacity:.35}
+.sheet-meta{display:flex;gap:18px;flex-wrap:wrap;font-family:var(--font-d);font-size:11px;
+  letter-spacing:.26em;color:var(--gold);border-bottom:1px solid var(--line);padding-bottom:8px;margin-bottom:14px}
+.brand h1{background:none;-webkit-background-clip:initial;background-clip:initial;color:var(--txt);
+  letter-spacing:.01em;text-shadow:4px 4px 0 rgba(255,122,26,.35)}
+.brand .sub{color:var(--accent)}
+.brand .sub::after{content:' · 野战指挥所';color:var(--dim)}
+.brand .desc{border-left:3px solid var(--accent)}
+.mode-card h3{color:var(--gold)}
+.mode-btn{background:rgba(0,0,0,.28)}
+.mode-btn:hover,.mode-btn.active{border-color:var(--accent);background:rgba(255,122,26,.12)}
+.mode-btn .tag{color:var(--accent);border-color:var(--accent)}
+.meta-strip{background:rgba(0,0,0,.3);clip-path:var(--cut-sm)}
+.ach-card.unlocked{border-color:var(--gold);background:rgba(232,200,50,.07)}
+
+/* HUD 顶栏：坐标刻度带 */
+#topbar{background:linear-gradient(180deg,rgba(8,10,8,.96),rgba(8,10,8,.72) 78%,transparent);
+  border-bottom:1px solid var(--line)}
+#topbar::after{content:'';position:absolute;left:0;right:0;bottom:-1px;height:5px;pointer-events:none;
+  background:repeating-linear-gradient(90deg,rgba(236,231,216,.35) 0 1px,transparent 1px 64px)}
+.brand-mini{color:var(--txt)}
+.brand-mark{background:var(--accent);color:#181008;padding:1px 6px;font-size:12px;letter-spacing:.12em}
+.stat .l{color:var(--dim)} .credit-num{color:var(--gold)}
+.vs-badge{clip-path:var(--cut-sm);background:rgba(0,0,0,.4)}
+.vs-badge b{color:var(--accent)}
+.pnl-title{color:var(--dim);border-bottom:1px dashed var(--line);padding-bottom:5px}
+.pnl-title b,.cmd-sec-t{color:var(--gold)}
+.bar{border-color:var(--line);background:rgba(0,0,0,.45)}
+.bar>i{background:repeating-linear-gradient(90deg,#c8cf9a 0 8px,#a8b478 8px 10px)}
+.bar.red>i{background:repeating-linear-gradient(90deg,#e2483a 0 8px,#b53327 8px 10px)}
+.obj-list li::before{color:var(--accent)}
+.siege-status.breached{background:rgba(255,122,26,.16);border-color:var(--accent);color:#ffb27a}
+
+/* 部署卡：军用识别卡 */
+.cat-tabs{background:rgba(8,10,8,.92);clip-path:var(--cut-sm)}
+.card{clip-path:var(--cut-sm);background:var(--contour),linear-gradient(170deg,#1b211a,#0d110d)}
+.card:hover{border-color:var(--line-hot)}
+.card.active{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
+.card .ico{background:radial-gradient(circle at 50% 42%,rgba(236,231,216,.10),transparent 72%),
+  repeating-linear-gradient(0deg,transparent 0 9px,rgba(196,204,178,.07) 9px 10px)}
+.card .code{color:var(--gold);background:rgba(0,0,0,.55);padding:1px 4px}
+.card .cost{color:var(--gold)}
+.card .cost::after{content:'';display:block;height:3px;margin:2px 10px 0;
+  background:repeating-linear-gradient(90deg,var(--gold) 0 5px,transparent 5px 8px);opacity:.55}
+.card .tip{background:var(--accent);color:#181008}
+.role-chip{border:1px solid var(--line);color:var(--dim);background:rgba(0,0,0,.35)}
+.card-info{background:var(--contour),rgba(10,13,10,.97);clip-path:var(--cut)}
+.ci-code,.ci-extra{color:var(--accent)} .ci-bar .b i{background:var(--accent)}
+
+/* 小地图：图幅框 + 指北 + 比例尺 */
+#minimap-wrap{clip-path:var(--cut)}
+#minimap{border:2px solid rgba(236,231,216,.4);outline:1px solid rgba(0,0,0,.7);background:#141a13}
+.map-north{position:absolute;top:5px;right:7px;font-family:var(--font-d);font-weight:800;font-size:12px;
+  color:var(--gold);text-shadow:0 1px 3px #000;pointer-events:none;z-index:3}
+.map-scale{position:absolute;left:7px;bottom:6px;font-family:var(--font-d);font-size:9px;letter-spacing:.08em;
+  color:rgba(236,231,216,.85);text-shadow:0 1px 3px #000;pointer-events:none;z-index:3}
+.map-scale i{display:block;width:52px;height:4px;margin-bottom:2px;
+  background:linear-gradient(90deg,#ece7d8 0 50%,#141810 50% 100%);border:1px solid rgba(236,231,216,.7)}
+.map-legend .lg{border-radius:0}
+
+/* 指挥面板/技能/抽屉 */
+#cmdpanel,#skillbar,#orderbar{background:var(--contour),linear-gradient(165deg,var(--panel-2),var(--panel));
+  clip-path:var(--cut)}
+.skill-btn .sk-code{color:var(--gold)} .skill-btn .sk-cost{color:var(--gold)}
+.focus-btn{clip-path:var(--cut-sm);border-color:var(--accent);color:#ffb27a;
+  background:linear-gradient(135deg,rgba(255,122,26,.28),rgba(24,16,10,.9))}
+.alloc-row input[type=range],.set-row input[type=range]{accent-color:var(--accent)}
+.cap-item .cid{border-radius:0}
+#cmd-fab,#card-toggle{background:var(--accent);color:#181008;font-weight:900;letter-spacing:.14em;
+  clip-path:var(--cut-sm);border:1px solid #ffb27a}
+.drawer-head{font-family:var(--font-d);letter-spacing:.3em;color:var(--gold)}
+/* 相机模式按钮（并行任务预留兼容） */
+.cam-mode-btn,.camera-btn,[data-cam-mode],[data-camera]{clip-path:var(--cut-sm);
+  border:1px solid var(--line);background:rgba(10,13,10,.9);color:var(--txt);
+  font-family:var(--font-d);letter-spacing:.12em;font-weight:700}
+.cam-mode-btn.active,.camera-btn.active,[data-cam-mode].active,[data-camera].active{
+  background:var(--accent);color:#181008;border-color:#ffb27a}
+
+/* toast：电报条 */
+.toast-item{clip-path:var(--cut-sm);background:#e8e2cf;color:#1c1f18;border:none;
+  border-left:6px solid var(--accent);font-weight:700;letter-spacing:.04em;
+  box-shadow:0 6px 20px rgba(0,0,0,.5)}
+.toast-item.warn{background:#f0dfae;color:#3a2c08;border-left-color:var(--gold)}
+.toast-item.bad{background:#f2c9c2;color:#4a130d;border-left-color:var(--danger)}
+.toast-item.good{background:#dde6c8;color:#24300f;border-left-color:#7d9c3a}
+.toast-item.achieve{background:#2a2410;color:#f2dfae;border-left-color:var(--gold)}
+.kf{background:rgba(10,13,10,.92);border-left:3px solid var(--accent);clip-path:var(--cut-sm)}
+
+/* 结算：战报文件 */
+#result{background:var(--contour),radial-gradient(ellipse at center,rgba(12,15,11,.86),rgba(4,5,4,.97))}
+.result-box{clip-path:var(--cut);text-align:left}
+.result-box::before{content:'战报 · AFTER ACTION REPORT · WAR-01';display:block;font-family:var(--font-d);
+  font-size:11px;letter-spacing:.32em;color:var(--gold);border-bottom:1px solid var(--line);
+  padding-bottom:10px;margin-bottom:18px}
+.result-box .verdict{text-align:center}
+.result-box .verdict.win{color:var(--gold);text-shadow:3px 3px 0 rgba(255,122,26,.4)}
+.result-box .vsub{text-align:center}
+.result-grid .s{clip-path:var(--cut-sm);background:rgba(0,0,0,.32)}
+.rank-badge{clip-path:var(--cut-sm)}
+.pause-box{clip-path:var(--cut)} .pause-box h2{color:var(--gold)}
+.net-box,.tut-box,.reinforce-box{clip-path:var(--cut)}
+.net-box h2,.reinforce-box h3,.tut-head{color:var(--gold)}
+.lb-table th{background:#12160f;color:var(--gold)}
+.lb-table tr.lb-top td{background:rgba(255,122,26,.10);color:var(--gold)}
+.tut-highlight{outline-color:var(--accent)!important;box-shadow:0 0 0 4px rgba(255,122,26,.28)!important}
+.box-select{border:1px solid var(--accent);background:rgba(255,122,26,.10)}
+
+/* 移动端：只换皮不改遮挡预算/触控尺寸 */
+@media(max-width:820px){
+  #menu::before{display:none}
+  .sheet-meta{gap:10px;font-size:10px}
+  .brand h1{text-shadow:3px 3px 0 rgba(255,122,26,.35)}
+  .toast-item{border-left-width:4px}
+}

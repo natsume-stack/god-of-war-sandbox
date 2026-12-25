@@ -13,9 +13,34 @@ export interface QualityState {
   shadows: boolean;
   shadowMapSize: number;
   particleScale: number;
+  /** 植被/散布实例密度系数（1=全量，降级时先砍远景小件再砍密度） */
+  vegDensity: number;
+  /** 小件距离剔除半径上限（米），低视角下远景整块剔除 */
+  cullDistance: number;
+  /** GTAO 渲染分辨率缩放（0.5=半分辨率，接触遮蔽观感几乎不变） */
+  gtaoScale: number;
+  /** 阴影图更新频率 Hz（60=每帧，降级时节流，单位影子以该频率刷新） */
+  shadowHz: number;
   fps: number;
   tier: number; // 降级阶梯档位，0 = 最高画质，越大越省
 }
+
+/** 全局性能调谐总线：QualityGovernor 每次 emit 写入，Terrain/Props/Trenches/PostFX
+ *  自驱动读取（onBeforeRender 节流 tick），无需 Game 逐项接线。
+ *  lodCallbacks：Props/Trenches 注册的距离剔除回调，由地形 mesh 的 tick 统一驱动。 */
+export const perfTuning = {
+  vegDensity: 1,
+  cullDistance: 520,
+  gtaoScale: 0.5, // 默认半分辨率 GTAO：接触 AO 是低频信号，半分辨率+去噪观感不变，省 ~75% AO 填充
+  shadowHz: 60,
+  lodCallbacks: [] as ((camPos: { x: number; y: number; z: number }) => void)[],
+  stats: {
+    drawCalls: 0, triangles: 0,          // renderer.info 实测（PostFX 每帧写入）
+    lodChunks: 0, lodVisibleChunks: 0,   // LOD 注册分块 / 当前可见
+    lodInstances: 0, lodVisibleInstances: 0,
+    shadowUpdates: 0,                    // 累计阴影图实际重渲次数
+  },
+};
 
 interface Rung {
   postfx: PostFxTier;
@@ -23,6 +48,10 @@ interface Rung {
   shadowMapSize: number;
   particleScale: number;
   pixelRatio: number;
+  vegDensity: number;
+  cullDistance: number;
+  gtaoScale: number;
+  shadowHz: number;
 }
 
 interface Profile {
@@ -91,6 +120,10 @@ export class QualityGovernor {
       shadows: r.shadows,
       shadowMapSize: r.shadowMapSize,
       particleScale: r.particleScale,
+      vegDensity: r.vegDensity,
+      cullDistance: r.cullDistance,
+      gtaoScale: r.gtaoScale,
+      shadowHz: r.shadowHz,
       fps: Math.round(1000 / Math.max(1, this.emaMs)),
       tier: this.tier,
     };
@@ -190,31 +223,41 @@ export class QualityGovernor {
     const { dprCap, dprFloor } = this.profile;
     const top = Math.round(dprCap * 100) / 100;
     // 统一阶梯（桌面/移动同档）：GTAO 与 4096 阴影保留到第 3 档才让步
+    // 细阶梯（前沿优化）：先收远景剔除半径 → GTAO 分辨率 → 植被密度 → 阴影更新频率，
+    // 这些在低视角下几乎无感；DPR（清晰度）依然最后才让步。
+    const base = { vegDensity: 1, cullDistance: 520, gtaoScale: 0.5, shadowHz: 60 };
     const head: Rung[] = [
-      { postfx: 'high', shadows: true, shadowMapSize: 4096, particleScale: 1.3, pixelRatio: top },
-      { postfx: 'high', shadows: true, shadowMapSize: 4096, particleScale: 1.1, pixelRatio: top },
-      { postfx: 'high', shadows: true, shadowMapSize: 2048, particleScale: 1.0, pixelRatio: top },
-      { postfx: 'medium', shadows: true, shadowMapSize: 2048, particleScale: 1.0, pixelRatio: top },
-      { postfx: 'medium', shadows: true, shadowMapSize: 1024, particleScale: 0.85, pixelRatio: top },
-      { postfx: 'low', shadows: true, shadowMapSize: 1024, particleScale: 0.7, pixelRatio: top },
-      { postfx: 'low', shadows: true, shadowMapSize: 512, particleScale: 0.55, pixelRatio: top },
+      { postfx: 'high', shadows: true, shadowMapSize: 4096, particleScale: 1.3, pixelRatio: top, ...base },
+      { postfx: 'high', shadows: true, shadowMapSize: 4096, particleScale: 1.15, pixelRatio: top, ...base, cullDistance: 400 },
+      { postfx: 'high', shadows: true, shadowMapSize: 4096, particleScale: 1.0, pixelRatio: top, ...base, cullDistance: 320, gtaoScale: 0.4 },
+      { postfx: 'high', shadows: true, shadowMapSize: 2048, particleScale: 1.0, pixelRatio: top, ...base, cullDistance: 280, gtaoScale: 0.35, vegDensity: 0.8, shadowHz: 30 },
+      { postfx: 'medium', shadows: true, shadowMapSize: 2048, particleScale: 0.9, pixelRatio: top, ...base, cullDistance: 240, vegDensity: 0.65, shadowHz: 30 },
+      { postfx: 'medium', shadows: true, shadowMapSize: 1024, particleScale: 0.8, pixelRatio: top, ...base, cullDistance: 200, vegDensity: 0.5, shadowHz: 20 },
+      { postfx: 'low', shadows: true, shadowMapSize: 1024, particleScale: 0.65, pixelRatio: top, ...base, cullDistance: 170, vegDensity: 0.4, shadowHz: 15 },
+      { postfx: 'low', shadows: true, shadowMapSize: 512, particleScale: 0.5, pixelRatio: top, ...base, cullDistance: 150, vegDensity: 0.35, shadowHz: 12 },
     ];
     const rungs = [...head];
     // DPR 小步下降到模式下限
     let dpr = top;
     while (dpr - DPR_STEP >= dprFloor - 1e-6) {
       dpr = Math.round((dpr - DPR_STEP) * 100) / 100;
-      rungs.push({ postfx: 'low', shadows: true, shadowMapSize: 512, particleScale: 0.45, pixelRatio: Math.max(dpr, dprFloor) });
+      rungs.push({ postfx: 'low', shadows: true, shadowMapSize: 512, particleScale: 0.45, pixelRatio: Math.max(dpr, dprFloor), vegDensity: 0.35, cullDistance: 150, gtaoScale: 0.35, shadowHz: 12 });
     }
     if (rungs[rungs.length - 1].pixelRatio > dprFloor + 1e-6) {
-      rungs.push({ postfx: 'low', shadows: true, shadowMapSize: 512, particleScale: 0.45, pixelRatio: dprFloor });
+      rungs.push({ postfx: 'low', shadows: true, shadowMapSize: 512, particleScale: 0.45, pixelRatio: dprFloor, vegDensity: 0.35, cullDistance: 150, gtaoScale: 0.35, shadowHz: 12 });
     }
     // 末档：关阴影保命（只在持续严重掉帧时才走到）
-    rungs.push({ postfx: 'low', shadows: false, shadowMapSize: 512, particleScale: 0.35, pixelRatio: dprFloor });
+    rungs.push({ postfx: 'low', shadows: false, shadowMapSize: 512, particleScale: 0.35, pixelRatio: dprFloor, vegDensity: 0.3, cullDistance: 130, gtaoScale: 0.35, shadowHz: 10 });
     this.ladder = rungs;
   }
 
   private emit(): void {
-    this.onChange(this.state);
+    const s = this.state;
+    // 写入全局调谐总线：场景 LOD/GTAO/阴影节流自驱动生效，Game 无需逐项接线
+    perfTuning.vegDensity = s.vegDensity;
+    perfTuning.cullDistance = s.cullDistance;
+    perfTuning.gtaoScale = s.gtaoScale;
+    perfTuning.shadowHz = s.shadowHz;
+    this.onChange(s);
   }
 }

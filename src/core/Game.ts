@@ -163,6 +163,8 @@ export class Game {
   private fpsEma = 60;
   private aimingSkill: SkillId | null = null;
   private aimingCommander: string | null = null;
+  private followUnit: Unit | null = null;
+  private battleEvents: { x: number; z: number; at: number; kill: boolean }[] = [];
   private skillCdUntil: Record<SkillId, number> = { artillery: 0, smoke: 0, airstrike: 0 };
   private pendingStrikes: PendingStrike[] = [];
   private smokeZones: SmokeZone[] = [];
@@ -229,11 +231,15 @@ export class Game {
     container.appendChild(this.renderer.domElement);
 
     this.scene = new THREE.Scene();
-    this.camera = new THREE.PerspectiveCamera(52, container.clientWidth / container.clientHeight, 0.5, 2000);
+    this.camera = new THREE.PerspectiveCamera(58, container.clientWidth / container.clientHeight, 0.5, 2000);
     this.terrain = createTerrain(this.scene, cfg.seed);
     const sky = createSky(this.scene, this.isMobile);
     this.sunLight = sky.sun;
     this.rig = new CameraRig(this.camera, this.renderer.domElement, this.terrain.heightAt, FIELD_SIZE / 2);
+    this.renderer.domElement.addEventListener('dblclick', () => {
+      const u = this.pickUnit();
+      if (u && u.team === 'blue' && u.def.id !== 'hq') this.followUnitBy(u);
+    });
     this.postfx = new PostFX(this.renderer, this.scene, this.camera, container.clientWidth, container.clientHeight);
     // Blender 高精 GLB 预加载（不阻塞开局，加载完新部署单位自动用高精模型）
     preloadModels(20000).then(() => { if (!this.disposed) this.postfx.refreshAnisotropy?.(); });
@@ -316,6 +322,8 @@ export class Game {
         this.audio.play(kind, dist);
         // 近处重火器与爆炸触发镜头震动
         if (kind === 'explosion' || kind === 'artillery' || kind === 'cannon') {
+          this.battleEvents.push({ x: pos.x, z: pos.z, at: this.elapsed, kill: false });
+          if (this.battleEvents.length > 60) this.battleEvents.shift();
           const att = Math.max(0, 1 - dist / 420);
           if (att > 0.05 && this.settings.shake) this.rig.shake(att * power * (kind === 'explosion' ? 1.5 : 0.7));
         }
@@ -591,6 +599,14 @@ export class Game {
     }
     // 相机与 UI 用真实时间：暂停/2 倍速时视角与冷却显示都正常
     this.rig.update(realDt);
+    this.effects.setCameraPosition?.(this.camera.position);
+    const _w = this.tactical.weatherState?.();
+    if (_w) this.effects.setWeather?.(_w.kind, _w.intensity, _w.windX, _w.windZ);
+    const _shake = this.effects.consumeShake?.() ?? 0;
+    if (_shake > 0.001 && this.settings.shake) {
+      this.camera.position.y += (Math.random() - 0.5) * _shake;
+      this.camera.position.x += (Math.random() - 0.5) * _shake * 0.6;
+    }
     this.updateDeployPreview();
     this.updateSkillPreview();
     this.camera.getWorldQuaternion(this.camQuat);
@@ -615,11 +631,73 @@ export class Game {
     this.ui.syncDeployQty?.();
     this.refreshDeployZones();
     this.refreshTouchPan();
+    this.refreshCameraMode();
   }
 
   /** 瞄准/部署/框选时单指拖动用于瞄准或拉框，不平移地图（双指仍可平移缩放） */
   private refreshTouchPan() {
     this.rig.setTouchPanEnabled(!this.boxSelectMode && !this.selectedCard && !this.aimingSkill && !this.aimingCommander && !this.command.placingFocus);
+    this.refreshCameraMode();
+  }
+  /** 部署/瞄准状态驱动部署视角升降 */
+  private refreshCameraMode() {
+    this.rig.setDeployView(!!this.selectedCard || !!this.aimingSkill || !!this.aimingCommander || this.command.placingFocus);
+  }
+  toggleCameraMode() {
+    const m = this.rig.toggleCommand();
+    this.ui.toast(m === 'command' ? '指挥视角（上限 160m，V 回沉浸）' : '沉浸视角（低空身临其境）', 'good');
+    this.ui.syncCameraButtons?.();
+  }
+  toggleFollow() {
+    if (this.rig.mode === 'follow') { this.followUnit = null; this.rig.stopSpecial(); this.ui.toast('退出单位追踪', 'good'); }
+    else {
+      const u = this.selectedUnits.find(x => x.alive()) || this.units.find(x => x.team === 'blue' && x.alive() && x.def.id !== 'hq');
+      if (!u) { this.ui.toast('暂无可追踪单位', 'warn'); return; }
+      this.followUnitBy(u);
+    }
+    this.ui.syncCameraButtons?.();
+  }
+  followUnitBy(u: Unit) {
+    this.followUnit = u;
+    this.selectUnits([u]);
+    this.rig.onFollowLost = () => { this.followUnit = null; this.ui.toast('追踪目标已阵亡，回到沉浸视角（Tab 换一个）', 'warn'); this.ui.syncCameraButtons?.(); };
+    this.rig.startFollow(() => {
+      if (!u.alive()) return null;
+      const cat = u.def.category;
+      return {
+        x: u.position.x, y: u.position.y, z: u.position.z,
+        heading: u.group.rotation.y,
+        camHeight: u.def.air ? 7 : cat === 'infantry' ? 3 : cat === 'structure' ? 9 : 6,
+        dist: u.def.air ? 34 : cat === 'infantry' ? 13 : cat === 'structure' ? 30 : 21,
+        air: !!u.def.air,
+      };
+    });
+    this.ui.toast(`追踪 ${u.def.name}（C/Esc 退出 · Tab 切换 · Alt+拖环绕）`, 'good');
+    this.ui.syncCameraButtons?.();
+  }
+  followNext() {
+    const list = this.units.filter(x => x.team === 'blue' && x.alive() && x.def.id !== 'hq');
+    if (!list.length) { this.ui.toast('暂无可追踪单位', 'warn'); return; }
+    const i = this.followUnit ? list.indexOf(this.followUnit) : -1;
+    this.followUnitBy(list[(i + 1) % list.length]);
+  }
+  gotoBattle() {
+    if (this.rig.mode === 'battle') { this.rig.stopSpecial(); this.ui.toast('退出交战观战', 'good'); this.ui.syncCameraButtons?.(); return; }
+    const now = this.elapsed;
+    const recent = this.battleEvents.filter(e => now - e.at < 25);
+    const engaged = this.units.filter(u => u.alive() && u.target && u.def.id !== 'hq');
+    if (!recent.length && !engaged.length) { this.ui.toast('暂无交战热点，接触敌军后再按 B', 'warn'); return; }
+    // 热点中心：最近事件加权 + 交战单位质心，provider 实时跟随交战中心移动
+    this.rig.startBattle(() => {
+      const ev = this.battleEvents.filter(e => this.elapsed - e.at < 20);
+      const eng = this.units.filter(u => u.alive() && u.target && u.def.id !== 'hq');
+      let x = 0, z = 0, w = 0;
+      for (const e of ev) { const ew = e.kill ? 3 : 1; x += e.x * ew; z += e.z * ew; w += ew; }
+      for (const u of eng) { x += u.position.x * 0.6; z += u.position.z * 0.6; w += 0.6; }
+      return w > 0 ? { x: x / w, z: z / w } : null;
+    });
+    this.ui.toast('交战视角：低空观战热点（B/Esc 退出）', 'good');
+    this.ui.syncCameraButtons?.();
   }
   private clearPendingAim() {
     this.pendingAim = null;
@@ -974,6 +1052,7 @@ export class Game {
 
   /** Esc 逐级取消：技能瞄准 → 进攻区域标定 → 部署卡 → 选中编队 */
   cancelCurrent(): boolean {
+    if (this.rig.isSpecial) { this.followUnit = null; this.rig.stopSpecial(); this.ui.syncCameraButtons?.(); return true; }
     if (this.pendingAim) { this.clearPendingAim(); return true; }
     if (this.aimingSkill) { this.cancelSkill(); return true; }
     if (this.command.placingFocus) { this.command.clearFocus(); this.ui.setActiveDoctrine(this.command.doctrine); this.refreshTouchPan(); return true; }
@@ -1147,6 +1226,7 @@ export class Game {
     this.aimingSkill = id;
     this.clearPendingAim();
     this.refreshTouchPan();
+    this.refreshCameraMode();
     this.ui.toast(`${st.def.name}：点地图选落点，再点确认释放`, 'good');
     this.ui.syncTransport();
   }
@@ -1161,6 +1241,7 @@ export class Game {
       this.skillPreview = null;
     }
     this.ui?.syncTransport();
+    this.refreshCameraMode();
   }
 
   beginCommander(id: string) {
@@ -1173,11 +1254,12 @@ export class Game {
     this.selectCard(null); this.cancelSkill();
     this.aimingCommander = id;
     this.clearPendingAim(); this.refreshTouchPan();
+    this.refreshCameraMode();
     this.ui.toast(`${st.name}：点地图选落点`, 'good');
   }
   private fireCommander(id: string, x: number, z: number) {
     const r = this.command.useSkill(id as any, this.elapsed, this.credit.blue, x, z);
-    this.aimingCommander = null; this.clearPendingAim(); this.refreshTouchPan();
+    this.aimingCommander = null; this.clearPendingAim(); this.refreshTouchPan(); this.refreshCameraMode();
     if (!r.ok || !r.request) { this.ui.toast(r.reason || '无法释放', 'warn'); return; }
     if (!this.spend('blue', r.cost)) { this.ui.toast('指挥点不足', 'warn'); return; }
     this.tactical.applyCommanderSkill(r.request, this.units, this.elapsed);
@@ -1828,6 +1910,11 @@ export class Game {
   getUnitCount(team: Team): number { return this.units.filter(u => u.team === team && u.alive() && u.def.id !== 'hq').length; }
 
   private onUnitKilled(u: Unit, by: Unit | null = null) {
+    this.battleEvents.push({ x: u.position.x, z: u.position.z, at: this.elapsed, kill: true });
+    if (this.battleEvents.length > 60) this.battleEvents.shift();
+    if (this.rig.mode !== 'battle' && this.rig.mode !== 'follow') {
+      // 不抢镜头：仅提示可观战（节流由 toast 自身覆盖）
+    }
     if (u.team === 'red') {
       this.kills.blue++;
       this.battle.killsByCat[u.def.category] = (this.battle.killsByCat[u.def.category] || 0) + 1;

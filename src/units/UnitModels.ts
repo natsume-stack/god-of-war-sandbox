@@ -1141,6 +1141,112 @@ function buildStructure(def: UnitDef, team: Team, p: Parts): THREE.Group {
   return g;
 }
 
+
+// ===== 近景细节（低视角）：铆钉/焊缝/把手/编号贴花/泥浆渐变 =====
+const _decalCache = new Map<string, THREE.Material>();
+function numberDecal(team: Team): THREE.Mesh {
+  const num = 100 + Math.floor(Math.random() * 800);
+  const key = `${team}_${num % 10}`;
+  let mat = _decalCache.get(key);
+  if (!mat) {
+    const cv = document.createElement('canvas'); cv.width = 256; cv.height = 128;
+    const ctx = cv.getContext('2d')!;
+    ctx.clearRect(0, 0, 256, 128);
+    ctx.fillStyle = team === 'blue' ? 'rgba(235,242,245,0.92)' : 'rgba(245,238,225,0.92)';
+    ctx.font = 'bold 74px monospace'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(String(100 + (num % 10) * 37), 128, 52);
+    ctx.fillStyle = team === 'blue' ? 'rgba(70,140,220,0.95)' : 'rgba(215,70,55,0.95)';
+    ctx.fillRect(28, 96, 200, 14); // 阵营色条
+    const tex = new THREE.CanvasTexture(cv); tex.colorSpace = THREE.SRGBColorSpace;
+    mat = new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false,
+      polygonOffset: true, polygonOffsetFactor: -2 });
+    _decalCache.set(key, mat);
+  }
+  const m = new THREE.Mesh(cacheGeo('decalPlane', () => new THREE.PlaneGeometry(1, 0.5)), mat);
+  m.renderOrder = 2;
+  return m;
+}
+let _mudTex: THREE.Texture | null = null;
+function mudSkirt(w: number, h: number): THREE.Mesh {
+  if (!_mudTex) {
+    const cv = document.createElement('canvas'); cv.width = 128; cv.height = 64;
+    const ctx = cv.getContext('2d')!;
+    const grad = ctx.createLinearGradient(0, 64, 0, 0);
+    grad.addColorStop(0, 'rgba(74,60,40,0.88)');
+    grad.addColorStop(0.55, 'rgba(92,76,50,0.45)');
+    grad.addColorStop(1, 'rgba(92,76,50,0)');
+    ctx.fillStyle = grad; ctx.fillRect(0, 0, 128, 64);
+    // 泥点飞溅
+    for (let i = 0; i < 260; i++) {
+      const y = 64 - Math.pow(Math.random(), 2.2) * 58;
+      ctx.fillStyle = `rgba(70,56,36,${0.25 + Math.random() * 0.55})`;
+      ctx.beginPath(); ctx.arc(Math.random() * 128, y, 0.8 + Math.random() * 2.6, 0, 7); ctx.fill();
+    }
+    _mudTex = new THREE.CanvasTexture(cv); _mudTex.colorSpace = THREE.SRGBColorSpace;
+  }
+  const key = 'mudSkirtMat';
+  if (!MAT[key]) MAT[key] = new THREE.MeshBasicMaterial({ map: _mudTex, transparent: true,
+    depthWrite: false, polygonOffset: true, polygonOffsetFactor: -1 }) as unknown as THREE.MeshStandardMaterial;
+  const m = new THREE.Mesh(cacheGeo('decalPlane', () => new THREE.PlaneGeometry(1, 0.5)), MAT[key]);
+  m.scale.set(w, h * 2, 1); m.renderOrder = 2;
+  return m;
+}
+/** 给载具/工事加近景件：铆钉排、焊缝条、把手、灯具护罩、编号贴花、底部泥浆 */
+function addCloseDetail(group: THREE.Group, def: UnitDef, team: Team) {
+  if (def.category === 'aircraft' || def.category === 'infantry' || def.id === 'engineer') return;
+  const bb = new THREE.Box3();
+  group.updateMatrixWorld(true);
+  group.traverse((o) => {
+    const m = o as THREE.Mesh;
+    if (!m.isMesh || (m.material as THREE.Material)?.transparent) return; // 跳过接触阴影/贴花
+    bb.expandByObject(m);
+  });
+  // 转回 group 本地（group 可能带 scale/位移）
+  const inv = new THREE.Matrix4().copy(group.matrixWorld).invert();
+  bb.applyMatrix4(inv);
+  const size = bb.getSize(new THREE.Vector3());
+  if (!isFinite(size.x) || size.x < 1) return;
+  const dark = flat(0x3c403c, 0.6, 0.55);
+  const hw = size.x / 2, hd = size.z / 2;
+  const hullY = Math.min(size.y * 0.52, 1.55);
+  for (const s of [-1, 1]) {
+    // 铆钉排（侧面两排小圆头）
+    const rivets = Math.max(6, Math.round(size.z / 0.55));
+    for (let i = 0; i < rivets; i++) {
+      const z = -hd + 0.4 + i * (size.z - 0.8) / Math.max(1, rivets - 1);
+      group.add(sph(0.045, dark, s * (hw + 0.01), hullY + 0.32, z, 6, 5));
+      group.add(sph(0.04, dark, s * (hw + 0.01), hullY - 0.38, z, 6, 5));
+    }
+    // 焊缝条 + 把手
+    group.add(box(0.04, 0.07, size.z * 0.82, dark, s * (hw + 0.005), hullY + 0.05, 0));
+    for (const hz of [-hd * 0.55, hd * 0.55]) {
+      const handle = new THREE.Mesh(cacheGeo('handle', () => new THREE.TorusGeometry(0.16, 0.03, 6, 12, Math.PI)), dark);
+      handle.position.set(s * (hw + 0.06), hullY + 0.55, hz);
+      handle.rotation.y = Math.PI / 2; handle.castShadow = true;
+      group.add(handle);
+    }
+    // 编号贴花 + 泥浆裙
+    const decal = numberDecal(team);
+    decal.scale.set(1.5, 0.75, 1);
+    decal.position.set(s * (hw + 0.03), hullY + 0.42, hd * 0.18);
+    decal.rotation.y = s * Math.PI / 2;
+    group.add(decal);
+    const mud = mudSkirt(size.z * 0.94, 0.85);
+    mud.position.set(s * (hw + 0.02), 0.45, 0);
+    mud.rotation.y = s * Math.PI / 2;
+    group.add(mud);
+  }
+  // 车头灯护罩栅 + 尾部排气烟熏
+  for (const s of [-1, 1]) {
+    for (let i = 0; i < 3; i++)
+      group.add(box(0.3, 0.035, 0.04, dark, s * hw * 0.55, hullY + 0.28 + i * 0.13, hd + 0.03));
+  }
+  const soot = mudSkirt(1.6, 0.7);
+  soot.position.set(hw * 0.35, hullY + 0.25, -hd - 0.03);
+  soot.rotation.y = Math.PI; soot.rotation.z = Math.PI;
+  group.add(soot);
+}
+
 export interface BuiltModel { group: THREE.Group; parts: Parts; }
 
 // 把 root 下非动画网格按材质合并（保留 keep 集合及其子树不动）。
@@ -1238,7 +1344,9 @@ export function buildModel(def: UnitDef, team: Team): BuiltModel {
           : def.category === 'infantry' || def.id === 'engineer' ? [5.2, 4.4]
           : [7.2, 8.6];
         group.add(contactShadow(cw, cd, def.category === 'structure' ? 0.26 : 0.19));
+        group.add(contactShadow(cw * 0.62, cd * 0.62, 0.22)); // 近景核心接触阴影
       }
+      addCloseDetail(group, def, team);
       return { group, parts: p };
     }
   }
@@ -1273,6 +1381,7 @@ export function buildModel(def: UnitDef, team: Team): BuiltModel {
     p.muzzleDir = new THREE.Vector3(0, 0, 1);
   }
   if (p.turret) p.turretBasePos = p.turret.position.clone();
+  addCloseDetail(group, def, team);
   // 合并静态部件：动画节点（炮塔/炮管/旋翼/雷达/负重轮/车灯）保持独立
   const keep = new Set<THREE.Object3D>();
   if (p.turret) keep.add(p.turret);

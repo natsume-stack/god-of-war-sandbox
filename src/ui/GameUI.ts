@@ -95,7 +95,7 @@ export class GameUI {
     hud.innerHTML = `
       <div id="topbar">
         <div class="top-left">
-          <div class="brand-mini">◆ <span>战争沙盘</span> <span style="color:#6f7d6d;font-size:11px">/ GOD OF WAR</span></div>
+          <div class="brand-mini"><span class="brand-mark">WAR-01</span> <span>战争沙盘</span> <span style="color:#6f7d6d;font-size:11px">/ GOD OF WAR</span></div>
           <div class="vs-badge" id="mode-badge">模式</div><div class="vs-badge weather-chip" id="weather-chip" style="display:none"></div>
         </div>
         <div class="top-right">
@@ -145,7 +145,7 @@ export class GameUI {
       <div id="rightpanel">
         <div class="pnl corner panel" id="minimap-wrap">
           <div class="pnl-title"><span>战术地图</span><span class="map-tools"><b>◉ LIVE</b><button class="btn-mini" id="btn-map-size" title="放大/缩小小地图">⤢</button></span></div>
-          <div id="minimap"><canvas width="380" height="380"></canvas></div>
+          <div id="minimap"><canvas width="380" height="380"></canvas><span class="map-north">N ↑</span><span class="map-scale"><i></i>0 — 200m</span></div>
           <div class="map-legend"><span><i class="lg blue"></i>我军</span><span><i class="lg red"></i>敌军</span><span><i class="lg gold"></i>争夺</span><span><i class="lg gray"></i>烟幕</span><span>HQ 攻坚圈</span></div>
         </div>
         <div class="pnl corner panel">
@@ -155,8 +155,12 @@ export class GameUI {
             <button class="btn" data-cam="blue">蓝军</button>
             <button class="btn" data-cam="red">红军</button>
             <button class="btn" data-cam="tactical">战术</button>
+            <button class="btn" id="cam-mode">指挥 V</button>
+            <button class="btn" id="cam-follow">追踪 C</button>
+            <button class="btn" id="cam-battle">交战 B</button>
+            <button class="btn" id="cam-next">下一单位 Tab</button>
           </div>
-          <div class="hint" style="margin-top:8px">左键框选 · 右键移动/拖动平移 · Alt+左键旋转 · 滚轮缩放 · WASD 平移 · Q/E 旋转</div>
+          <div class="hint" style="margin-top:8px">沉浸低视角 · V 指挥 · C 追踪 · B 交战 · Tab 换单位 · 双击单位追踪 · 部署自动升高</div>
         </div>
       </div>
 
@@ -461,6 +465,10 @@ export class GameUI {
       });
     });
 
+    hud.querySelector('#cam-mode')?.addEventListener('click', () => this.game.toggleCameraMode());
+    hud.querySelector('#cam-follow')?.addEventListener('click', () => this.game.toggleFollow());
+    hud.querySelector('#cam-battle')?.addEventListener('click', () => this.game.gotoBattle());
+    hud.querySelector('#cam-next')?.addEventListener('click', () => this.game.followNext());
     this.buildCommandPanel();
     this.buildTabs();
     this.renderCards();
@@ -510,6 +518,7 @@ export class GameUI {
     el.innerHTML = `
       <div class="menu-wrap">
         <div class="brand">
+          <div class="sheet-meta"><span>图幅 WAR-01</span><span>N 39°54′ · E 116°23′</span><span>比例尺 1:25000</span></div>
           <h1>GOD OF WAR</h1>
           <div class="sub">战争沙盘 · 全景战场模拟器</div>
           <div class="desc">
@@ -1110,6 +1119,12 @@ export class GameUI {
     if (this.pauseEl) this.pauseEl.style.display = this.game.paused ? 'flex' : 'none';
   }
 
+  syncCameraButtons() {
+    const m = this.game.rig.mode;
+    this.hud.querySelector('#cam-mode')?.classList.toggle('active', m === 'command' || m === 'deploy');
+    this.hud.querySelector('#cam-follow')?.classList.toggle('active', m === 'follow');
+    this.hud.querySelector('#cam-battle')?.classList.toggle('active', m === 'battle');
+  }
   private onKey = (e: KeyboardEvent) => {
     const tag = (e.target as HTMLElement)?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
@@ -1127,8 +1142,11 @@ export class GameUI {
     if (k === 'g') { this.game.orderFocusFire(); return; }
     if (k === 'z') { this.game.beginSkill('artillery'); return; }
     if (k === 'x') { this.game.beginSkill('smoke'); return; }
-    if (k === 'c') { this.game.beginSkill('airstrike'); return; }
-    if (k === 'b') { this.game.setBoxSelectMode(!this.game.boxSelectMode); return; }
+    if (k === 'c') { this.game.toggleFollow(); return; }
+    if (k === 'n') { this.game.beginSkill('airstrike'); return; }
+    if (k === 'b') { this.game.gotoBattle(); return; }
+    if (k === 'v') { this.game.toggleCameraMode(); return; }
+    if (e.key === 'Tab') { e.preventDefault(); this.game.followNext(); return; }
   };
 
   private uiT = 1;
