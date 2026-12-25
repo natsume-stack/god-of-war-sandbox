@@ -21,7 +21,7 @@ export interface ExplosionOpts {
   caliber?: number;         // 口径系数，>1 弹坑更深更久
 }
 
-type PKind = 'glow' | 'fire' | 'smoke' | 'debris' | 'spark' | 'tracer' | 'ring' | 'decal' | 'scorch';
+type PKind = 'glow' | 'fire' | 'smoke' | 'debris' | 'spark' | 'tracer' | 'ring' | 'decal' | 'scorch' | 'shellBody' | 'shockCone';
 
 interface Particle {
   active: boolean;
@@ -46,6 +46,7 @@ interface Particle {
   floorY: number;           // 碎片/火花落地高度（-Infinity 不落地）
   arc: number;
   missile: boolean;
+  proj: number; // 弹丸伴随件：0 无 / 1 弹体 / 2 激波锥（与主 tracer 同步 from/to/life/arc）
   trailTick: number;
   onHit?: () => void;
 }
@@ -68,6 +69,7 @@ interface SpawnOpts {
   floorY?: number;
   arc?: number;
   missile?: boolean;
+  proj?: number;
   onHit?: () => void;
 }
 
@@ -258,7 +260,7 @@ class Pool {
 // 池上限：总实例约 2900，8 draw call；移动端密集交火也不会爆
 const CAPS: Record<PKind, number> = {
   glow: 220, fire: 340, smoke: 720, debris: 380,
-  spark: 560, tracer: 420, ring: 96, decal: 240, scorch: 160,
+  spark: 560, tracer: 420, ring: 96, decal: 240, scorch: 160, shellBody: 160, shockCone: 160,
 };
 const _q = new THREE.Quaternion();
 const _qRoll = new THREE.Quaternion();
@@ -268,6 +270,13 @@ const _dir = new THREE.Vector3();
 const _v = new THREE.Vector3();
 const _v2 = new THREE.Vector3();
 const rnd = (a: number, b: number) => a + Math.random() * (b - a);
+
+/** 屏幕空间热源（与 PostFX.HeatSourceScreen 结构兼容，父级直接传） */
+export interface HeatSourceScreen { x: number; y: number; radius: number; strength: number }
+interface HeatSource {
+  pos: THREE.Vector3; radius: number; strength: number;
+  life: number; maxLife: number; rise: number; kind: string;
+}
 
 export class Effects {
   private scene: THREE.Scene;
@@ -301,6 +310,68 @@ export class Effects {
   private addShakeAt(pos: THREE.Vector3, amount: number) {
     const d = this.camPos.distanceTo(pos);
     this.shake = Math.min(1, this.shake + amount * Math.exp(-d / 130));
+  }
+  // ===== 空气热浪注册表：世界热源 → 每帧投影屏幕 → PostFX 热畸变 Pass =====
+  private heatSources: HeatSource[] = [];
+  private heatScreen: HeatSourceScreen[] = [];
+  private groundHeatTick = 0;
+  /** 注册热源。radius=热柱半宽(米)，strength≈0~1.5，life 秒，rise=柱心上升高度(米)。
+   *  同 kind 近距离自动合并刷新（燃烧/尾气等持续源不堆叠）。父级也可直接调用
+   *  （如发动机尾气：effects.registerHeatSource(pos, 1.4, 0.14, 0.8, 2.2, 'exhaust')）。 */
+  registerHeatSource(pos: THREE.Vector3, radius: number, strength: number, life: number, rise = 3, kind = 'generic') {
+    if (strength <= 0.01) return;
+    if (kind === 'burning' || kind === 'exhaust' || kind === 'wreck') {
+      for (const h of this.heatSources) {
+        if (h.kind === kind && h.pos.distanceToSquared(pos) < 16) {
+          h.pos.copy(pos); h.life = Math.max(h.life, life);
+          h.maxLife = Math.max(h.maxLife, life);
+          h.strength = Math.max(h.strength, strength);
+          return;
+        }
+      }
+    }
+    if (this.heatSources.length >= 72) {
+      // 满了淘汰最弱的（按强度×剩余寿命）
+      let wi = 0, wv = Infinity;
+      for (let i = 0; i < this.heatSources.length; i++) {
+        const v = this.heatSources[i].strength * this.heatSources[i].life;
+        if (v < wv) { wv = v; wi = i; }
+      }
+      this.heatSources.splice(wi, 1);
+    }
+    this.heatSources.push({ pos: pos.clone(), radius, strength, life, maxLife: life, rise, kind });
+  }
+  /** 每帧投影：距离衰减（近大口径明显、远处不可见）、剔除屏外/过小，按影响排序截断。
+   *  父级接线：postfx.setHeatSources(effects.getHeatSources(camera)); */
+  getHeatSources(camera: THREE.PerspectiveCamera, max = 24): HeatSourceScreen[] {
+    this.heatScreen.length = 0;
+    if (!this.heatSources.length) return this.heatScreen;
+    camera.updateMatrixWorld();
+    const tanHalf = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
+    const scored: { s: HeatSourceScreen; score: number }[] = [];
+    for (const h of this.heatSources) {
+      const t = 1 - h.life / h.maxLife; // 0→1
+      // 强度包络：快速升起 → 缓慢消散（热柱真实节奏）
+      const env = Math.min(1, t * 5) * Math.pow(1 - t, 0.65);
+      if (env <= 0.02) continue;
+      _v.copy(h.pos); _v.y += h.rise * t; // 柱心随寿命上升
+      const dist = camera.position.distanceTo(_v);
+      // 距离衰减：60m 内强、150m 弱、300m+ 基本不可见
+      const att = 1 / (1 + dist / 85);
+      const strength = h.strength * env * att * (this.coarse ? 0.75 : 1);
+      if (strength < 0.025) continue;
+      _v.project(camera);
+      if (_v.z > 1 || _v.z < -1) continue;
+      const x = _v.x * 0.5 + 0.5, y = _v.y * 0.5 + 0.5;
+      // 半径换算纵向 UV：世界半径 / 视锥在该距离的半高×2
+      const radius = h.radius / (2 * dist * tanHalf);
+      if (radius < 0.004) continue;
+      if (x < -radius * 2 || x > 1 + radius * 2 || y < -radius * 3 || y > 1 + radius) continue;
+      scored.push({ s: { x, y, radius: Math.min(radius, 0.35), strength }, score: strength * Math.min(radius, 0.2) });
+    }
+    scored.sort((a, b) => b.score - a.score);
+    for (let i = 0; i < Math.min(max, scored.length); i++) this.heatScreen.push(scored[i].s);
+    return this.heatScreen;
   }
   private n(count: number): number { return Math.max(1, Math.round(count * this.fxScale * this.particleScale)); }
   private flashLight(pos: THREE.Vector3, color: number, peak: number, distance: number, life: number) {
@@ -364,6 +435,22 @@ export class Effects {
         map: scorchTex, color: 0xffffff, transparent: true, depthWrite: false, fog: true,
         polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -1,
       }), CAPS.scorch, 1),
+      // 可见弹体：旋成体弹形（尖头卵形部+圆柱弹身+船尾），轴向 +Z，实例色染弹种色
+      shellBody: new Pool(scene, (() => {
+        const pts: THREE.Vector2[] = [];
+        const prof: [number, number][] = [[0.001,0.5],[0.16,0.46],[0.34,0.36],[0.46,0.2],[0.5,0.02],[0.5,-0.3],[0.44,-0.44],[0.3,-0.5],[0.001,-0.5]];
+        for (const [r, y] of prof) pts.push(new THREE.Vector2(r, y));
+        const g = new THREE.LatheGeometry(pts, 14); g.rotateX(Math.PI / 2); return g;
+      })(), new THREE.MeshStandardMaterial({
+        color: 0xffffff, roughness: 0.38, metalness: 0.72, envMapIntensity: 1.15,
+      }), CAPS.shellBody, 12),
+      // 激波锥：开口锥面尖端朝前(+Z)、锥尾张开，半透明水汽凝结感
+      shockCone: new Pool(scene, (() => {
+        const g = new THREE.CylinderGeometry(0.03, 0.5, 1, 20, 1, true); g.rotateX(Math.PI / 2); return g;
+      })(), new THREE.MeshBasicMaterial({
+        color: 0xffffff, transparent: true, depthWrite: false, fog: false,
+        blending: THREE.AdditiveBlending, side: THREE.DoubleSide,
+      }), CAPS.shockCone, 12),
     };
     this.pools.decal.mesh.receiveShadow = true;
   }
@@ -380,7 +467,7 @@ export class Effects {
         life: 0.5, maxLife: 0.5, size: 1, sizeEnd: 0, stretch: 0,
         color: new THREE.Color(0xffffff), gravity: 0, drag: 0, spin: 0,
         rot: 0, rotVel: 0, alphaMul: 1, floorY: -Infinity,
-        arc: 0, missile: false, trailTick: 0, onHit: undefined,
+        arc: 0, missile: false, proj: 0, trailTick: 0, onHit: undefined,
       };
     }
     p.kind = kind;
@@ -402,6 +489,7 @@ export class Effects {
     p.floorY = o.floorY ?? -Infinity;
     p.arc = o.arc ?? 0;
     p.missile = o.missile ?? false;
+    p.proj = o.proj ?? 0;
     p.trailTick = 0;
     p.onHit = o.onHit;
     if (!this.pools[kind].spawn(p)) { this.spare.push(p); return null; }
@@ -478,6 +566,12 @@ export class Effects {
     }
     // 火花喷射
     this.flashLight(from, 0xffb35c, big ? 150 : rocket ? 80 : kind === 'autocannon' ? 34 : 14, big ? 46 : 24, big ? 0.16 : 0.08);
+    // 炮口热浪：大口径强而短（炮口前方热气团升腾），机炮中等，轻武器微弱，火箭尾焰后喷热柱
+    if (big) this.registerHeatSource(_v.copy(from).addScaledVector(d, flashSize * 0.9), 3.4 * scale, 1.15, 1.1, 4.5, 'muzzle');
+    else if (rocket) this.registerHeatSource(_v.copy(from).addScaledVector(d, -flashSize), 2.2 * scale, 0.7, 1.3, 4, 'muzzle');
+    else if (kind === 'autocannon') this.registerHeatSource(from, 1.5 * scale, 0.38, 0.6, 2.6, 'muzzle');
+    else if (kind === 'sniper') this.registerHeatSource(from, 1.1 * scale, 0.22, 0.55, 2.2, 'muzzle');
+    else this.registerHeatSource(from, 0.7 * scale, 0.09, 0.4, 1.6, 'muzzle');
     const sparks = this.n(big ? 16 : kind === 'sniper' ? 8 : 5);
     for (let i = 0; i < sparks; i++) {
       _v2.copy(d).multiplyScalar(rnd(9, 24) * (big ? 1.25 : 1));
@@ -494,6 +588,23 @@ export class Effects {
     }
   }
 
+
+  /** 弹丸伴随件：可见弹体 + 激波锥，与主 tracer 同步弹道（from/to/life/arc），不带 onHit。
+   *  caliber=弹径缩放，bodyLen=弹长，cone=激波锥强度 0~1（潮湿天气自动增强凝结可见度） */
+  private projectileCompanions(from: THREE.Vector3, to: THREE.Vector3, life: number, arc: number,
+    caliber: number, bodyLen: number, cone: number, bodyColor: number) {
+    if (caliber > 0) {
+      this.make('shellBody', { pos: from, from, to, life, size: caliber, sizeEnd: caliber,
+        stretch: bodyLen, color: bodyColor, arc, proj: 1, alphaMul: 1 });
+    }
+    if (cone > 0 && !this.coarse) {
+      const humidity = this.weatherKind === 'rain' ? 1 : this.weatherKind === 'gust' ? 0.55 : 0.3;
+      this.make('shockCone', { pos: from, from, to, life, size: caliber * 2.6, sizeEnd: caliber * 2.6,
+        stretch: bodyLen * 2.4, color: 0xdcecf4, arc, proj: 2,
+        alphaMul: cone * (0.10 + humidity * 0.22) });
+    }
+  }
+
   // ===== 曳光弹：细而快，长度按速度拉伸，命中回调结算伤害 =====
   tracer(from: THREE.Vector3, to: THREE.Vector3, color = 0xffd27a, speed = 85, onHit?: () => void, kind: WeaponKind = 'generic') {
     const dist = from.distanceTo(to);
@@ -502,8 +613,12 @@ export class Effects {
     const width = kind === 'autocannon' ? 0.23 : kind === 'sniper' ? 0.12 : kind === 'mg' ? 0.15 : 0.17;
     const len = Math.min(4.2, Math.max(1.1, speed * 0.022));
     // 弹道下坠：中段轻微下沉（负 arc），远距离曳光不再是笔直激光线
+    const arc = -Math.min(1.1, dist * 0.005);
     this.make('tracer', { pos: from, from, to, life, size: width, sizeEnd: width * 0.85,
-      stretch: len, color, arc: -Math.min(1.1, dist * 0.005), onHit });
+      stretch: len, color, arc, onHit });
+    // 机关炮/狙击弹近看可见小弹体+激波锥；步枪/机枪保持纯曳光（真实比例下不可见）
+    if (kind === 'autocannon') this.projectileCompanions(from, to, life, arc, 0.16, 0.85, 0.8, 0x8a7a52);
+    else if (kind === 'sniper') this.projectileCompanions(from, to, life, arc, 0.09, 0.6, 1, 0x9a8a62);
   }
 
   // ===== 炮弹：抛物线飞行，带微光与稀疏尾迹，落点爆炸 =====
@@ -517,14 +632,22 @@ export class Effects {
     this.make('tracer', { pos: from, from, to, life,
       size: kind === 'bomb' ? 0.34 : 0.2, sizeEnd: 0.17, stretch: kind === 'tank' ? 2.6 : 1.5,
       color, arc, onHit });
+    // 大口径可见弹体：坦克穿甲弹细长、火炮榴弹粗短、航弹最大；迫击炮弹带尾翼感粗短
+    const cal = kind === 'bomb' ? 0.62 : kind === 'tank' ? 0.30 : kind === 'artillery' ? 0.42 : 0.34;
+    const blen = kind === 'bomb' ? 2.6 : kind === 'tank' ? 2.2 : kind === 'artillery' ? 1.9 : 1.3;
+    const bcol = kind === 'tank' ? 0x6a6e66 : kind === 'bomb' ? 0x4e5a44 : 0x5d6248;
+    this.projectileCompanions(from, to, life, arc, cal, blen, kind === 'tank' ? 1 : 0.55, bcol);
   }
 
   // ===== 导弹：尾焰 + 浓烟尾迹精确飞行 =====
   missile(from: THREE.Vector3, to: THREE.Vector3, onHit: () => void, color = 0xe8e2d0) {
     const dist = from.distanceTo(to);
     const life = Math.max(0.3, dist / 46);
+    const arc = Math.min(10, 2 + dist * 0.04);
     this.make('tracer', { pos: from, from, to, life, size: 0.3, sizeEnd: 0.24, stretch: 1.9,
-      color, arc: Math.min(10, 2 + dist * 0.04), missile: true, onHit });
+      color, arc, missile: true, onHit });
+    // 导弹/火箭弹体：细长弹身近看可见，尾焰马赫环在 update 尾迹里生成
+    this.projectileCompanions(from, to, life, arc, 0.34, 2.4, 0.35, 0xb8b4a6);
   }
 
   // ===== 命中：装甲火花方向性飞溅 / 地面土柱 / 空中火花 =====
@@ -590,6 +713,17 @@ export class Effects {
         floorY: opts.groundY ?? -Infinity });
     }
     if (opts.penetration) {
+      // 穿甲孔：装甲表面留焦黑孔痕 + 熔融金属滴垂落
+      _v.copy(pos).addScaledVector(inc, -0.12);
+      const hole = this.make('scorch', { pos: _v, life: rnd(20, 34), size: 0.34 * scale,
+        sizeEnd: 0.4 * scale, color: 0x17140f, alphaMul: 0.85 });
+      if (hole) hole.rot = Math.atan2(inc.x, inc.z);
+      for (let i = 0; i < this.n(5); i++) {
+        _v.copy(pos).addScaledVector(inc, -0.25);
+        this.make('debris', { pos: _v, vel: _v2.set(rnd(-0.7, 0.7), rnd(-2.6, -0.8), rnd(-0.7, 0.7)),
+          life: rnd(0.5, 1.0), size: rnd(0.05, 0.1) * scale, sizeEnd: 0.03,
+          color: 0xffa64e, gravity: 13, drag: 0.15, floorY: opts.groundY ?? -Infinity });
+      }
       // 穿甲射流：白热金属火柱沿入射方向喷入 + 喷溅火舌
       _v.copy(pos).addScaledVector(inc, 0.7 * scale);
       this.make('fire', { pos: _v, vel: _v2.copy(inc).multiplyScalar(6), life: 0.32,
@@ -637,7 +771,29 @@ export class Effects {
     this.make('ring', { pos: _v, life: 0.55, size: 0.7 * s, sizeEnd: 10.5 * s, color: 0xf2d8a8, alphaMul: 0.48 });
     _v.y = groundY + 0.12;
     this.make('ring', { pos: _v, life: 0.9, size: 0.5 * s, sizeEnd: 14 * s, color: 0xcbb489, alphaMul: 0.3 }); // 贴地扬尘外环
+    if (onGround) {
+      // HE 冲击波压草：多道环形波纹贴地扩散（草浪被压倒的波前），黄绿→尘色渐变
+      for (let i = 0; i < 3; i++) {
+        _v.set(pos.x, groundY + 0.09 + i * 0.035, pos.z);
+        this.make('ring', { pos: _v, life: 0.75 + i * 0.38, size: (1.2 + i * 1.6) * s,
+          sizeEnd: (15 + i * 5.5) * s, color: i === 0 ? 0xa8a468 : i === 1 ? 0x97935e : 0xb3a678,
+          alphaMul: 0.34 - i * 0.08 });
+      }
+      // 破片扇形散布痕：径向长条焦痕自爆心向外辐射（破片犁地痕迹）
+      const fans = this.n(9 * s);
+      for (let i = 0; i < fans; i++) {
+        const ang = (i / Math.max(1, fans)) * Math.PI * 2 + rnd(-0.22, 0.22);
+        const r0 = rnd(2.2, 4.2) * s;
+        _v.set(pos.x + Math.cos(ang) * r0, groundY + 0.05, pos.z + Math.sin(ang) * r0);
+        const streak = this.make('scorch', { pos: _v, life: rnd(18, 30), size: 0.32 * s,
+          sizeEnd: 0.4 * s, stretch: rnd(2.4, 4.6) * s, color: 0x3d362a, alphaMul: 0.5 });
+        if (streak) streak.rot = -ang + Math.PI / 2;
+      }
+    }
     this.addShakeAt(pos, Math.min(0.85, 0.3 * s));
+    // 爆炸火球热柱：强热浪升腾 + 地面余火弱热源长尾
+    this.registerHeatSource(pos, 4.2 * s, 1.25 * Math.min(1.6, s), 1.7, 7 * s, 'explosion');
+    if (onGround) this.registerHeatSource(_v.set(pos.x, groundY + 0.4, pos.z), 3 * s, 0.34, 4.5, 5 * s, 'groundfire');
     if (onGround) {
       for (let i = 0; i < this.n(9 * s); i++) {
         const ang = (i / Math.max(1, Math.round(9 * s))) * Math.PI * 2 + rnd(-0.25, 0.25);
@@ -703,6 +859,8 @@ export class Effects {
 
   // 车辆移动扬尘 / 履带尘土（土黄色与地面一致，湿地传深色）
   dust(pos: THREE.Vector3, scale = 1, color = 0xaa926e, back?: THREE.Vector3) {
+    // 发动机尾气热浪（移动车辆弱热源，同位置合并节流）
+    this.registerHeatSource(_v.set(pos.x, pos.y + 1.1 * scale, pos.z), 1.5 * scale, 0.15, 0.9, 2.4, 'exhaust');
     const count = this.coarse ? 1 : 3;
     for (let i = 0; i < count; i++) {
       _v.set(pos.x + rnd(-1.1, 1.1) * scale, pos.y + rnd(0.15, 0.7), pos.z + rnd(-1.1, 1.1) * scale);
@@ -714,6 +872,8 @@ export class Effects {
 
   // 毁伤燃烧：level 0 轻伤灰烟 / 1 重伤黑烟+火舌 / 2 残骸火柱
   burning(pos: THREE.Vector3, scale = 1, level = 1) {
+    // 燃烧残骸持续热柱（同位置合并刷新，不堆叠）
+    if (level >= 1) this.registerHeatSource(pos, 2.4 * scale, level === 2 ? 0.75 : 0.48, 1.4, 5.5 * scale, 'burning');
     _v.set(pos.x + rnd(-0.6, 0.6) * scale, pos.y + rnd(0.4, 1.1) * scale, pos.z + rnd(-0.6, 0.6) * scale);
     this.puff(_v, _v2.set(rnd(-0.5, 0.5), rnd(2.4, 4.6) * (0.7 + level * 0.35), rnd(-0.5, 0.5)),
       rnd(2.0, 3.6), rnd(0.55, 0.9) * scale, rnd(2.4, 3.8) * scale,
@@ -766,18 +926,37 @@ export class Effects {
     if (p) p.rot = -heading;
   }
 
-  // 跳弹：装甲表面斜飞的亮 streak
+  // 跳弹：入射轨迹 → 折点闪光 → 反射轨迹 → 二次折转，折线轨迹清晰可读
   ricochet(pos: THREE.Vector3, dir?: THREE.Vector3) {
     const inc = dir ? _dir.copy(dir).normalize() : _dir.set(0, 0, 1);
+    // 入射段残影点（来向一串渐亮光点，指向折点）
+    if (!this.coarse) for (let i = 1; i <= 4; i++) {
+      _v.copy(pos).addScaledVector(inc, -i * 1.7);
+      this.make('glow', { pos: _v, life: 0.16, size: 0.34 + i * 0.05, sizeEnd: 0.1,
+        color: 0xffe0ae, alphaMul: 0.5 - i * 0.09 });
+    }
     _v2.set(-inc.x * rnd(0.1, 0.5) + rnd(-0.9, 0.9), rnd(0.75, 1.35), -inc.z * rnd(0.1, 0.5) + rnd(-0.9, 0.9))
       .normalize().multiplyScalar(rnd(24, 38));
     this.make('spark', { pos, vel: _v2, life: rnd(0.28, 0.5), size: 0.075,
       stretch: rnd(2.2, 3.6), color: 0xffe0ae, gravity: 15, drag: 0.25 });
+    // 反射段残影点 + 末端二次折转小火花（弹丸翻滚改向）
+    if (!this.coarse) {
+      const rv = _v2.clone().normalize();
+      for (let i = 1; i <= 4; i++) {
+        _v.copy(pos).addScaledVector(rv, i * 2.1); _v.y -= i * i * 0.16;
+        this.make('glow', { pos: _v, life: 0.2, size: 0.4, sizeEnd: 0.1,
+          color: 0xffd9a0, alphaMul: 0.42 - i * 0.08 });
+      }
+      _v.copy(pos).addScaledVector(rv, 9.5); _v.y -= 2.4;
+      this.make('spark', { pos: _v, vel: _v2.set(rv.x * 9 + rnd(-4, 4), rnd(2, 6), rv.z * 9 + rnd(-4, 4)),
+        life: 0.3, size: 0.06, stretch: 1.8, color: 0xffe0ae, gravity: 16, drag: 0.3 });
+    }
     this.make('glow', { pos, life: 0.12, size: 1.5, sizeEnd: 0.2, color: 0xffd9a0, alphaMul: 0.9 });
   }
 
   // 被击毁单位的持续黑烟残骸 + 余火
   wreck(pos: THREE.Vector3, scale = 1) {
+    this.registerHeatSource(pos, 3 * scale, 0.8, 3.2, 6 * scale, 'wreck');
     for (let i = 0; i < 7; i++) {
       _v.set(pos.x + rnd(-0.9, 0.9) * scale, pos.y + rnd(0.3, 1.4), pos.z + rnd(-0.9, 0.9) * scale);
       this.puff(_v, _v2.set(rnd(-0.9, 0.9), rnd(2.2, 4.4), rnd(-0.9, 0.9)),
@@ -799,6 +978,19 @@ export class Effects {
 
   update(dt: number) {
     this.shake *= Math.exp(-dt * 7);
+    // 热源老化
+    for (let i = this.heatSources.length - 1; i >= 0; i--) {
+      this.heatSources[i].life -= dt;
+      if (this.heatSources[i].life <= 0) this.heatSources.splice(i, 1);
+    }
+    // 地面受热弱热浪：晴天相机前方地面宽幅微热浪（午后焦土/道路海市蜃楼感，极弱）
+    this.groundHeatTick -= dt;
+    if (this.groundHeatTick <= 0 && this.weatherKind === 'clear' && !this.coarse) {
+      this.groundHeatTick = 1.4;
+      const ang = Math.random() * Math.PI * 2, rad = rnd(35, 85);
+      _v.set(this.camPos.x + Math.cos(ang) * rad, Math.max(0.6, this.camPos.y - rnd(24, 48)), this.camPos.z + Math.sin(ang) * rad);
+      this.registerHeatSource(_v, rnd(13, 20), 0.055, 2.8, 3.5, 'ground');
+    }
     // 低空尘雾层：相机周围贴地薄雾片随风漂移（低视角沉浸感）
     this.mistTick -= dt;
     if (this.mistTick <= 0 && !this.coarse) {
@@ -846,15 +1038,43 @@ export class Effects {
       const ease = p.kind === 'tracer' || p.kind === 'spark' ? t : 1 - Math.pow(1 - t, 1.7);
       const scale = p.size + (p.sizeEnd - p.size) * ease;
 
-      if (p.kind === 'tracer') {
+      if (p.kind === 'tracer' || p.kind === 'shellBody' || p.kind === 'shockCone') {
         p.pos.lerpVectors(p.from, p.to, t);
         if (p.arc) p.pos.y += p.arc * 4 * t * (1 - t);
-        // 弹道切线方向（抛物线导数）
+        // 风偏：轻弹中段被风吹偏（sin 包络，落点仍精确）；大口径/导弹抗风强
+        const windAmp = p.kind === 'tracer' && !p.missile && p.arc <= 0 ? 0.55
+          : p.kind === 'tracer' ? 0.12 : 0.3;
+        const bow = Math.sin(t * Math.PI) * windAmp * (0.4 + this.weatherIntensity);
+        p.pos.x += this.windX * bow; p.pos.z += this.windZ * bow;
+        // 弹道切线方向（抛物线导数 + 风偏导数）
         _dir.subVectors(p.to, p.from);
         if (p.arc) _dir.y += p.arc * 4 * (1 - 2 * t);
+        _dir.x += this.windX * Math.cos(t * Math.PI) * windAmp * 3;
+        _dir.z += this.windZ * Math.cos(t * Math.PI) * windAmp * 3;
         _dir.normalize();
         _q.setFromUnitVectors(_fwd, _dir);
-        pool.write(p, Math.min(1, k * 4) * p.alphaMul, scale, _q, p.stretch);
+        if (p.kind === 'shellBody') {
+          // 弹体自旋稳定：绕弹轴高速滚转（膛线赋旋），近看有旋转感
+          _qRoll.setFromAxisAngle(_fwd, t * p.maxLife * 55);
+          _q.multiply(_qRoll);
+          // 弹体中心略前于曳光头，锥体中心后移包住弹尾
+          const kx = p.pos.x, ky = p.pos.y, kz = p.pos.z;
+          p.pos.addScaledVector(_dir, p.stretch * 0.18);
+          pool.write(p, 1, scale, _q, p.stretch);
+          p.pos.set(kx, ky, kz);
+        } else if (p.kind === 'shockCone') {
+          const kx = p.pos.x, ky = p.pos.y, kz = p.pos.z;
+          p.pos.addScaledVector(_dir, -p.stretch * 0.32);
+          // 激波锥随速度衰减变淡（弹速下降凝结减弱）
+          pool.write(p, p.alphaMul * (0.35 + 0.65 * k) * Math.min(1, t * 14 + 0.25), scale, _q, p.stretch);
+          p.pos.set(kx, ky, kz);
+        } else {
+          // 曳光燃尽：飞行后段曳光剂烧完，亮度与粗细衰减（远距离曳光自然消失）
+          const burn = p.missile ? 1 : 1 - smooth(0.45, 0.98, t) * 0.78;
+          pool.write(p, Math.min(1, k * 4) * p.alphaMul * burn, scale * (0.55 + 0.45 * burn), _q, p.stretch);
+        }
+        if (p.kind !== 'tracer') { /* 伴随件不生成尾迹 */ }
+        else {
         // 尾迹：导弹浓烟+尾焰，炮弹稀疏微烟，曳光无尾迹（stretch 区分）
         p.trailTick -= dt;
         if (p.trailTick <= 0 && !p.missile && p.arc <= 0 && !this.coarse) {
@@ -866,18 +1086,43 @@ export class Effects {
         } else if (p.trailTick <= 0 && (p.missile || p.arc > 0)) {
           p.trailTick = p.missile ? 0.022 : 0.06;
           if (p.missile) {
+            // 导弹尾焰热柱：沿飞行路径残留强热浪
+            this.registerHeatSource(p.pos, 1.7, 0.55, 0.9, 2.2, 'missiletrail');
             _v.copy(p.pos).addScaledVector(_dir, -1.1);
             this.make('fire', { pos: _v, life: 0.16, size: 0.85, sizeEnd: 0.25,
               color: 0xffa64e, rotVel: rnd(-5, 5), alphaMul: 0.9 });
-            this.puff(p.pos, _v2.set(rnd(-0.5, 0.5), rnd(0.3, 1.0), rnd(-0.5, 0.5)),
+            // 马赫环（钻石激波）：尾焰后方一串明暗交替的亮结
+            for (let dI = 0; dI < 3; dI++) {
+              _v.copy(p.pos).addScaledVector(_dir, -(1.5 + dI * 0.62));
+              this.make('glow', { pos: _v, life: 0.07, size: dI % 2 ? 0.34 : 0.52, sizeEnd: 0.12,
+                color: 0xffd9a8, alphaMul: 0.75 - dI * 0.2 });
+            }
+            // 尾烟螺旋：烟团绕弹轴旋转排出（弹体滚转+尾流涡旋）
+            const age = p.maxLife - p.life;
+            const sa = age * 16;
+            _v2.set(-_dir.z, 0, _dir.x);
+            if (_v2.lengthSq() < 0.01) _v2.set(1, 0, 0); _v2.normalize();
+            _v.copy(p.pos).addScaledVector(_v2, Math.cos(sa) * 0.34);
+            _v.y += Math.sin(sa) * 0.34;
+            this.puff(_v, _v2.multiplyScalar(Math.cos(sa) * 1.1).setY(Math.sin(sa) * 1.1 + 0.35),
               rnd(0.9, 1.5), 0.42, 1.9, 0xd2ccc0, 0.44, -0.1);
           } else {
+            // 炮弹尾迹热柱：弹丸超音速激波加热空气，路径残留短暂热浪
+            this.registerHeatSource(p.pos, 1.15, 0.34, 0.75, 1.6, 'shelltrail');
             // 炮弹呼啸视觉：弹头微光 + 尾迹烟线，高速下坠段更醒目
             this.make('glow', { pos: p.pos, life: 0.09, size: 0.85, sizeEnd: 0.3,
               color: 0xffd9a0, alphaMul: 0.55 });
             this.puff(p.pos, _v2.set(rnd(-0.3, 0.3), rnd(0.2, 0.6), rnd(-0.3, 0.3)),
               0.45, 0.22, 0.7, 0xcabfa4, 0.3, 0);
           }
+        }
+        // 水汽凝结尾迹：超音速弹丸在潮湿空气中拖出白雾线（雨天最明显）
+        const humidity = this.weatherKind === 'rain' ? 0.9 : this.weatherKind === 'gust' ? 0.45 : 0.16;
+        if (!this.coarse && Math.random() < humidity * 0.55) {
+          _v.copy(p.pos).addScaledVector(_dir, -p.stretch * 0.7);
+          this.puff(_v, _v2.set(this.windX * 0.4, rnd(-0.1, 0.25), this.windZ * 0.4),
+            rnd(0.35, 0.7), 0.16, 0.55, 0xeef4f6, 0.30 * humidity + 0.05, 0.02);
+        }
         }
       } else if (p.kind === 'ring') {
         pool.write(p, Math.pow(k, 1.4) * 0.85 * p.alphaMul, scale, null);
@@ -952,6 +1197,7 @@ export class Effects {
   clear() {
     for (const p of this.particles) { this.pools[p.kind].release(p); this.spare.push(p); }
     this.particles.length = 0;
+    this.heatSources.length = 0;
     for (const slot of this.lights) { slot.life = 0; slot.light.intensity = 0; }
   }
 

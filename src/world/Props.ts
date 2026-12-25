@@ -1037,6 +1037,174 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
       mat('fabric', seed+86, 0xffffff, 0, 0.94, 0.35), clutter, false);
   }
 
+
+  // ---------- 环境微细节：HQ 旗帜/补给篷布飘动、乌鸦、野狗、金属闪烁 ----------
+  {
+    const env = () => (globalThis as any).__warEnvState ?? { gust: 0.35, rain: 0, windX: 1.2, windZ: 0.4 };
+    // 旗帜/篷布：分段平面顶点波（波幅随阵风、雨天垂落变重）
+    const clothMat = (color: number) => {
+      const m = new THREE.MeshStandardMaterial({ color, roughness: 0.92, side: THREE.DoubleSide, envMapIntensity: 0.4 });
+      m.onBeforeCompile = (shader) => {
+        shader.uniforms.uClothTime = { value: 0 };
+        shader.uniforms.uClothAmp = { value: 0.35 };
+        (m as any).userData.shader = shader;
+        shader.vertexShader = ('uniform float uClothTime; uniform float uClothAmp;\n' + shader.vertexShader)
+          .replace('#include <begin_vertex>', `#include <begin_vertex>
+            float clothK = clamp(position.x / 2.6 + 0.5, 0.0, 1.0);
+            transformed.z += sin(position.x * 2.6 - uClothTime * (4.0 + uClothAmp * 6.0)
+              + position.y * 1.8) * 0.16 * clothK * (0.35 + uClothAmp);
+            transformed.y += sin(position.x * 3.4 - uClothTime * 5.2) * 0.05 * clothK * uClothAmp;`);
+      };
+      m.customProgramCacheKey = () => 'cloth';
+      return m;
+    };
+    const clothMats: THREE.MeshStandardMaterial[] = [];
+    const addCloth = (x: number, y: number, z: number, w: number, h: number, color: number, ry: number, tilt = 0) => {
+      const m = clothMat(color); clothMats.push(m);
+      const mesh = new THREE.Mesh(new THREE.PlaneGeometry(w, h, 18, 8), m);
+      mesh.position.set(x, y, z); mesh.rotation.set(tilt, ry, 0);
+      mesh.castShadow = true; mesh.name = 'cloth';
+      p.add(mesh);
+      return mesh;
+    };
+    // 双 HQ 旗（蓝/红）+ 旗杆
+    for (const side of [1, -1]) {
+      const fx = 10, fz = side * (half - 20);
+      const fy = heightAt(fx, fz);
+      const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.09, 9.5, 8),
+        mat('metal', seed + 90, 0x9aa0a4, 0.7, 0.4, 1.2));
+      pole.position.set(fx, fy + 4.75, fz); pole.castShadow = true;
+      p.add(pole);
+      addCloth(fx + 1.35, fy + 8.6, fz, 2.7, 1.55, side > 0 ? 0x2e5f9e : 0x9e3226, side > 0 ? 0.4 : -0.4 + Math.PI);
+    }
+    // 补给区篷布（斜搭）+ 城镇残存晾晒布
+    for (const side of [1, -1]) {
+      addCloth(112, heightAt(112, side * 258) + 2.6, side * 258, 6.5, 4.2, 0x6d7256, 0.3, -0.5);
+      addCloth(124, heightAt(124, side * 266) + 2.4, side * 266, 5.5, 3.6, 0x7a7d68, -0.4, -0.45);
+      addCloth(-60 + side * 30, heightAt(-60 + side * 30, side * 238) + 3.4, side * 238, 2.2, 1.6, 0xb8b0a0, rng() * 3);
+    }
+    // 乌鸦：停残骸/电线杆，偶尔扇翅（身体实例 + 翅膀实例同步转）
+    const crowSpots: { x: number; y: number; z: number; ry: number }[] = [];
+    for (let i = 0; i < 26; i++) {
+      const x = (rng() - 0.5) * 360, z = (rng() - 0.5) * 300;
+      crowSpots.push({ x, y: heightAt(x, z) + 1.5 + rng() * 2.2, z, ry: rng() * 6.28 });
+    }
+    const crowBodyGeo = new THREE.ConeGeometry(0.16, 0.62, 7);
+    crowBodyGeo.rotateX(Math.PI / 2.4);
+    const crowMat = new THREE.MeshStandardMaterial({ color: 0x1c1f22, roughness: 0.85, envMapIntensity: 0.5 });
+    const crowBodies = new THREE.InstancedMesh(crowBodyGeo, crowMat, crowSpots.length);
+    const wingGeo = new THREE.PlaneGeometry(0.85, 0.3);
+    wingGeo.translate(0.42, 0, 0);
+    const crowWings = new THREE.InstancedMesh(wingGeo,
+      new THREE.MeshStandardMaterial({ color: 0x22262a, roughness: 0.9, side: THREE.DoubleSide }), crowSpots.length * 2);
+    crowBodies.name = 'crows'; crowWings.name = 'crow-wings';
+    crowBodies.frustumCulled = crowWings.frustumCulled = false;
+    p.add(crowBodies); p.add(crowWings);
+    // 野狗：城镇/补给区边缘静态剪影 + 尾巴摆动
+    const dogSpots = [
+      { x: 84, z: 232 }, { x: -70, z: -236 }, { x: 140, z: 252 }, { x: 30, z: -120 },
+    ];
+    const dogMat = new THREE.MeshStandardMaterial({ color: 0x5d4f3d, roughness: 0.95 });
+    const dogGroup = new THREE.Group(); dogGroup.name = 'dogs';
+    const dogTails: THREE.Mesh[] = [];
+    for (const d of dogSpots) {
+      const g = new THREE.Group();
+      const y = heightAt(d.x, d.z);
+      const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.21, 0.55, 3, 8), dogMat);
+      body.rotation.z = Math.PI / 2; body.position.y = 0.52; body.castShadow = true;
+      const head = new THREE.Mesh(new THREE.ConeGeometry(0.16, 0.42, 7), dogMat);
+      head.rotation.z = -Math.PI / 2.3; head.position.set(0.52, 0.68, 0);
+      const ear = new THREE.Mesh(new THREE.ConeGeometry(0.07, 0.2, 5), dogMat);
+      ear.position.set(0.42, 0.86, 0.08);
+      g.add(body, head, ear);
+      for (const [lx, lz] of [[0.3, 0.13], [0.3, -0.13], [-0.3, 0.13], [-0.3, -0.13]] as const) {
+        const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.04, 0.52, 6), dogMat);
+        leg.position.set(lx, 0.26, lz);
+        g.add(leg);
+      }
+      const tail = new THREE.Mesh(new THREE.CylinderGeometry(0.035, 0.02, 0.42, 6), dogMat);
+      tail.position.set(-0.48, 0.62, 0); tail.rotation.z = 0.9;
+      g.add(tail); dogTails.push(tail);
+      g.position.set(d.x, y, d.z);
+      g.rotation.y = rng() * 6.28;
+      dogGroup.add(g);
+    }
+    p.add(dogGroup);
+    // 金属高光闪烁：残骸/油罐/塔架上的偶发 glint（additive 小点，朝阳面更亮）
+    const glintN = 90;
+    const gPos = new Float32Array(glintN * 3);
+    const gPh = new Float32Array(glintN);
+    for (let i = 0; i < glintN; i++) {
+      const x = (rng() - 0.5) * 480, z = (rng() - 0.5) * 480;
+      gPos[i * 3] = x; gPos[i * 3 + 1] = heightAt(x, z) + 1 + rng() * 3.2; gPos[i * 3 + 2] = z;
+      gPh[i] = rng();
+    }
+    const gGeo = new THREE.BufferGeometry();
+    gGeo.setAttribute('position', new THREE.BufferAttribute(gPos, 3));
+    gGeo.setAttribute('aPhase', new THREE.BufferAttribute(gPh, 1));
+    const gMat = new THREE.ShaderMaterial({
+      transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+      uniforms: { uTime: { value: 0 }, uRain: { value: 0 } },
+      vertexShader: `
+        attribute float aPhase;
+        uniform float uTime;
+        varying float vA;
+        void main(){
+          float tw = sin(uTime * (0.7 + aPhase * 1.3) + aPhase * 90.0);
+          vA = pow(max(tw, 0.0), 14.0);
+          vec4 mv = modelViewMatrix * vec4(position, 1.0);
+          gl_PointSize = clamp(120.0 / -mv.z, 1.0, 6.0) * (0.5 + vA);
+          gl_Position = projectionMatrix * mv;
+        }`,
+      fragmentShader: `
+        uniform float uRain; varying float vA;
+        void main(){
+          vec2 d = abs(gl_PointCoord - 0.5);
+          float cross = smoothstep(0.5, 0.0, min(d.x, d.y) * 6.0) * smoothstep(0.5, 0.05, max(d.x, d.y));
+          gl_FragColor = vec4(vec3(1.0, 0.97, 0.9), vA * cross * 0.9 * (1.0 - uRain * 0.85));
+        }`,
+    });
+    const glints = new THREE.Points(gGeo, gMat);
+    glints.frustumCulled = false; glints.renderOrder = 3; glints.name = 'metal-glints';
+    p.add(glints);
+
+    const _d = new THREE.Object3D();
+    glints.onBeforeRender = () => {
+      const t = performance.now() * 0.001;
+      const e = env();
+      gMat.uniforms.uTime.value = t;
+      gMat.uniforms.uRain.value = e.rain ?? 0;
+      for (const m of clothMats) {
+        const sh = (m as any).userData.shader;
+        if (sh) {
+          sh.uniforms.uClothTime.value = t;
+          sh.uniforms.uClothAmp.value = (e.gust ?? 0.35) * (1 - (e.rain ?? 0) * 0.45);
+        }
+      }
+      // 乌鸦：多数静止，个别周期性扇翅/跳动
+      for (let i = 0; i < crowSpots.length; i++) {
+        const s = crowSpots[i];
+        const active = Math.sin(t * 0.23 + i * 2.7) > 0.86;
+        const flap = active ? Math.sin(t * 16 + i) * 0.85 : 0.08;
+        const hop = active ? Math.abs(Math.sin(t * 8 + i)) * 0.12 : 0;
+        _d.position.set(s.x, s.y + hop, s.z);
+        _d.rotation.set(-0.25, s.ry, 0);
+        _d.scale.setScalar(1);
+        _d.updateMatrix();
+        crowBodies.setMatrixAt(i, _d.matrix);
+        for (let w = 0; w < 2; w++) {
+          _d.position.set(s.x, s.y + 0.08 + hop, s.z);
+          _d.rotation.set(0, s.ry + (w ? Math.PI : 0), w ? flap : -flap);
+          _d.updateMatrix();
+          crowWings.setMatrixAt(i * 2 + w, _d.matrix);
+        }
+      }
+      crowBodies.instanceMatrix.needsUpdate = true;
+      crowWings.instanceMatrix.needsUpdate = true;
+      dogTails.forEach((tail, i) => { tail.rotation.x = Math.sin(t * 3.2 + i * 1.9) * 0.45; });
+    };
+  }
+
   // 距离 LOD：局部集（包围球半径<100m，如城镇细节/街道杂物）远距整集剔除；
   // 跨全图集（龙牙/沙袋带等）保留——整集剔除会跳变且本就只有 1 个 draw call。
   const lodSets: { inst: THREE.InstancedMesh; cx: number; cz: number; r: number }[] = [];

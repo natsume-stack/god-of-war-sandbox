@@ -7,6 +7,12 @@
 export type SfxKind = 'rifle' | 'mg' | 'cannon' | 'artillery' | 'explosion' | 'missile' | 'ui' | 'capture';
 export type UiKind = 'click' | 'select' | 'deploy' | 'error' | 'achievement' | 'victory' | 'defeat';
 export type RadioKind = 'skill' | 'objective' | 'warning' | 'ack';
+export type EnvironmentKind = 'open' | 'urban' | 'forest' | 'valley';
+export type WeatherKind = 'clear' | 'rain' | 'gust' | 'storm';
+export type DetailKind = 'shrapnel' | 'gravel' | 'gear' | 'infrasound' | 'ricochet';
+/** play 可选参数：radialVelocity 径向速度 m/s（正=接近听者，频率升高；负=远离）；
+ *  occlusion 遮挡 0..1（建筑/地形挡住声源：低通+衰减，父级射线/高度差估算后传入） */
+export interface PlayOptions { radialVelocity?: number; occlusion?: number; }
 
 export interface AudioVolumes { master: number; sfx: number; music: number; }
 export interface AudioState extends AudioVolumes { enabled: boolean; musicEnabled: boolean; }
@@ -59,6 +65,13 @@ export class AudioEngine {
   private ambTimer: number | null = null;
   private windNodes: { src: AudioBufferSourceNode; gain: GainNode; lfo: OscillatorNode } | null = null;
   private tracks = new Map<string, TrackLoop>();
+  // 空间混响
+  private convolver: ConvolverNode | null = null;
+  private wetGain: GainNode | null = null;
+  private envKind: EnvironmentKind = 'open';
+  private dopplerScale = 1;
+  private weather: { kind: WeatherKind; intensity: number; wind: number } = { kind: 'clear', intensity: 0, wind: 0 };
+  private rainNodes: { src: AudioBufferSourceNode; gain: GainNode; filter: BiquadFilterNode } | null = null;
 
   // 需在用户手势（点击/按键）后调用
   init() {
@@ -83,6 +96,14 @@ export class AudioEngine {
       this.sfxBus = mkBus(this.sfxVol);
       this.musicBus = mkBus(this.musicEnabled ? this.musicVol : 0);
       this.ambBus = mkBus(0.8);
+      // 空间混响：sfx/amb 发送到卷积混响（干声直达 master，湿声经 wetGain）
+      this.convolver = ctx.createConvolver();
+      this.wetGain = ctx.createGain(); this.wetGain.gain.value = 0.16;
+      this.convolver.connect(this.wetGain); this.wetGain.connect(master);
+      const send = ctx.createGain(); send.gain.value = 0.55;
+      this.sfxBus.connect(send); send.connect(this.convolver);
+      const ambSend = ctx.createGain(); ambSend.gain.value = 0.3;
+      this.ambBus.connect(ambSend); ambSend.connect(this.convolver);
       // 音乐分层增益（调度器按 intensity 平滑驱动）
       const layer = () => { const g = ctx.createGain(); g.gain.value = 0; g.connect(this.musicBus!); return g; };
       this.layerGains = { pad: layer(), bass: layer(), drums: layer(), brass: layer(), perc: layer() };
@@ -96,6 +117,7 @@ export class AudioEngine {
         d[i] = w * 0.72 + brown * 1.4;   // 白噪+棕噪混合，低频更厚
       }
       this.ctx = ctx; this.master = master; this.noise = buf;
+      this.convolver!.buffer = this.makeImpulse(this.envKind);
       this.startMusic();
       this.startAmbience();
     } catch { this.ctx = null; }
@@ -107,6 +129,8 @@ export class AudioEngine {
     this.musicTimer = this.ambTimer = null;
     for (const id of [...this.tracks.keys()]) this.stopTrackLoop(id);
     try { this.windNodes?.src.stop(); this.windNodes?.lfo.stop(); } catch { /* noop */ }
+    try { this.rainNodes?.src.stop(); } catch { /* noop */ }
+    this.rainNodes = null;
     this.windNodes = null;
     this.ctx?.close().catch(() => { /* noop */ });
     this.ctx = null;
@@ -173,10 +197,10 @@ export class AudioEngine {
     sweepTo = 0, attack = 0.002, bus?: GainNode, atSec = 0, q = 0.9) {
     if (!this.voiceOk(gain > 0.4 ? 1 : 0)) return;
     const ctx = this.ctx!, t = ctx.currentTime + this.delaySec + atSec;
-    freq *= this.freqScale; if (sweepTo > 0) sweepTo *= this.freqScale;
+    freq *= this.freqScale * this.dopplerScale; if (sweepTo > 0) sweepTo *= this.freqScale * this.dopplerScale;
     const src = ctx.createBufferSource();
     src.buffer = this.noise!; src.loop = true;
-    src.playbackRate.value = 0.85 + Math.random() * 0.3;
+    src.playbackRate.value = (0.85 + Math.random() * 0.3) * this.dopplerScale;
     const f = ctx.createBiquadFilter();
     f.type = type; f.Q.value = q;
     f.frequency.setValueAtTime(Math.max(40, freq), t);
@@ -202,8 +226,8 @@ export class AudioEngine {
     const ctx = this.ctx!, t = ctx.currentTime + this.delaySec + atSec;
     const o = ctx.createOscillator();
     o.type = type;
-    o.frequency.setValueAtTime(Math.max(20, f0), t);
-    o.frequency.exponentialRampToValueAtTime(Math.max(20, f1), t + dur);
+    o.frequency.setValueAtTime(Math.max(20, f0 * this.dopplerScale), t);
+    o.frequency.exponentialRampToValueAtTime(Math.max(20, f1 * this.dopplerScale), t + dur);
     const g = ctx.createGain();
     g.gain.setValueAtTime(0.0001, t);
     g.gain.exponentialRampToValueAtTime(Math.max(0.0002, gain), t + attack);
@@ -387,6 +411,24 @@ export class AudioEngine {
           'sine', this.ambBus!, i * 0.16, 0.01);
       }
     }
+    // 远炮次声压迫：极低频胸腔感（大口径远射的空气冲击）
+    if (I > 0.3 && Math.random() < I * 0.35) {
+      this.freqScale = 1;
+      this.tone(1.8, 23, 15, 0.16 + I * 0.2, 'sine', this.ambBus!, 0, 0.3);
+    }
+    // 无线电背景杂音：随交战强度加密
+    if (I > 0.2 && Math.random() < 0.05 + I * 0.22) {
+      this.freqScale = 1;
+      this.burst(0.22, 1350, 0.03 + I * 0.035, 'bandpass', 950, 0.008, this.ambBus!, 0, 1.5);
+      if (Math.random() < 0.5) this.tone(0.06, 1180, 1180, 0.025, 'sine', this.ambBus!, 0.24);
+    }
+    // 雨滴打叶/装甲的细碎点（雨声循环之上的颗粒层）
+    if ((this.weather.kind === 'rain' || this.weather.kind === 'storm') && Math.random() < this.weather.intensity) {
+      this.freqScale = 1;
+      for (let i = 0; i < 4; i++) {
+        this.burst(0.02, 3400 + Math.random() * 2400, 0.018, 'bandpass', 0, 0.001, this.ambBus!, Math.random() * 0.7, 3);
+      }
+    }
     // 电台杂音短促：交战中偶发
     if (I > 0.35 && Math.random() < 0.1) {
       this.freqScale = 1;
@@ -395,10 +437,135 @@ export class AudioEngine {
     this.delaySec = savedDelay; this.freqScale = savedFreq;
   }
 
+
+  /** 程序化脉冲响应：开阔战场长尾 / 城镇密集早期反射 / 森林散射衰减 / 山谷回声拍 */
+  private makeImpulse(kind: EnvironmentKind): AudioBuffer {
+    const ctx = this.ctx!;
+    const sr = ctx.sampleRate;
+    const dur = kind === 'open' ? 2.8 : kind === 'urban' ? 1.7 : kind === 'forest' ? 1.2 : 3.4;
+    const len = Math.floor(sr * dur);
+    const buf = ctx.createBuffer(2, len, sr);
+    const decay = kind === 'open' ? 2.6 : kind === 'urban' ? 3.4 : kind === 'forest' ? 4.6 : 2.2;
+    for (let ch = 0; ch < 2; ch++) {
+      const d = buf.getChannelData(ch);
+      let lp = 0;
+      for (let i = 0; i < len; i++) {
+        const tt = i / sr;
+        const white = Math.random() * 2 - 1;
+        // 尾部高频先衰减（空气/地面吸收）：一阶低通系数随时间收紧
+        const a = Math.max(0.04, 0.55 * Math.exp(-tt * 1.4));
+        lp += a * (white - lp);
+        d[i] = lp * Math.exp(-tt * decay) * 0.9;
+      }
+      // 早期反射拍：城镇建筑墙面密集、山谷对岸回声稀疏延迟、开阔地极少
+      const taps: [number, number][] =
+        kind === 'urban' ? [[0.021,0.5],[0.037,0.44],[0.058,0.38],[0.089,0.3],[0.13,0.22],[0.19,0.15]] :
+        kind === 'valley' ? [[0.31,0.34],[0.62,0.2],[0.95,0.11]] :
+        kind === 'forest' ? [[0.012,0.28],[0.029,0.2],[0.052,0.13]] :
+        [[0.09,0.14],[0.21,0.07]];
+      for (const [delay, g] of taps) {
+        const idx = Math.floor((delay + (ch ? 0.004 : 0)) * sr);
+        for (let i = 0; i < 240 && idx + i < len; i++) {
+          d[idx + i] += (Math.random() * 2 - 1) * g * Math.exp(-i / 60);
+        }
+      }
+    }
+    return buf;
+  }
+
+  /** 环境切换：父级按相机所在区域调用（城镇内 urban、林地 forest、河谷 valley、其余 open）。
+   *  wet 可选覆盖干湿比；缺省按环境预设。切换时湿声短暂淡出换 IR 再淡入，避免咔哒。 */
+  setEnvironment(kind: EnvironmentKind, wet?: number) {
+    if (kind === this.envKind && wet == null) return;
+    this.envKind = kind;
+    if (!this.ctx || !this.convolver || !this.wetGain) return;
+    const preset = kind === 'urban' ? 0.3 : kind === 'valley' ? 0.24 : kind === 'forest' ? 0.13 : 0.16;
+    const target = wet != null ? clamp01(wet) : preset;
+    const t = this.ctx.currentTime;
+    this.wetGain.gain.cancelScheduledValues(t);
+    this.wetGain.gain.setTargetAtTime(0.001, t, 0.05);
+    const conv = this.convolver;
+    window.setTimeout(() => {
+      if (!this.ctx) return;
+      conv.buffer = this.makeImpulse(kind);
+      this.wetGain?.gain.setTargetAtTime(target, this.ctx.currentTime, 0.25);
+    }, 180);
+  }
+  getEnvironment(): EnvironmentKind { return this.envKind; }
+
+  /** 天气音频：雨声循环（强度驱动增益/滤波）+ 风声增益随风速。父级天气变化时调用即可。 */
+  setWeatherAudio(kind: WeatherKind, intensity = 0, wind = 0) {
+    this.weather = { kind, intensity: clamp01(intensity), wind: Math.max(0, wind) };
+    if (!this.ctx) return;
+    const t = this.ctx.currentTime;
+    if (this.windNodes) {
+      const base = 0.035 + Math.min(0.09, wind * 0.012) + (kind === 'gust' || kind === 'storm' ? 0.045 : 0);
+      this.windNodes.gain.gain.setTargetAtTime(base, t, 0.8);
+    }
+    const raining = (kind === 'rain' || kind === 'storm') && intensity > 0.02;
+    if (raining && !this.rainNodes) {
+      const ctx = this.ctx;
+      const src = ctx.createBufferSource();
+      src.buffer = this.noise; src.loop = true; src.playbackRate.value = 1.35;
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'bandpass'; filter.frequency.value = 2400; filter.Q.value = 0.32;
+      const gain = ctx.createGain(); gain.gain.value = 0;
+      src.connect(filter); filter.connect(gain); gain.connect(this.ambBus!);
+      src.start();
+      this.rainNodes = { src, gain, filter };
+    }
+    if (this.rainNodes) {
+      const target = raining ? 0.02 + intensity * 0.11 : 0;
+      this.rainNodes.gain.gain.setTargetAtTime(target, t, 0.9);
+      this.rainNodes.filter.frequency.setTargetAtTime(1900 + intensity * 1300, t, 0.9);
+    }
+  }
+
+  /** 细节层单发：弹片金属飞溅 / 碎石碾压 / 装备碰撞 / 远炮次声 / 跳弹尖啸 */
+  playDetail(kind: DetailKind, dist = 0, opts?: PlayOptions) {
+    if (!this.ctx || !this.enabled || this.ctx.state !== 'running') return;
+    if (!this.ok('detail-' + kind, 70)) return;
+    const occ = clamp01(opts?.occlusion ?? 0);
+    const att = Math.pow(Math.max(0, 1 - dist / 420), 1.3) * (1 - occ * 0.65);
+    if (att < 0.02) return;
+    const savedFreq = this.freqScale, savedDelay = this.delaySec, savedDop = this.dopplerScale;
+    this.freqScale = Math.max(0.15, 1 - dist / 460) * (1 - occ * 0.75);
+    this.delaySec = Math.min(0.5, dist / 343);
+    const v = opts?.radialVelocity ?? 0;
+    this.dopplerScale = Math.max(0.7, Math.min(1.45, 343 / Math.max(120, 343 - v)));
+    switch (kind) {
+      case 'shrapnel':
+        for (let i = 0; i < 5; i++) {
+          const at = Math.random() * 0.5;
+          this.burst(0.04, 3800 + Math.random() * 3600, 0.07 * att, 'bandpass', 0, 0.001, undefined, at, 5);
+          this.tone(0.09, 2400 + Math.random() * 2200, 1500, 0.02 * att, 'sine', undefined, at, 0.002);
+        }
+        break;
+      case 'gravel':
+        this.burst(0.16, 2600, 0.1 * att, 'highpass', 0, 0.01);
+        this.burst(0.2, 900, 0.08 * att, 'bandpass', 420, 0.015, undefined, 0.03, 0.8);
+        break;
+      case 'gear':
+        this.burst(0.03, 2900, 0.06 * att, 'bandpass', 0, 0.001, undefined, 0, 3.5);
+        this.burst(0.025, 1700, 0.045 * att, 'bandpass', 0, 0.001, undefined, 0.07, 3);
+        this.burst(0.05, 620, 0.04 * att, 'bandpass', 340, 0.004, undefined, 0.13, 1.2);
+        break;
+      case 'infrasound':
+        this.tone(1.6, 24, 16, 0.5 * att, 'sine', undefined, 0, 0.25);
+        this.tone(1.2, 38, 22, 0.22 * att, 'sine', undefined, 0.08, 0.18);
+        break;
+      case 'ricochet':
+        this.tone(0.34, 3200, 900, 0.09 * att, 'sine', undefined, 0, 0.004);
+        this.burst(0.1, 4600, 0.08 * att, 'bandpass', 1600, 0.002, undefined, 0, 2.4);
+        break;
+    }
+    this.freqScale = savedFreq; this.delaySec = savedDelay; this.dopplerScale = savedDop;
+  }
+
   /** 电台呼号：技能释放/目标完成/警告/确认时调用 */
   playRadio(kind: RadioKind) {
     if (!this.ctx || !this.enabled || this.ctx.state !== 'running') return;
-    if (!this.ok('radio', 350)) return;
+    if (!this.ok('radio', 350)) { this.dopplerScale = 1; return; }
     const savedDelay = this.delaySec, savedFreq = this.freqScale;
     this.delaySec = 0; this.freqScale = 1;
     // 静噪开启哔 + 杂音底 + 呼号音
@@ -481,6 +648,8 @@ export class AudioEngine {
     tr.lfoGain.gain.setTargetAtTime(att * 0.07, t, 0.12);
     tr.lfo.frequency.setTargetAtTime(4 + speed * 8, t, 0.15);
     tr.filter.frequency.setTargetAtTime(320 + speed * 420, t, 0.15);
+    // 履带碾压碎石颗粒（近距离随机触发，走细节层节流）
+    if (dist < 95 && speed > 0.12 && Math.random() < 0.16) this.playDetail('gravel', dist);
   }
   stopTrackLoop(id: string) {
     const tr = this.tracks.get(id);
@@ -492,18 +661,19 @@ export class AudioEngine {
   }
 
   /** 弹丸呼啸过耳：missDist 为弹道离相机最近距离（米），越近越尖锐压迫。父级在曳光近掠相机时调用 */
-  playWhizBy(missDist: number) {
+  playWhizBy(missDist: number, radialVelocity = 0) {
     if (!this.ctx || !this.enabled || this.ctx.state !== 'running') return;
     if (missDist > 26 || !this.ok('whiz', 90)) return;
     const savedDelay = this.delaySec, savedFreq = this.freqScale;
     this.delaySec = 0; this.freqScale = 1;
+    this.dopplerScale = Math.max(0.7, Math.min(1.45, 343 / Math.max(120, 343 - radialVelocity)));
     const closeness = Math.max(0, 1 - missDist / 26);
     const g = 0.05 + closeness * closeness * 0.34;
     // 超音速激波裂响 + 多普勒下滑呼啸
     this.burst(0.035, 4200, g * 0.9, 'highpass', 0, 0.001);
     this.burst(0.22, 900 + closeness * 1600, g, 'bandpass', 380, 0.012, undefined, 0.012, 2.2);
     this.tone(0.2, 2100 + closeness * 1400, 620, g * 0.32, 'sine', undefined, 0.01, 0.008);
-    this.delaySec = savedDelay; this.freqScale = savedFreq;
+    this.delaySec = savedDelay; this.freqScale = savedFreq; this.dopplerScale = 1;
   }
   private duckUntil = 0;
   /** 近距离爆炸压限感：短暂压低 sfx 总线 + 克制耳鸣高频（dist<50 时由 explosion 触发） */
@@ -526,12 +696,16 @@ export class AudioEngine {
 
   // ================= 武器 / 爆炸 =================
   // dist：声源到相机的距离（米），用于衰减
-  play(kind: SfxKind, dist = 0) {
+  play(kind: SfxKind, dist = 0, opts?: PlayOptions) {
     if (!this.ctx || !this.enabled || this.ctx.state !== 'running') return;
-    const att = kind === 'ui' || kind === 'capture' ? 1 : Math.pow(Math.max(0, 1 - dist / 680), 1.25);
+    const occ = clamp01(opts?.occlusion ?? 0);
+    const att = (kind === 'ui' || kind === 'capture' ? 1 : Math.pow(Math.max(0, 1 - dist / 680), 1.25))
+      * (1 - occ * 0.65);
     if (att < 0.025) return;
+    const rv = opts?.radialVelocity ?? 0;
+    this.dopplerScale = Math.max(0.7, Math.min(1.45, 343 / Math.max(120, 343 - rv)));
     this.freqScale = kind === 'ui' || kind === 'capture' ? 1
-      : Math.max(0.16, 1 - dist / 520);
+      : Math.max(0.1, Math.max(0.16, 1 - dist / 520) * (1 - occ * 0.75));
     this.delaySec = (kind === 'cannon' || kind === 'artillery' || kind === 'explosion')
       ? Math.min(0.85, dist / 343) : Math.min(0.3, dist / 343);
     const near = this.freqScale;
@@ -549,7 +723,7 @@ export class AudioEngine {
     }
     switch (kind) {
       case 'rifle': {
-        if (!this.ok('rifle', 80)) return;
+        if (!this.ok('rifle', 80)) { this.dopplerScale = 1; return; }
         // 三发点射节奏（近处可辨、远处糊成一团）
         const shots = dist < 220 ? 3 : 1;
         for (let i = 0; i < shots; i++) {
@@ -560,7 +734,7 @@ export class AudioEngine {
         break;
       }
       case 'mg': {
-        if (!this.ok('mg', 110)) return;
+        if (!this.ok('mg', 110)) { this.dopplerScale = 1; return; }
         // 撕布感：高频脉冲串 + 机匣共鸣
         const pulses = this.coarse ? 5 : 8;
         for (let i = 0; i < pulses; i++) {
@@ -572,7 +746,7 @@ export class AudioEngine {
         break;
       }
       case 'cannon': {
-        if (!this.ok('cannon', 130)) return;
+        if (!this.ok('cannon', 130)) { this.dopplerScale = 1; return; }
         if (close > 0.2) this.later(420, () => this.burst(0.09, 1900, 0.12 * close, 'bandpass', 700, 0.004, undefined, 0, 1.6)); // 退壳/装填机械声
         this.burst(0.09, 2700, 0.42 * att * near, 'highpass');          // 炮口冲击波脆响
         this.tone(0.42, 118, 34, 0.85 * att);                            // 膛压低频轰鸣
@@ -583,7 +757,7 @@ export class AudioEngine {
         break;
       }
       case 'artillery': {
-        if (!this.ok('artillery', 200)) return;
+        if (!this.ok('artillery', 200)) { this.dopplerScale = 1; return; }
         this.burst(0.1, 1900, 0.4 * att * near, 'highpass');
         this.tone(0.72, 92, 27, 0.95 * att);
         this.burst(0.66, 560, 0.62 * att, 'lowpass', 95);
@@ -592,7 +766,7 @@ export class AudioEngine {
         break;
       }
       case 'explosion': {
-        if (!this.ok('explosion', 150)) return;
+        if (!this.ok('explosion', 150)) { this.dopplerScale = 1; return; }
         this.nearBlastDuck(dist);
         this.burst(0.08, 3100, 0.5 * att * near, 'highpass');           // 爆轰瞬态
         this.tone(1.05, 78, 21, 1.05 * att);                             // 地面传导低频
@@ -605,10 +779,20 @@ export class AudioEngine {
           this.later(ms, () => this.burst(0.05, 1700 + Math.random() * 2200, g, 'bandpass', 0, 0.001, undefined, 0, 1.6));
         }
         this.later(320, () => this.burst(0.7, 260, 0.3 * att, 'lowpass', 65));
+        // 弹片飞溅金属声（近中距离可辨）
+        if (dist < 240) {
+          for (let i = 0; i < (this.coarse ? 3 : 6); i++) {
+            const ms = 90 + Math.random() * 620;
+            this.later(ms, () => {
+              this.burst(0.035, 3600 + Math.random() * 3800, 0.06 * att, 'bandpass', 0, 0.001, undefined, 0, 5);
+              this.tone(0.08, 2300 + Math.random() * 2400, 1400, 0.016 * att, 'sine', undefined, 0, 0.002);
+            });
+          }
+        }
         break;
       }
       case 'missile': {
-        if (!this.ok('missile', 220)) return;
+        if (!this.ok('missile', 220)) { this.dopplerScale = 1; return; }
         this.tone(0.4, 70, 42, 0.5 * att);                               // 点火轰鸣
         // 多普勒呼啸：带通先升后降 + 音高滑落
         this.burst(0.5, 500, 0.4 * att, 'bandpass', 2600, 0.08, undefined, 0, 1.1);
@@ -620,12 +804,13 @@ export class AudioEngine {
         this.playUi('click');
         break;
       case 'capture':
-        if (!this.ok('capture', 400)) return;
+        if (!this.ok('capture', 400)) { this.dopplerScale = 1; return; }
         this.delaySec = 0; this.freqScale = 1;
         this.tone(0.22, 520, 780, 0.22, 'triangle');
         this.tone(0.3, 780, 1040, 0.16, 'sine', undefined, 0.12);
         this.playRadio('objective');
         break;
     }
+    this.dopplerScale = 1;
   }
 }

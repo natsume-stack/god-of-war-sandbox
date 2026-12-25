@@ -1,7 +1,8 @@
 // 渲染输出（AAA 结构升级，不再照顾低端机）：
 // low 直渲（WebGL MSAA + ACES）；medium/high 走 EffectComposer：
 //   RenderPass → GTAOPass（仅 high，环境光遮蔽）→ UnrealBloomPass（仅火光辉光）
-//   → 色彩分级 ShaderPass（线性 HDR 域）→ OutputPass（ACES+sRGB，唯一色彩转换点）
+//   → 色彩分级 ShaderPass（线性 HDR 域）→ 热浪折射 ShaderPass（空气热畸变，线性域 UV 扭曲）
+//   → OutputPass（ACES+sRGB，唯一色彩转换点）
 //   → SMAAPass（sRGB 域边缘检测，补 MSAA 管不到的着色/镜面锯齿）。
 // Composer 渲染目标 HalfFloat + MSAA samples（high 4 / medium 2）。
 // 全部动态加载，不进首屏包。
@@ -13,6 +14,7 @@ type ComposerBundle = {
   gtao: import('three/examples/jsm/postprocessing/GTAOPass.js').GTAOPass;
   bloom: import('three/examples/jsm/postprocessing/UnrealBloomPass.js').UnrealBloomPass;
   grade: import('three/examples/jsm/postprocessing/ShaderPass.js').ShaderPass;
+  heat: import('three/examples/jsm/postprocessing/ShaderPass.js').ShaderPass;
   smaa: import('three/examples/jsm/postprocessing/SMAAPass.js').SMAAPass;
 };
 
@@ -57,6 +59,68 @@ const GradeShader = {
     }`,
 };
 
+
+/** 屏幕空间热源（Effects.getHeatSources 投影产出）：x/y 为 UV(0~1，原点左下)，
+ *  radius 为纵向 UV 半径（热柱半宽），strength 为扭曲强度（约 0~1.5）。 */
+export interface HeatSourceScreen { x: number; y: number; radius: number; strength: number }
+
+// 空气热浪折射：热空气上升造成折射率梯度，背景在热柱上方横向抖动（海市蜃楼式 wobble）。
+// 放在调色之后、OutputPass 之前：线性 HDR 域只做 UV 扭曲不改色值，无色彩转换问题；
+// 其后的 SMAA 还能清理扭曲引入的边缘锯齿。无热源时 pass.enabled=false，零成本。
+const MAX_HEAT_SOURCES = 24;
+const HeatShader = {
+  uniforms: {
+    tDiffuse: { value: null as THREE.Texture | null },
+    uTime: { value: 0 },
+    uAspect: { value: 1.6 },
+    uCount: { value: 0 },
+    uSources: { value: Array.from({ length: MAX_HEAT_SOURCES }, () => new THREE.Vector4(0, 0, 0, 0)) },
+  },
+  vertexShader: `varying vec2 vUv;
+    void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+  fragmentShader: `varying vec2 vUv;
+    uniform sampler2D tDiffuse;
+    uniform float uTime; uniform float uAspect; uniform int uCount;
+    uniform vec4 uSources[${MAX_HEAT_SOURCES}];
+    float hhash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+    float hnoise(vec2 p){
+      vec2 i = floor(p); vec2 f = fract(p);
+      vec2 u = f * f * (3.0 - 2.0 * f);
+      return mix(mix(hhash(i), hhash(i + vec2(1.0, 0.0)), u.x),
+                 mix(hhash(i + vec2(0.0, 1.0)), hhash(i + vec2(1.0, 1.0)), u.x), u.y);
+    }
+    // 3 倍频 fbm：大尺度翻卷 + 细丝，热浪纹的层次感
+    float fbm(vec2 p){
+      float v = 0.0; float a = 0.55;
+      for (int i = 0; i < 3; i++){ v += a * hnoise(p); p = p * 2.13 + vec2(17.3, 9.1); a *= 0.5; }
+      return v;
+    }
+    void main(){
+      vec2 offset = vec2(0.0);
+      for (int i = 0; i < ${MAX_HEAT_SOURCES}; i++){
+        if (i >= uCount) break;
+        vec4 s = uSources[i]; // xy=中心UV z=半径(纵向UV) w=强度
+        float dx = (vUv.x - s.x) * uAspect;   // 横向距离（校正宽高比，热柱不被拉扁）
+        float dy = vUv.y - s.y;               // 纵向：热浪只在热源上方
+        float r = max(s.z, 0.004);
+        // 水平高斯衰减 + 上方柱体：源下方快速截止，上方按 ~2.4r 指数衰减（热柱升腾变宽变弱）
+        float horiz = exp(-(dx * dx) / (r * r));
+        float vert = smoothstep(-0.35 * r, 0.25 * r, dy) * exp(-max(dy, 0.0) / (r * 2.4));
+        float mask = horiz * vert;
+        if (mask < 0.003) continue;
+        // 上升热浪纹：噪声场随时间向上滚动（y 减时间），横向拉伸成竖丝
+        vec2 np = vec2((vUv.x - s.x) * uAspect / r * 2.6, dy / r * 1.5 - uTime * 2.6);
+        float n1 = fbm(np + float(i) * 7.31);
+        float n2 = fbm(np * 1.7 + vec2(3.7, -uTime * 1.4));
+        // 扭曲以横向抖动为主（折射率横向梯度）、纵向微抬升，幅度随强度/半径缩放
+        float amp = s.w * r * 0.16;
+        offset.x += (n1 - 0.5) * 2.0 * amp * mask / uAspect;
+        offset.y += ((n2 - 0.5) * 0.7 + 0.18) * amp * mask;
+      }
+      gl_FragColor = texture2D(tDiffuse, vUv + offset);
+    }`,
+};
+
 export class PostFX {
   private renderer: THREE.WebGLRenderer;
   private scene: THREE.Scene;
@@ -71,6 +135,8 @@ export class PostFX {
   quality: 'low' | 'medium' | 'high' = 'high';
   gtaoEnabled = true; // 与 quality 同步：high 时 GTAO 开启
   private gtaoScaleApplied = 0; // 当前 GTAO 实际分辨率缩放（与 perfTuning 对账）
+  private heatMax = MAX_HEAT_SOURCES; // 热源上限随质量档：high 24 / medium 12 / low 关
+  private heatStrengthMul = 1;
 
   constructor(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.PerspectiveCamera, w: number, h: number) {
     this.renderer = renderer;
@@ -86,6 +152,8 @@ export class PostFX {
   setQuality(q: 'low' | 'medium' | 'high') {
     if (q === this.quality && (q === 'low' || this.bundle || this.loading)) return;
     this.quality = q;
+    this.heatMax = q === 'high' ? MAX_HEAT_SOURCES : 12;
+    this.heatStrengthMul = q === 'high' ? 1 : 0.7;
     if (q === 'low') return; // render() 直接走直渲分支
     if (this.bundle) {
       const wantSamples = q === 'high' ? 4 : 2;
@@ -123,6 +191,22 @@ export class PostFX {
   setGtaoScale(scale: number) {
     perfTuning.gtaoScale = THREE.MathUtils.clamp(scale, 0.25, 1);
     this.applyGtaoScale();
+  }
+
+  /** 父级每帧接线：postfx.setHeatSources(effects.getHeatSources(camera));
+   *  无热源时自动禁用 Pass（零成本）；medium 档截断到 12 个且强度 ×0.7，low 直渲天然关闭。 */
+  setHeatSources(sources: readonly HeatSourceScreen[]) {
+    if (!this.bundle) return;
+    const heat = this.bundle.heat;
+    const count = Math.min(sources.length, this.heatMax);
+    if (count <= 0) { heat.enabled = false; heat.uniforms.uCount.value = 0; return; }
+    const arr = heat.uniforms.uSources.value as THREE.Vector4[];
+    for (let i = 0; i < count; i++) {
+      const s = sources[i];
+      arr[i].set(s.x, s.y, s.radius, s.strength * this.heatStrengthMul);
+    }
+    heat.uniforms.uCount.value = count;
+    heat.enabled = true;
   }
 
   private applyQualityParams() {
@@ -186,6 +270,11 @@ export class PostFX {
       const grade = new ShaderPass(GradeShader);
       grade.uniforms.uAspect.value = this.width / Math.max(1, this.height);
       composer.addPass(grade);
+      // 热浪折射：调色后、OutputPass 前（线性域 UV 扭曲，SMAA 在后清边）；无热源时禁用零成本
+      const heat = new ShaderPass(HeatShader);
+      heat.uniforms.uAspect.value = this.width / Math.max(1, this.height);
+      heat.enabled = false;
+      composer.addPass(heat);
       // OutputPass 是全链唯一 tone mapping + sRGB 转换点（three 0.170）；
       // 它之前的 GTAO/Bloom/调色都在线性 HDR 域，无双重转换。
       composer.addPass(new OutputPass());
@@ -194,7 +283,7 @@ export class PostFX {
       const smaa = new SMAAPass(this.width * pr, this.height * pr);
       composer.addPass(smaa);
       composer.setSize(this.width, this.height);
-      this.bundle = { composer, gtao, bloom, grade, smaa };
+      this.bundle = { composer, gtao, bloom, grade, heat, smaa };
       this.bundleSamples = this.quality === 'high' ? 4 : 2;
       this.applyQualityParams();
     } catch {
@@ -211,6 +300,7 @@ export class PostFX {
       this.bundle.composer.setSize(w, h);
       this.bundle.bloom.setSize(w, h);
       this.bundle.grade.uniforms.uAspect.value = w / Math.max(1, h);
+      this.bundle.heat.uniforms.uAspect.value = w / Math.max(1, h);
       this.applyGtaoScale(); // composer.setSize 已把 GTAO 拉回全尺寸，重申半分辨率
     }
   }
@@ -220,6 +310,7 @@ export class PostFX {
     if (this.bundle && this.gtaoScaleApplied !== perfTuning.gtaoScale) this.applyGtaoScale();
     if (this.enabled && this.quality !== 'low' && this.bundle) {
       this.bundle.grade.uniforms.uTime.value = performance.now() * 0.001;
+      if (this.bundle.heat.enabled) this.bundle.heat.uniforms.uTime.value = performance.now() * 0.001;
       this.bundle.composer.render(dt);
     }
     else this.renderer.render(this.scene, this.camera);

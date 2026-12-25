@@ -141,6 +141,22 @@ interface Parts {
   muzzleDir?: THREE.Vector3;     // 炮口朝向（mainGun 本地空间，默认 +Z）
   squad?: THREE.Group;   // 步兵班组根节点（卧倒/散开动画）
   squadMembers?: THREE.Object3D[]; // 班组成员（行进相位差动画）
+  // ===== 微动态枢轴（Unit 驱动，GLB/程序化通用）=====
+  antennas?: THREE.Object3D[];        // 鞭状天线枢轴（基座，弯曲=rotation.x/z）
+  exhaustPort?: THREE.Object3D;       // 排气口标记（黑烟/热气发射点，热浪系统接口）
+  trackSag?: THREE.Object3D[];        // 履带上段垂度段（3段/侧，y 垂落动画）
+  wheelBaseY?: number[];              // 负重轮初始 y（独立悬挂贴地基准）
+  legL?: THREE.Object3D; legR?: THREE.Object3D;   // 主射手腿枢轴（髋部）
+  armL?: THREE.Object3D; armR?: THREE.Object3D;   // 主射手臂枢轴（肩部）
+  backpack?: THREE.Object3D;          // 背包组（行进晃动）
+  weapon?: THREE.Object3D;            // 武器组（摆动/后坐肩部）
+  torso?: THREE.Object3D;             // 躯干组（蜷缩/呼吸）
+  wingL?: THREE.Object3D; wingR?: THREE.Object3D; // 翼尖气动弹性枢轴
+  aileronL?: THREE.Object3D; aileronR?: THREE.Object3D;
+  elevator?: THREE.Object3D; rudder?: THREE.Object3D;
+  rotorBlades?: THREE.Object3D[];     // 旋翼桨叶（锥度角动画）
+  tailBlur?: THREE.Object3D;          // 尾桨模糊盘
+  enginePos?: THREE.Vector3;          // 发动机舱位置（起火贴合点，本地）
 }
 
 // 圆角盒
@@ -411,7 +427,7 @@ function buildAPC(team: Team, p: Parts): THREE.Group {
 }
 
 // 步兵：人体结构（头/躯干/四肢/装备）
-function buildSoldier(def: UnitDef, team: Team, p: Parts): THREE.Group {
+function buildSoldier(def: UnitDef, team: Team, p: Parts, articulated = false): THREE.Group {
   const g = new THREE.Group();
   const a = accent(team);
   const uniform = material('fabric', def.id==='sniper'||def.id==='at' ? skinOf(team).uniformAlt : skinOf(team).uniform, 0.03);
@@ -419,13 +435,15 @@ function buildSoldier(def: UnitDef, team: Team, p: Parts): THREE.Group {
   const skin = flat(0xb89978, 0.9, 0);
   const metal = material('metal', 0x5c625e, 0.65);
 
-  // 靴子
-  g.add(rbox(0.26, 0.2, 0.42, gear, -0.16, 0.1, 0.06, 2, 0.05));
-  g.add(rbox(0.26, 0.2, 0.42, gear, 0.16, 0.1, 0.06, 2, 0.05));
-  // 腿（带膝盖护具）
+  // 腿（髋部枢轴：主射手可摆腿行进，伴随士兵静态合并）
   for (const s of [-1,1]) {
-    g.add(rbox(0.28, 0.75, 0.3, uniform, s*0.16, 0.55, 0, 2, 0.08));
-    g.add(rbox(0.3, 0.2, 0.12, gear, s*0.16, 0.62, 0.18, 2, 0.05)); // 护膝
+    const leg = new THREE.Group();
+    leg.position.set(s*0.16, 0.92, 0);
+    leg.add(rbox(0.28, 0.75, 0.3, uniform, 0, -0.37, 0, 2, 0.08));
+    leg.add(rbox(0.3, 0.2, 0.12, gear, 0, -0.3, 0.18, 2, 0.05)); // 护膝
+    leg.add(rbox(0.26, 0.2, 0.42, gear, 0, -0.82, 0.06, 2, 0.05)); // 靴子
+    g.add(leg);
+    if (articulated) { if (s < 0) p.legL = leg; else p.legR = leg; }
   }
   // 躯干
   g.add(rbox(0.78, 0.85, 0.48, uniform, 0, 1.35, 0, 3, 0.16));
@@ -435,9 +453,13 @@ function buildSoldier(def: UnitDef, team: Team, p: Parts): THREE.Group {
   for (let i=-1;i<=1;i++) g.add(rbox(0.18, 0.24, 0.14, uniform, i*0.22, 1.2, 0.32, 2, 0.03));
   // 手臂
   for (const s of [-1,1]) {
-    const arm = rbox(0.22, 0.62, 0.24, uniform, s*0.5, 1.38, 0.08, 2, 0.08);
-    arm.rotation.x = -0.35; g.add(arm);
-    g.add(rbox(0.2, 0.18, 0.2, skin, s*0.53, 1.02, 0.22, 2, 0.06)); // 手
+    const shoulder = new THREE.Group();
+    shoulder.position.set(s*0.5, 1.66, 0.02);
+    const arm = rbox(0.22, 0.62, 0.24, uniform, 0, -0.28, 0.06, 2, 0.08);
+    arm.rotation.x = -0.35; shoulder.add(arm);
+    shoulder.add(rbox(0.2, 0.18, 0.2, skin, s*0.03, -0.64, 0.2, 2, 0.06)); // 手
+    g.add(shoulder);
+    if (articulated) { if (s < 0) p.armL = shoulder; else p.armR = shoulder; }
   }
   // 队伍臂章
   for (const s of [-1,1]) g.add(box(0.12, 0.16, 0.1, flat(a,0.8,0), s*0.62, 1.55, 0.08));
@@ -453,10 +475,13 @@ function buildSoldier(def: UnitDef, team: Team, p: Parts): THREE.Group {
   g.add(box(0.6, 0.09, 0.6, gear, 0, 2.16, 0));
   g.add(box(0.16, 0.14, 0.1, metal, 0, 2.22, 0.28));
   g.add(box(0.34, 0.2, 0.06, gear, 0, 1.92, 0.22));
-  // 背包
-  g.add(rbox(0.5, 0.55, 0.28, gear, 0, 1.4, -0.36, 2, 0.1));
-  const roll = cyl(0.14, 0.14, 0.58, 10, uniform, 0, 1.78, -0.38); roll.rotation.z = Math.PI/2; g.add(roll); // 睡袋卷
-  for (const s of [-1,1]) g.add(rbox(0.18, 0.3, 0.12, uniform, s*0.3, 1.28, -0.52, 2, 0.03)); // 背包侧袋
+  // 背包（独立组：行进晃动/呼吸起伏）
+  const pack = new THREE.Group(); pack.position.set(0, 1.55, -0.36);
+  pack.add(rbox(0.5, 0.55, 0.28, gear, 0, -0.15, 0, 2, 0.1));
+  const roll = cyl(0.14, 0.14, 0.58, 10, uniform, 0, 0.23, -0.02); roll.rotation.z = Math.PI/2; pack.add(roll); // 睡袋卷
+  for (const s of [-1,1]) pack.add(rbox(0.18, 0.3, 0.12, uniform, s*0.3, -0.27, -0.16, 2, 0.03)); // 背包侧袋
+  g.add(pack);
+  if (articulated) p.backpack = pack;
   g.add(cyl(0.012, 0.016, 0.85, 5, flat(0x26282a, 0.7, 0.2), -0.2, 2.05, -0.38)); // 电台天线
   g.add(rbox(0.16, 0.26, 0.12, flat(0x5c6248, 0.9, 0), 0.42, 1.02, -0.18, 2, 0.04)); // 水壶
   g.add(rbox(0.34, 0.18, 0.14, gear, 0, 0.98, 0.3, 2, 0.04)); // 腰部弹药包
@@ -466,7 +491,7 @@ function buildSoldier(def: UnitDef, team: Team, p: Parts): THREE.Group {
     rifle.add(box(0.09, 0.1, 1.9, metal, 0, 0, 0.4));
     rifle.add(zcyl(0.055,0.055,0.45,8,metal,0,0.15,0.25)); // 瞄准镜
     rifle.add(box(0.14, 0.28, 0.18, gear, 0, -0.15, 0.1));
-    g.add(rifle);
+    g.add(rifle); if (articulated) p.weapon = rifle;
   } else if (def.id === 'at') {
     const launcher = new THREE.Group(); launcher.position.set(0.32, 1.5, 0.4);
     launcher.add(zcyl(0.13, 0.15, 1.7, 12, metal, 0, 0, 0.5));
@@ -474,12 +499,12 @@ function buildSoldier(def: UnitDef, team: Team, p: Parts): THREE.Group {
     launcher.add(box(0.24, 0.24, 0.4, flat(0x5a4a3a,0.8,0.1), 0, -0.12, 0));
     // 弹头
     launcher.add(cone(0.13,0.3,12,flat(0x7a3a2a,0.6,0.2),0,0,1.4).rotateX(Math.PI/2));
-    g.add(launcher);
+    g.add(launcher); if (articulated) p.weapon = launcher;
   } else if (def.id === 'aa_inf') {
     const aa = new THREE.Group(); aa.position.set(0.32, 1.55, 0.35);
     aa.add(box(0.28, 0.28, 1.1, metal, 0, 0, 0.3));
     for (const s of [-1,1]) aa.add(zcyl(0.07,0.07,0.6,8,gear,s*0.12,0.1,0.6));
-    g.add(aa);
+    g.add(aa); if (articulated) p.weapon = aa;
   } else if (def.id === 'mortar') {
     // 抱着待装填的迫击炮弹
     const shell = new THREE.Group(); shell.position.set(0.3, 1.25, 0.42); shell.rotation.x = 0.5;
@@ -502,7 +527,7 @@ function buildSoldier(def: UnitDef, team: Team, p: Parts): THREE.Group {
     rifle.add(box(0.07, 0.09, 0.34, metal, 0, 0.13, 0.28)); // 光学瞄具
     rifle.add(box(0.08, 0.2, 0.1, gear, 0, -0.16, 0.62)); // 前握把
     rifle.add(box(0.09, 0.16, 0.34, gear, 0, -0.03, -0.28)); // 枪托
-    g.add(rifle);
+    g.add(rifle); if (articulated) p.weapon = rifle;
   }
   return g;
 }
@@ -511,7 +536,7 @@ function buildSoldier(def: UnitDef, team: Team, p: Parts): THREE.Group {
 function buildInfantry(def: UnitDef, team: Team, p: Parts): THREE.Group {
   const squad = new THREE.Group();
   const a = accent(team);
-  const main = buildSoldier(def, team, p);
+  const main = buildSoldier(def, team, p, true);
   squad.add(main);
   p.squadMembers = [main];
   const offsets: [number, number, number][] = [
@@ -890,8 +915,10 @@ function buildAircraft(def: UnitDef, team: Team, p: Parts): THREE.Group {
     const rotor = new THREE.Group(); rotor.position.y=1.25;
     rotor.add(cyl(0.18,0.18,0.4,10,dark,0,0,0));
     for (let i=0;i<4;i++) {
+      const bladePivot = new THREE.Group();
       const blade = rbox(0.32,0.05,7.6,dark,0,0,0,2,0.02);
-      blade.rotation.y = i*Math.PI/2; rotor.add(blade);
+      bladePivot.rotation.y = i*Math.PI/2; bladePivot.add(blade); rotor.add(bladePivot);
+      (p.rotorBlades ??= []).push(bladePivot);
       rotor.add(box(0.1,0.02,1.2,flat(0x8a8e88,0.7,0.2),Math.sin(i*Math.PI/2)*3.5,0,Math.cos(i*Math.PI/2)*3.5));
     }
     // 旋翼模糊盘：远看是转动的桨盘而非静止桨叶
@@ -1192,6 +1219,96 @@ function mudSkirt(w: number, h: number): THREE.Mesh {
   return m;
 }
 /** 给载具/工事加近景件：铆钉排、焊缝条、把手、灯具护罩、编号贴花、底部泥浆 */
+
+/** 微动态枢轴层：天线鞭/排气口/履带垂度/翼尖/舵面——GLB 与程序化通用，
+ *  按包围盒贴合。全部独立节点，Unit 每帧驱动；合并时须加入 keep 集。 */
+function addDynamicRig(group: THREE.Group, def: UnitDef, p: Parts) {
+  if (def.category === 'structure') return;
+  group.updateMatrixWorld(true);
+  const bb = new THREE.Box3();
+  group.traverse((o) => {
+    const m = o as THREE.Mesh;
+    if (!m.isMesh || (m.material as THREE.Material)?.transparent) return;
+    bb.expandByObject(m);
+  });
+  const inv = new THREE.Matrix4().copy(group.matrixWorld).invert();
+  bb.applyMatrix4(inv);
+  const size = bb.getSize(new THREE.Vector3());
+  if (!isFinite(size.x) || size.x < 0.3) return;
+  const hw = size.x / 2, hd = size.z / 2, top = bb.max.y;
+  const dark = flat(0x222524, 0.7, 0.25);
+  if (def.category === 'vehicle' || def.category === 'support') {
+    // 鞭状天线（车尾顶部，枢轴在基座，Unit 弹簧弯曲）
+    p.antennas = [];
+    for (const [ax, az, len] of [[-hw * 0.72, -hd * 0.82, 2.4], [hw * 0.6, -hd * 0.6, 1.7]] as const) {
+      const pivot = new THREE.Group();
+      pivot.position.set(ax, top * 0.86, az);
+      const whip = cyl(0.006, 0.02, len, 5, dark, 0, len / 2, 0);
+      whip.castShadow = false;
+      pivot.add(whip);
+      pivot.add(cyl(0.05, 0.07, 0.16, 8, dark, 0, 0.05, 0)); // 天线座
+      group.add(pivot); p.antennas.push(pivot);
+    }
+    // 排气口（车尾侧面）+ 发动机舱位置（起火贴合）
+    const port = new THREE.Object3D();
+    port.position.set(hw * 0.82, Math.min(top * 0.62, 1.5), -hd * 0.96);
+    group.add(port); p.exhaustPort = port;
+    p.enginePos = new THREE.Vector3(0, top * 0.78, -hd * 0.62);
+    // 履带上段垂度：每侧 3 段薄链节带，中段垂落最深（Unit 动画 y）
+    const tracked = !['apc','recon','supply_truck','mlrs','missile_launcher','command','ew_vehicle'].includes(def.id);
+    if (tracked) {
+      p.trackSag = [];
+      const sagMat = flat(0x33362f, 0.62, 0.62);
+      for (const s of [-1, 1]) for (let i = 0; i < 3; i++) {
+        const seg = box(0.66, 0.09, size.z * 0.3, sagMat, s * (hw - 0.05), 1.18, (i - 1) * size.z * 0.31);
+        seg.castShadow = false;
+        group.add(seg); p.trackSag.push(seg);
+      }
+    }
+    if (p.wheelSpin) p.wheelBaseY = p.wheelSpin.map(w => w.position.y);
+  }
+  if (def.category === 'aircraft') {
+    p.enginePos = new THREE.Vector3(0, 0, -hd * 0.8);
+    const port = new THREE.Object3D();
+    port.position.set(0, 0, -hd); // 尾喷口（热流接口）
+    group.add(port); p.exhaustPort = port;
+    if (def.id === 'fighter' || def.id === 'bomber' || def.id === 'drone') {
+      // 翼尖弹性枢轴 + 副翼 + 升降舵/方向舵（薄翼面片，Unit 按机动偏转）
+      const wingMat = flat(0x6a7268, 0.5, 0.45);
+      for (const s of [-1, 1]) {
+        const tip = new THREE.Group();
+        tip.position.set(s * hw * 0.55, 0, -hd * 0.18);
+        const panel = box(hw * 0.9, 0.05, hd * 0.34, wingMat, s * hw * 0.45, 0, 0);
+        panel.castShadow = false; tip.add(panel);
+        const ail = new THREE.Group();
+        ail.position.set(s * hw * 0.72, 0, -hd * 0.36);
+        const ailPanel = box(hw * 0.5, 0.04, hd * 0.16, wingMat, 0, 0, -hd * 0.08);
+        ailPanel.castShadow = false; ail.add(ailPanel);
+        group.add(tip, ail);
+        if (s < 0) { p.wingL = tip; p.aileronL = ail; } else { p.wingR = tip; p.aileronR = ail; }
+      }
+      const elev = new THREE.Group();
+      elev.position.set(0, 0.12, -hd * 0.86);
+      const ep = box(hw * 0.85, 0.04, hd * 0.18, wingMat, 0, 0, -hd * 0.09);
+      ep.castShadow = false; elev.add(ep); group.add(elev); p.elevator = elev;
+      const rud = new THREE.Group();
+      rud.position.set(0, size.y * 0.32, -hd * 0.88);
+      const rp = box(0.04, size.y * 0.5, hd * 0.16, wingMat, 0, 0, -hd * 0.08);
+      rp.castShadow = false; rud.add(rp); group.add(rud); p.rudder = rud;
+    }
+    if (def.id === 'heli') {
+      // 尾桨模糊盘（Unit 按转速调 opacity/缩放）
+      const blur = new THREE.Mesh(
+        cacheGeo('tailBlur', () => new THREE.CircleGeometry(0.85, 24)),
+        new THREE.MeshBasicMaterial({ color: 0x2c2f2e, transparent: true, opacity: 0.18, side: THREE.DoubleSide, depthWrite: false })
+      );
+      blur.rotation.y = Math.PI / 2;
+      blur.position.set(0.28, 0.55, -hd * 0.92);
+      group.add(blur); p.tailBlur = blur;
+    }
+  }
+}
+
 function addCloseDetail(group: THREE.Group, def: UnitDef, team: Team) {
   if (def.category === 'aircraft' || def.category === 'infantry' || def.id === 'engineer') return;
   const bb = new THREE.Box3();
@@ -1347,6 +1464,7 @@ export function buildModel(def: UnitDef, team: Team): BuiltModel {
         group.add(contactShadow(cw * 0.62, cd * 0.62, 0.22)); // 近景核心接触阴影
       }
       addCloseDetail(group, def, team);
+      addDynamicRig(group, def, p);
       return { group, parts: p };
     }
   }
@@ -1382,6 +1500,7 @@ export function buildModel(def: UnitDef, team: Team): BuiltModel {
   }
   if (p.turret) p.turretBasePos = p.turret.position.clone();
   addCloseDetail(group, def, team);
+  addDynamicRig(group, def, p);
   // 合并静态部件：动画节点（炮塔/炮管/旋翼/雷达/负重轮/车灯）保持独立
   const keep = new Set<THREE.Object3D>();
   if (p.turret) keep.add(p.turret);
@@ -1390,6 +1509,9 @@ export function buildModel(def: UnitDef, team: Team): BuiltModel {
   if (p.radar) keep.add(p.radar);
   for (const w of p.wheelSpin || []) keep.add(w);
   for (const l of p.lights || []) keep.add(l);
+  for (const a of p.antennas || []) keep.add(a);
+  for (const s of p.trackSag || []) keep.add(s);
+  for (const o of [p.wingL, p.wingR, p.aileronL, p.aileronR, p.elevator, p.rudder, p.tailBlur]) if (o) keep.add(o);
   if (p.squad) keep.add(p.squad);
   mergeStatic(group, keep);
   if (p.turret) {
@@ -1399,7 +1521,11 @@ export function buildModel(def: UnitDef, team: Team): BuiltModel {
     if (p.radar) keepT.add(p.radar);
     mergeStatic(p.turret, keepT);
   }
-  if (p.squadMembers) for (const m of p.squadMembers) mergeStatic(m, new Set());
+  if (p.squadMembers) p.squadMembers.forEach((m, i) => {
+    const keepM = new Set<THREE.Object3D>();
+    if (i === 0) for (const o of [p.legL, p.legR, p.armL, p.armR, p.backpack, p.weapon]) if (o) keepM.add(o);
+    mergeStatic(m, keepM);
+  });
   else if (p.squad) mergeStatic(p.squad, new Set());
   if (p.rotor) mergeStatic(p.rotor, new Set());
   if (p.tailRotor) mergeStatic(p.tailRotor, new Set());

@@ -27,6 +27,28 @@ export interface TerrainData {
   water: THREE.Mesh;
   /** 地标坐标（供小地图/任务标记接线，可选使用） */
   landmarks: { bridge: { x: number; z: number }; riverX: (z: number) => number };
+  /** 天气驱动（父级接线 tactical.weatherState → 此处）：雨涟漪/湿地面/阵风/尘卷强度 */
+  setWeather: (kind: 'clear' | 'gust' | 'rain', intensity?: number, windX?: number, windZ?: number) => void;
+  /** 炮声惊鸟：父级在开火/爆炸时调用，地面鸟群从 (x,z) 附近惊起 */
+  scareBirds: (x: number, z: number) => void;
+}
+
+/** 环境天气全局状态（Terrain/Props 共享，onBeforeRender 平滑过渡） */
+export const envState = {
+  kind: 'clear' as 'clear' | 'gust' | 'rain',
+  intensity: 0, windX: 1.2, windZ: 0.4,
+  rain: 0,        // 平滑后的降雨强度 0..1
+  gust: 0.35,     // 平滑后的阵风强度 0..1.4
+  scareAt: -1e9, scareX: 0, scareZ: 0,
+};
+(globalThis as any).__warEnvState = envState;
+export function setEnvironmentWeather(kind: 'clear' | 'gust' | 'rain', intensity = 0.6, windX = 1.2, windZ = 0.4) {
+  envState.kind = kind; envState.intensity = intensity;
+  envState.windX = windX; envState.windZ = windZ;
+}
+export function scareBirds(x: number, z: number) {
+  envState.scareAt = performance.now() * 0.001;
+  envState.scareX = x; envState.scareZ = z;
 }
 
 /** 粗指针（手机/平板）降密度：场景细节减半，桌面全量 */
@@ -396,6 +418,7 @@ export function createTerrain(scene: THREE.Scene, seed = 1337): TerrainData {
     tSand:   { value: sandTex.map },
     tDetail: { value: getPBR('grass', seed+9, 6).map }, // 低对比细节/宏观混合
     uTime: { value: 0 },
+    uRain: { value: 0 },
   };
   // 云影与天空云层同源漂移（onBeforeRender 更新 uniform，零额外 draw call）
   meshCloudUniform = uniforms.uTime;
@@ -433,6 +456,7 @@ export function createTerrain(scene: THREE.Scene, seed = 1337): TerrainData {
         varying vec3 vWPos;
         uniform sampler2D tGrass, tDirt, tRock, tSand, tDetail;
         uniform float uTime;
+        uniform float uRain;
         float chash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
         float cnoise(vec2 p){
           vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
@@ -499,12 +523,15 @@ export function createTerrain(scene: THREE.Scene, seed = 1337): TerrainData {
         float gWet = clamp(s.w * 0.72 + s.y * 0.34 + vInfo.w * 0.38 - vInfo.z * 0.22
           + wetSoil * 0.85 + vInfo2.y * vInfo2.x * 0.4 - dust * 0.5, 0.0, 1.0);
         float gScorch = vInfo.y * s.y;
+        // 降雨：全场湿透压暗+饱和，低洼/湿土积水反光（粗糙度阶段压到镜面）
+        diffuseColor.rgb *= 1.0 - uRain * 0.16;
+        gWet = clamp(gWet + uRain * (0.45 + wetSoil * 0.55), 0.0, 1.0);
       `)
       .replace('#include <roughnessmap_fragment>', `
         // 干草地哑光、湿泥/车辙带水光、岩石中等、焦土最哑；湿处同时压暗（真实湿土观感）
         float roughnessFactor = clamp(
           s.x*0.96 + s.y*mix(0.88, 0.42, gWet) + s.z*0.82 + s.w*0.94 + gScorch*0.1,
-          0.35, 1.0);
+          mix(0.35, 0.08, uRain * smoothstep(0.55, 0.95, gWet)), 1.0);
         diffuseColor.rgb *= 1.0 - gWet*0.07;
       `);
   };
@@ -516,7 +543,18 @@ export function createTerrain(scene: THREE.Scene, seed = 1337): TerrainData {
   mesh.onBeforeRender = (_r, _s, camera) => {
     const t = performance.now() * 0.001;
     if (meshCloudUniform) meshCloudUniform.value = t;
-    for (const s of windShaders) if (s.uniforms.uWindTime) s.uniforms.uWindTime.value = t;
+    // 天气平滑过渡：雨势/阵风缓入缓出，避免突变
+    const rainTarget = envState.kind === 'rain' ? Math.max(0.35, envState.intensity) : 0;
+    const gustTarget = envState.kind === 'gust' ? 0.7 + envState.intensity * 0.7
+      : envState.kind === 'rain' ? 0.55 : 0.35;
+    envState.rain += (rainTarget - envState.rain) * 0.012;
+    envState.gust += (gustTarget - envState.gust) * 0.01;
+    uniforms.uRain.value = envState.rain;
+    for (const s of windShaders) {
+      if (s.uniforms.uWindTime) s.uniforms.uWindTime.value = t;
+      if (s.uniforms.uGust) s.uniforms.uGust.value = envState.gust;
+      if (s.uniforms.uWindDir) s.uniforms.uWindDir.value.set(envState.windX, envState.windZ);
+    }
     if (camera) lodTick(camera as THREE.Camera);
   };
   group.add(mesh);
@@ -548,7 +586,10 @@ export function createTerrain(scene: THREE.Scene, seed = 1337): TerrainData {
   water.onBeforeRender = () => {
     const t = performance.now() * 0.001;
     waterNormal.offset.set(t * 0.006, t * 0.017);
-    waterMat.normalScale.setScalar(0.5 + Math.sin(t * 0.6) * 0.08);
+    // 雨天河面被雨点打碎：法线强度大增、透明度降（浑浊）
+    waterMat.normalScale.setScalar(0.5 + Math.sin(t * 0.6) * 0.08 + envState.rain * 0.85);
+    waterMat.opacity = 0.90 - envState.rain * 0.06;
+    waterMat.roughness = 0.07 + envState.rain * 0.10;
   };
   water.receiveShadow = false;
   group.add(water);
@@ -582,6 +623,7 @@ export function createTerrain(scene: THREE.Scene, seed = 1337): TerrainData {
   addRealismDetail(group, heightAt, seed, rng);
   addRoadMarkings(group, heightAt, seed);
   addBackdrop(group, seed, rng);
+  addMicroAmbience(group, heightAt, seed, rng);
   buildTrenchVisuals(group, heightAt, seed);
   buildProps(group, heightAt, seed, FIELD_SIZE / 2);
 
@@ -619,6 +661,8 @@ export function createTerrain(scene: THREE.Scene, seed = 1337): TerrainData {
     surfaceAt, slopeAt,
     moistureAt: (x: number, z: number) => moistureAt(x, z, seed, heightAt(x, z)),
     landmarks: { bridge: { x: riverCenterX(BRIDGE_Z), z: BRIDGE_Z }, riverX: riverCenterX },
+    setWeather: setEnvironmentWeather,
+    scareBirds,
   };
 }
 
@@ -744,18 +788,28 @@ class ChunkedInstances {
 
 // 风吹摆动：顶点 shader 按高度平方弯曲，相位取实例世界坐标形成风浪推进。
 // uniform 注册表由地形 mesh.onBeforeRender 每帧统一更新，零额外 draw call。
-const windShaders: { uniforms: Record<string, { value: number }> }[] = [];
+const windShaders: { uniforms: Record<string, { value: any }> }[] = [];
 function addWindSway(mat: THREE.Material, amp: number, heightRef: number) {
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uWindTime = { value: 0 };
     shader.uniforms.uWindAmp = { value: amp };
     shader.uniforms.uWindH = { value: heightRef };
+    shader.uniforms.uGust = { value: 0.35 };
+    shader.uniforms.uWindDir = { value: new THREE.Vector2(1.2, 0.4) };
     windShaders.push(shader as any);
-    shader.vertexShader = ('uniform float uWindTime; uniform float uWindAmp; uniform float uWindH;\n' + shader.vertexShader)
+    shader.vertexShader = ('uniform float uWindTime; uniform float uWindAmp; uniform float uWindH; uniform float uGust; uniform vec2 uWindDir; varying float vGustWave;\n' + shader.vertexShader)
       .replace('#include <begin_vertex>', `#include <begin_vertex>
+        vGustWave = 0.0;
         #ifdef USE_INSTANCING
           vec3 iPos = vec3(instanceMatrix[3][0], instanceMatrix[3][1], instanceMatrix[3][2]);
-          float gust = 0.65 + 0.35 * sin(uWindTime * 0.37 + iPos.x * 0.012 + iPos.z * 0.009);
+          // 阵风波前：沿风向推进的明暗/弯曲波锋扫过草浪麦浪（波前处弯曲最强、叶尖受光面翻转变亮）
+          vec2 wdir = normalize(uWindDir + vec2(0.001));
+          float frontPhase = dot(iPos.xz, wdir) * 0.055 - uWindTime * (1.6 + uGust * 2.2);
+          float front = pow(0.5 + 0.5 * sin(frontPhase), 3.0);
+          float front2 = pow(0.5 + 0.5 * sin(frontPhase * 0.37 + 1.7), 2.0);
+          vGustWave = front * (0.35 + uGust * 0.85) + front2 * uGust * 0.3;
+          float gust = (0.55 + 0.45 * sin(uWindTime * 0.37 + iPos.x * 0.012 + iPos.z * 0.009))
+                     * (0.6 + uGust * 0.9) * (0.55 + front * 1.15);
           float sway = (sin(uWindTime * 1.7 + iPos.x * 0.32 + iPos.z * 0.24)
                       + 0.5 * sin(uWindTime * 2.9 + iPos.x * 0.11 - iPos.z * 0.17)) * gust;
           float bendF = pow(clamp(position.y / uWindH, 0.0, 1.0), 2.0);
@@ -763,8 +817,11 @@ function addWindSway(mat: THREE.Material, amp: number, heightRef: number) {
           transformed.z += sway * bendF * uWindAmp * 0.55;
         #endif
       `);
+    shader.fragmentShader = ('varying float vGustWave;\n' + shader.fragmentShader)
+      .replace('#include <color_fragment>', `#include <color_fragment>
+        diffuseColor.rgb *= 1.0 + vGustWave * 0.22; // 阵风波前明暗浪（麦浪翻金/草浪泛光）`);
   };
-  mat.customProgramCacheKey = () => 'wind' + amp + '_' + heightRef;
+  mat.customProgramCacheKey = () => 'wind2_' + amp + '_' + heightRef;
 }
 
 function addGrass(group: THREE.Group, heightAt: (x:number,z:number)=>number, seed:number, rng:()=>number) {
@@ -2234,5 +2291,450 @@ export function createSky(scene: THREE.Scene, lowQuality = false): SkyBundle {
 
   // 线性雾：近处 280m 内零雾，700m 处仅约 1/3 雾化、地标清晰可辨，1500m 融入地平线
   scene.fog = new THREE.Fog(0xcfe0ec, 280, 1500);
+
+  // 太阳镜头光晕（低视角朝太阳时）：主辉光 + 两颗沿光轴的光斑，克制强度、雨天消失
+  const flareTex = softDiscTexture('rgba(255,244,214,1)', 'rgba(255,236,190,0)');
+  const mkFlare = (scale: number, opacity: number, color: number) => {
+    const m = new THREE.SpriteMaterial({
+      map: flareTex, color, transparent: true, opacity: 0,
+      blending: THREE.AdditiveBlending, depthWrite: false, depthTest: false, fog: false,
+    });
+    const s = new THREE.Sprite(m);
+    s.scale.setScalar(scale);
+    s.renderOrder = 20;
+    s.userData.baseOpacity = opacity;
+    scene.add(s);
+    return s;
+  };
+  const flareMain = mkFlare(190, 0.34, 0xfff2d4);
+  const flareGhost1 = mkFlare(46, 0.10, 0xbcd8ff);
+  const flareGhost2 = mkFlare(24, 0.08, 0xffd9a8);
+  const _camDir = new THREE.Vector3();
+  const prevHook2 = sky.onBeforeRender;
+  sky.onBeforeRender = (renderer, sceneArg, camera) => {
+    prevHook2?.call(sky, renderer, sceneArg, camera, sky.geometry, skyMat, null as any);
+    camera.getWorldDirection(_camDir);
+    const facing = Math.max(0, _camDir.dot(SUN_DIR));
+    const strength = Math.pow(facing, 6) * (1 - envState.rain * 0.92);
+    const sunPos = camera.position.clone().addScaledVector(SUN_DIR, 820);
+    flareMain.position.copy(sunPos);
+    (flareMain.material as THREE.SpriteMaterial).opacity = flareMain.userData.baseOpacity * strength;
+    const center = camera.position.clone().addScaledVector(_camDir, 820);
+    flareGhost1.position.copy(sunPos).lerp(center, 0.55);
+    flareGhost2.position.copy(sunPos).lerp(center, 0.82);
+    (flareGhost1.material as THREE.SpriteMaterial).opacity = flareGhost1.userData.baseOpacity * strength;
+    (flareGhost2.material as THREE.SpriteMaterial).opacity = flareGhost2.userData.baseOpacity * strength;
+    const vis = strength > 0.004;
+    flareMain.visible = flareGhost1.visible = flareGhost2.visible = vis;
+  };
   return { sky, sun, hemi };
+}
+
+// ===== 环境超拟真微细节（低视角近看）：雨涟漪/泥浆飞溅/尘卷/烟柱/昆虫/惊鸟/水面碎光 =====
+function softDiscTexture(inner = 'rgba(255,255,255,0.9)', outer = 'rgba(255,255,255,0)'): THREE.CanvasTexture {
+  const c = document.createElement('canvas'); c.width = c.height = 128;
+  const ctx = c.getContext('2d')!;
+  const g = ctx.createRadialGradient(64, 64, 2, 64, 64, 62);
+  g.addColorStop(0, inner); g.addColorStop(1, outer);
+  ctx.fillStyle = g; ctx.fillRect(0, 0, 128, 128);
+  return new THREE.CanvasTexture(c);
+}
+function smokePuffTexture(): THREE.CanvasTexture {
+  const c = document.createElement('canvas'); c.width = c.height = 128;
+  const ctx = c.getContext('2d')!;
+  // 多团叠加出翻滚烟团（受光左上亮、背光右下暗）
+  for (let i = 0; i < 26; i++) {
+    const a = Math.random() * Math.PI * 2, r = Math.random() * 34;
+    const x = 64 + Math.cos(a) * r, y = 64 + Math.sin(a) * r * 0.85;
+    const rad = 14 + Math.random() * 26;
+    const light = 0.55 + (64 - x + 64 - y) / 220;
+    const g = ctx.createRadialGradient(x, y, 1, x, y, rad);
+    g.addColorStop(0, `rgba(${Math.round(235 * light)},${Math.round(232 * light)},${Math.round(228 * light)},0.16)`);
+    g.addColorStop(1, 'rgba(120,118,115,0)');
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, rad, 0, 7); ctx.fill();
+  }
+  return new THREE.CanvasTexture(c);
+}
+
+function addMicroAmbience(group: THREE.Group, heightAt: (x: number, z: number) => number, seed: number, rng: () => number) {
+  const dummy = new THREE.Object3D();
+
+  // ---- 雨滴涟漪环：相机周围 130m 内水洼/河面/湿地面，环扩散+淡出（1 draw call，shader 驱动）----
+  {
+    const N = LOW_DETAIL ? 380 : 720;
+    const geo = new THREE.RingGeometry(0.42, 0.5, 20);
+    geo.rotateX(-Math.PI / 2);
+    const mat = new THREE.ShaderMaterial({
+      transparent: true, depthWrite: false,
+      uniforms: { uTime: { value: 0 }, uRain: { value: 0 } },
+      vertexShader: `
+        uniform float uTime;
+        varying float vFade;
+        float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1,311.7))) * 43758.5453); }
+        void main(){
+          vec4 ip = instanceMatrix * vec4(0.0,0.0,0.0,1.0);
+          float ph = hash(ip.xz);
+          float life = fract(uTime * (0.55 + ph * 0.5) + ph * 7.0);
+          float scale = 0.25 + life * 1.5;
+          vFade = (1.0 - life) * smoothstep(0.0, 0.12, life);
+          vec3 p = position * scale;
+          vec4 wp = modelMatrix * instanceMatrix * vec4(p, 1.0);
+          gl_Position = projectionMatrix * viewMatrix * wp;
+        }`,
+      fragmentShader: `
+        uniform float uRain;
+        varying float vFade;
+        void main(){
+          gl_FragColor = vec4(vec3(0.82, 0.88, 0.92), vFade * 0.5 * uRain);
+        }`,
+    });
+    const inst = new THREE.InstancedMesh(geo, mat, N);
+    inst.frustumCulled = false; inst.renderOrder = 3; inst.name = 'rain-ripples';
+    let cellX = 1e9, cellZ = 1e9;
+    const scatter = (cx: number, cz: number) => {
+      for (let i = 0; i < N; i++) {
+        // 偏向低洼湿地与河面：采样多次取湿度高者
+        let bx = cx, bz = cz, best = -1;
+        for (let k = 0; k < 3; k++) {
+          const x = cx + (rng() - 0.5) * 150, z = cz + (rng() - 0.5) * 150;
+          const m = moistureAt(x, z, seed, heightAt(x, z)) + (Math.abs(x - riverCenterX(z)) < 13 ? 0.8 : 0);
+          if (m > best) { best = m; bx = x; bz = z; }
+        }
+        const onRiver = Math.abs(bx - riverCenterX(bz)) < 13;
+        const y = onRiver ? heightAt(riverCenterX(bz), bz) + 1.62 : heightAt(bx, bz) + 0.07;
+        dummy.position.set(bx, y, bz);
+        dummy.rotation.set(0, rng() * 6.28, 0);
+        const s = 0.7 + rng() * 1.1;
+        dummy.scale.set(s, 1, s);
+        dummy.updateMatrix();
+        inst.setMatrixAt(i, dummy.matrix);
+      }
+      inst.instanceMatrix.needsUpdate = true;
+    };
+    inst.onBeforeRender = (_r, _s, camera) => {
+      mat.uniforms.uTime.value = performance.now() * 0.001;
+      mat.uniforms.uRain.value = envState.rain;
+      inst.visible = envState.rain > 0.03;
+      if (!inst.visible) return;
+      const cx = Math.round(camera.position.x / 40) * 40, cz = Math.round(camera.position.z / 40) * 40;
+      if (cx !== cellX || cz !== cellZ) { cellX = cx; cellZ = cz; scatter(cx, cz); }
+    };
+    group.add(inst);
+  }
+
+  // ---- 泥浆飞溅：雨天近地小泥点跳跃（Points，相机周围）----
+  {
+    const N = LOW_DETAIL ? 260 : 520;
+    const pos = new Float32Array(N * 3);
+    const ph = new Float32Array(N);
+    for (let i = 0; i < N; i++) {
+      pos[i * 3] = (rng() - 0.5) * 90; pos[i * 3 + 1] = 0; pos[i * 3 + 2] = (rng() - 0.5) * 90;
+      ph[i] = rng();
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geo.setAttribute('aPhase', new THREE.BufferAttribute(ph, 1));
+    const mat = new THREE.ShaderMaterial({
+      transparent: true, depthWrite: false,
+      uniforms: { uTime: { value: 0 }, uRain: { value: 0 }, uCam: { value: new THREE.Vector3() }, uGroundY: { value: 0 } },
+      vertexShader: `
+        attribute float aPhase;
+        uniform float uTime; uniform vec3 uCam; uniform float uGroundY;
+        varying float vA;
+        void main(){
+          float life = fract(uTime * (1.4 + aPhase) + aPhase * 9.0);
+          vec3 p = position;
+          p.x = uCam.x + mod(p.x + 45.0, 90.0) - 45.0;
+          p.z = uCam.z + mod(p.z + 45.0, 90.0) - 45.0;
+          p.y = uGroundY + life * (1.0 - life) * 0.55; // 抛物小跳
+          vA = 1.0 - life;
+          vec4 mv = viewMatrix * vec4(p, 1.0);
+          gl_PointSize = clamp(90.0 / -mv.z, 1.0, 5.0);
+          gl_Position = projectionMatrix * mv;
+        }`,
+      fragmentShader: `
+        uniform float uRain; varying float vA;
+        void main(){
+          vec2 d = gl_PointCoord - 0.5;
+          if (dot(d, d) > 0.25) discard;
+          gl_FragColor = vec4(vec3(0.30, 0.25, 0.18), vA * 0.75 * uRain);
+        }`,
+    });
+    const pts = new THREE.Points(geo, mat);
+    pts.frustumCulled = false; pts.renderOrder = 3; pts.name = 'mud-splash';
+    pts.onBeforeRender = (_r, _s, camera) => {
+      mat.uniforms.uTime.value = performance.now() * 0.001;
+      mat.uniforms.uRain.value = envState.rain;
+      (mat.uniforms.uCam.value as THREE.Vector3).copy(camera.position);
+      mat.uniforms.uGroundY.value = heightAt(camera.position.x, camera.position.z) + 0.05;
+      pts.visible = envState.rain > 0.05;
+    };
+    group.add(pts);
+  }
+
+  // ---- 尘卷风：焦土/土路上 3 个游走小旋风尘柱（锥体透明 shader 旋转条纹）----
+  {
+    const geo = new THREE.CylinderGeometry(1.9, 0.45, 13, 18, 6, true);
+    geo.translate(0, 6.5, 0);
+    const devils: { mesh: THREE.Mesh; mat: THREE.ShaderMaterial; cx: number; cz: number; r: number; sp: number; ph: number }[] = [];
+    const homes = [{ x: -30, z: -18 }, { x: 52, z: 26 }, { x: 8, z: -64 }];
+    for (const h of homes) {
+      const mat = new THREE.ShaderMaterial({
+        transparent: true, depthWrite: false, side: THREE.DoubleSide,
+        uniforms: { uTime: { value: 0 }, uAlpha: { value: 0.16 } },
+        vertexShader: `
+          varying vec2 vUv; varying float vY;
+          void main(){ vUv = uv; vY = uv.y;
+            gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+        fragmentShader: `
+          uniform float uTime; uniform float uAlpha;
+          varying vec2 vUv; varying float vY;
+          void main(){
+            float swirl = sin((vUv.x * 6.2831 * 3.0) + vY * 9.0 - uTime * 7.0);
+            float a = uAlpha * (0.45 + 0.55 * smoothstep(-0.4, 0.9, swirl))
+                    * smoothstep(0.0, 0.18, vY) * (1.0 - smoothstep(0.55, 1.0, vY));
+            gl_FragColor = vec4(vec3(0.62, 0.55, 0.43), a);
+          }`,
+      });
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.renderOrder = 4; mesh.name = 'dust-devil';
+      mesh.frustumCulled = false;
+      devils.push({ mesh, mat, cx: h.x, cz: h.z, r: 26 + rng() * 30, sp: 0.03 + rng() * 0.03, ph: rng() * 6.28 });
+      group.add(mesh);
+    }
+    devils[0].mesh.onBeforeRender = () => {
+      const t = performance.now() * 0.001;
+      for (const d of devils) {
+        const a = d.ph + t * d.sp;
+        const x = d.cx + Math.cos(a) * d.r + Math.sin(t * 0.11 + d.ph) * 14;
+        const z = d.cz + Math.sin(a * 1.3) * d.r * 0.7;
+        d.mesh.position.set(x, heightAt(x, z), z);
+        d.mesh.rotation.y = t * 2.6 + d.ph;
+        d.mesh.rotation.z = Math.sin(t * 0.7 + d.ph) * 0.06;
+        d.mat.uniforms.uTime.value = t;
+        // 雨天尘卷消散、阵风天增强
+        d.mat.uniforms.uAlpha.value = 0.15 * (1 - envState.rain * 0.9) * (0.5 + envState.gust * 0.8);
+        d.mesh.visible = envState.rain < 0.6;
+      }
+    };
+  }
+
+  // ---- 远景烟柱：城镇/残骸持续黑烟（实例化 billboard 烟团上升循环，1 draw call）----
+  {
+    const sources = [
+      { x: -90, z: 238, h: 52 }, { x: 60, z: -242, h: 58 }, { x: -150, z: -60, h: 40 },
+      { x: 130, z: 120, h: 36 }, { x: -40, z: 40, h: 44 }, { x: 96, z: -150, h: 38 },
+    ];
+    const PER = 16;
+    const N = sources.length * PER;
+    const geo = new THREE.PlaneGeometry(1, 1);
+    const phases = new Float32Array(N);
+    const mat = new THREE.ShaderMaterial({
+      transparent: true, depthWrite: false,
+      uniforms: { uTime: { value: 0 }, uTex: { value: smokePuffTexture() }, uWind: { value: new THREE.Vector2(1.2, 0.4) } },
+      vertexShader: `
+        attribute float aPhase;
+        uniform float uTime; uniform vec2 uWind;
+        varying vec2 vUv; varying float vLife;
+        void main(){
+          vUv = uv;
+          vec4 ip = instanceMatrix * vec4(0.0, 0.0, 0.0, 1.0);
+          float hgt = ip.y; // 实例 y 编码烟柱总高
+          float life = fract(uTime * 0.028 + aPhase);
+          vLife = life;
+          float size = mix(3.5, 15.0, life);
+          vec3 center = vec3(ip.x, 0.0, ip.z);
+          center.y = life * hgt;
+          center.xz += uWind * life * life * 26.0;      // 高空被风吹斜
+          center.x += sin(uTime * 0.4 + aPhase * 20.0 + life * 5.0) * (0.6 + life * 2.4);
+          // billboard：取相机右/上向量
+          vec3 right = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
+          vec3 up = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
+          float rot = aPhase * 6.28 + uTime * (0.05 + aPhase * 0.05) * sign(aPhase - 0.5);
+          vec2 c = position.xy;
+          c = mat2(cos(rot), -sin(rot), sin(rot), cos(rot)) * c;
+          vec3 wp = center + (right * c.x + up * c.y) * size;
+          // 实例矩阵平移只取 xz 与地面高（y 已编码柱高，地面高存于矩阵 w 列 z? 用 modelMatrix 原点修正）
+          wp.y += (modelMatrix * vec4(0.0,0.0,0.0,1.0)).y;
+          gl_Position = projectionMatrix * viewMatrix * vec4(wp, 1.0);
+        }`,
+      fragmentShader: `
+        uniform sampler2D uTex;
+        varying vec2 vUv; varying float vLife;
+        void main(){
+          vec4 tex = texture2D(uTex, vUv);
+          float a = tex.a * smoothstep(0.0, 0.14, vLife) * (1.0 - smoothstep(0.55, 1.0, vLife)) * 0.62;
+          vec3 col = mix(vec3(0.16, 0.15, 0.14), vec3(0.42, 0.41, 0.40), vLife) * (0.55 + tex.r * 0.8);
+          gl_FragColor = vec4(col, a);
+        }`,
+    });
+    const inst = new THREE.InstancedMesh(geo, mat, N);
+    inst.frustumCulled = false; inst.renderOrder = 5; inst.name = 'smoke-columns';
+    let idx = 0;
+    for (const s of sources) {
+      for (let i = 0; i < PER; i++) {
+        dummy.position.set(s.x + (rng() - 0.5) * 4, s.h, s.z + (rng() - 0.5) * 4);
+        dummy.rotation.set(0, 0, 0); dummy.scale.set(1, 1, 1);
+        dummy.updateMatrix();
+        inst.setMatrixAt(idx, dummy.matrix);
+        phases[idx] = i / PER + rng() * 0.03;
+        idx++;
+      }
+    }
+    geo.setAttribute('aPhase', new THREE.InstancedBufferAttribute(phases, 1));
+    inst.instanceMatrix.needsUpdate = true;
+    // 地面高基准：取第一源地面（各源高差小，烟团大可容忍；逐源地面高存不下时以此近似）
+    inst.position.y = heightAt(sources[0].x, sources[0].z);
+    inst.onBeforeRender = () => {
+      mat.uniforms.uTime.value = performance.now() * 0.001;
+      (mat.uniforms.uWind.value as THREE.Vector2).set(envState.windX, envState.windZ);
+    };
+    group.add(inst);
+  }
+
+  // ---- 水面太阳碎光：河面闪烁光点（朝太阳方向最亮，additive）----
+  {
+    const N = LOW_DETAIL ? 240 : 460;
+    const pos = new Float32Array(N * 3);
+    const ph = new Float32Array(N);
+    for (let i = 0; i < N; i++) {
+      const z = (rng() - 0.5) * 620;
+      const x = riverCenterX(z) + (rng() - 0.5) * 22;
+      pos[i * 3] = x; pos[i * 3 + 1] = heightAt(riverCenterX(z), z) + 1.66; pos[i * 3 + 2] = z;
+      ph[i] = rng();
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geo.setAttribute('aPhase', new THREE.BufferAttribute(ph, 1));
+    const mat = new THREE.ShaderMaterial({
+      transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+      uniforms: { uTime: { value: 0 }, uRain: { value: 0 } },
+      vertexShader: `
+        attribute float aPhase;
+        uniform float uTime;
+        varying float vA;
+        void main(){
+          float tw = sin(uTime * (2.0 + aPhase * 3.0) + aPhase * 80.0);
+          vA = pow(max(tw, 0.0), 6.0);
+          vec4 mv = modelViewMatrix * vec4(position, 1.0);
+          gl_PointSize = clamp(160.0 / -mv.z, 1.0, 7.0) * (0.6 + vA);
+          gl_Position = projectionMatrix * mv;
+        }`,
+      fragmentShader: `
+        uniform float uRain; varying float vA;
+        void main(){
+          vec2 d = gl_PointCoord - 0.5;
+          float fall = smoothstep(0.5, 0.0, length(d));
+          gl_FragColor = vec4(vec3(1.0, 0.95, 0.82), vA * fall * 0.85 * (1.0 - uRain * 0.8));
+        }`,
+    });
+    const pts = new THREE.Points(geo, mat);
+    pts.frustumCulled = false; pts.renderOrder = 2; pts.name = 'water-glitter';
+    pts.onBeforeRender = () => {
+      mat.uniforms.uTime.value = performance.now() * 0.001;
+      mat.uniforms.uRain.value = envState.rain;
+    };
+    group.add(pts);
+  }
+
+  // ---- 昆虫群：近草丛小飞虫（相机周围 40m，晴天）----
+  {
+    const N = LOW_DETAIL ? 160 : 340;
+    const pos = new Float32Array(N * 3);
+    const ph = new Float32Array(N);
+    for (let i = 0; i < N; i++) {
+      pos[i * 3] = (rng() - 0.5) * 80; pos[i * 3 + 1] = rng(); pos[i * 3 + 2] = (rng() - 0.5) * 80;
+      ph[i] = rng();
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    geo.setAttribute('aPhase', new THREE.BufferAttribute(ph, 1));
+    const mat = new THREE.ShaderMaterial({
+      transparent: true, depthWrite: false,
+      uniforms: { uTime: { value: 0 }, uCam: { value: new THREE.Vector3() }, uGroundY: { value: 0 }, uRain: { value: 0 } },
+      vertexShader: `
+        attribute float aPhase;
+        uniform float uTime; uniform vec3 uCam; uniform float uGroundY;
+        varying float vA;
+        void main(){
+          vec3 p = position;
+          p.x = uCam.x + mod(p.x + 40.0, 80.0) - 40.0;
+          p.z = uCam.z + mod(p.z + 40.0, 80.0) - 40.0;
+          float t = uTime * (1.5 + aPhase * 2.0) + aPhase * 60.0;
+          p.x += sin(t * 2.1) * 0.7; p.z += cos(t * 1.7) * 0.7;
+          p.y = uGroundY + 0.35 + position.y * 1.1 + sin(t * 3.3) * 0.22;
+          vec4 mv = viewMatrix * vec4(p, 1.0);
+          float dist = -mv.z;
+          vA = smoothstep(55.0, 18.0, dist);
+          gl_PointSize = clamp(46.0 / dist, 1.0, 3.5);
+          gl_Position = projectionMatrix * mv;
+        }`,
+      fragmentShader: `
+        uniform float uRain; varying float vA;
+        void main(){
+          vec2 d = gl_PointCoord - 0.5;
+          if (dot(d, d) > 0.25) discard;
+          gl_FragColor = vec4(vec3(0.16, 0.15, 0.10), vA * 0.8 * (1.0 - uRain));
+        }`,
+    });
+    const pts = new THREE.Points(geo, mat);
+    pts.frustumCulled = false; pts.renderOrder = 3; pts.name = 'insects';
+    pts.onBeforeRender = (_r, _s, camera) => {
+      mat.uniforms.uTime.value = performance.now() * 0.001;
+      mat.uniforms.uRain.value = envState.rain;
+      (mat.uniforms.uCam.value as THREE.Vector3).copy(camera.position);
+      mat.uniforms.uGroundY.value = heightAt(camera.position.x, camera.position.z);
+      pts.visible = envState.rain < 0.5;
+    };
+    group.add(pts);
+  }
+
+  // ---- 地面鸟群受惊起飞：平时隐于草丛/林缘，scareBirds 触发后盘旋上升再落回 ----
+  {
+    const N = 42;
+    const birdGeo = new THREE.BufferGeometry();
+    birdGeo.setAttribute('position', new THREE.BufferAttribute(new Float32Array([
+      -1.0, 0, 0.3, 0, 0.14, -0.1, -0.1, 0, -0.4,
+      1.0, 0, 0.3, 0.1, 0, -0.4, 0, 0.14, -0.1,
+    ]), 3));
+    birdGeo.computeVertexNormals();
+    const birdMat = new THREE.MeshBasicMaterial({ color: 0x23282b, side: THREE.DoubleSide, fog: true });
+    const inst = new THREE.InstancedMesh(birdGeo, birdMat, N);
+    inst.frustumCulled = false; inst.name = 'ground-birds';
+    const homes = Array.from({ length: N }, () => {
+      const x = -120 + rng() * 300, z = (rng() - 0.5) * 420;
+      return { x, z, y: heightAt(x, z) + 0.4, ph: rng() * 6.28, r: 14 + rng() * 30 };
+    });
+    const bd = new THREE.Object3D();
+    inst.onBeforeRender = () => {
+      const t = performance.now() * 0.001;
+      const since = t - envState.scareAt;
+      for (let i = 0; i < N; i++) {
+        const h = homes[i];
+        // 只有惊吓点 160m 内的鸟起飞
+        const near = Math.hypot(h.x - envState.scareX, h.z - envState.scareZ) < 170;
+        const fly = near && since > 0 && since < 16;
+        if (fly) {
+          const k = Math.min(1, since / 2.2);
+          const ease = 1 - Math.pow(1 - k, 3);
+          const settle = since > 11 ? Math.max(0, 1 - (since - 11) / 5) : 1;
+          const a = h.ph + since * (0.35 + (i % 5) * 0.05);
+          const cx = h.x + Math.cos(a) * h.r * ease, cz = h.z + Math.sin(a) * h.r * ease;
+          const cy = h.y + ease * settle * (16 + (i % 7) * 2.2) + Math.sin(t * 2 + i) * 0.8;
+          bd.position.set(cx, cy, cz);
+          bd.rotation.set(0, Math.atan2(-Math.sin(a), Math.cos(a)), Math.sin(t * 9 + i * 2.1) * 0.5);
+          const flap = 1 + Math.sin(t * 10 + i * 2.1) * 0.35;
+          bd.scale.set(flap * 0.85, 0.85, 0.85);
+        } else {
+          bd.position.set(h.x, h.y, h.z);
+          bd.rotation.set(0, h.ph, 0);
+          bd.scale.set(0.7, 0.55, 0.7); // 收翅栖地，草丛中若隐若现
+        }
+        bd.updateMatrix();
+        inst.setMatrixAt(i, bd.matrix);
+      }
+      inst.instanceMatrix.needsUpdate = true;
+    };
+    group.add(inst);
+  }
 }

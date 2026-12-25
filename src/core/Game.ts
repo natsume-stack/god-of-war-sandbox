@@ -601,7 +601,7 @@ export class Game {
     this.rig.update(realDt);
     this.effects.setCameraPosition?.(this.camera.position);
     const _w = this.tactical.weatherState?.();
-    if (_w) this.effects.setWeather?.(_w.kind, _w.intensity, _w.windX, _w.windZ);
+    if (_w) { this.effects.setWeather?.(_w.kind, _w.intensity, _w.windX, _w.windZ); this.terrain.setWeather?.(_w.kind, _w.intensity, _w.windX, _w.windZ); this.audio.setWeatherAudio?.(_w.kind, _w.intensity, Math.hypot(_w.windX,_w.windZ)); }
     const _shake = this.effects.consumeShake?.() ?? 0;
     if (_shake > 0.001 && this.settings.shake) {
       this.camera.position.y += (Math.random() - 0.5) * _shake;
@@ -617,6 +617,7 @@ export class Game {
       const breached = this.siege.states.some(s => s.breached) ? 0.35 : 0;
       this.audio.setIntensity?.(this.gameOver ? 0.1 : Math.min(1, engaged / 26 + breached));
     }
+    this.postfx.setHeatSources?.(this.effects.getHeatSources(this.camera));
     this.postfx.render(dt);
   };
 

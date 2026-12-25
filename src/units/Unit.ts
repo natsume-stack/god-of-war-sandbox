@@ -130,6 +130,23 @@ export class Unit {
   private turretVel = 0;       // 炮塔转向惯性
   trailTick = Math.random() * 0.2; // 尾迹/履带痕发射节流（Combat 驱动）
   private gunBaseRotX = 0;
+  // ===== 微动态状态 =====
+  throttle = 0;                 // 油门 0..1（排气黑烟/热浪接口）
+  exhaustHeat = 0;              // 排气热流强度 0..1（热浪系统读取）
+  mobilityDamage = 0;           // 履带/轮胎损伤 0..1（瘫痪姿态+偏航拖滞）
+  turretJam = 0;                // 炮塔卡死程度 0..1
+  private sceneRef: THREE.Scene;
+  private heave = 0; private heaveVel = 0;
+  private pitchVel = 0; private rollVel = 0;
+  private antennaBend = new THREE.Vector2(); private antennaVel = new THREE.Vector2();
+  private gaitPhase = Math.random() * 6.28;
+  private shoulderT = 0;
+  private exhaustPuffs: { s: THREE.Sprite; life: number; max: number; vel: THREE.Vector3 }[] = [];
+  private puffTick = 0;
+  private leakTrail: { m: THREE.Mesh; life: number }[] = [];
+  private leakTick = 0;
+  private fireSprites: THREE.Sprite[] = [];
+  private nowCache = 0;
 
   constructor(opts: SpawnOpts) {
     this.id = opts.id ?? _uid++;
@@ -198,6 +215,7 @@ export class Unit {
     this.muzzleFlash.visible = false;
     this.group.add(this.muzzleFlash);
 
+    this.sceneRef = opts.scene;
     opts.scene.add(this.group);
   }
 
@@ -229,6 +247,12 @@ export class Unit {
       out.add(dir.multiplyScalar(0.8));
     }
     return out;
+  }
+
+  /** 排气口世界坐标（热浪/尾焰系统接口） */
+  exhaustWorld(out: THREE.Vector3): THREE.Vector3 {
+    if (this.parts.exhaustPort) return this.parts.exhaustPort.getWorldPosition(out);
+    return out.copy(this.group.position);
   }
 
   applyDamage(amount: number, now: number): boolean {
@@ -289,7 +313,7 @@ export class Unit {
       let diff = desired - this.parts.turret.rotation.y;
       while (diff > Math.PI) diff -= Math.PI * 2;
       while (diff < -Math.PI) diff += Math.PI * 2;
-      const rate = this.def.id.startsWith('tank') ? 1.15 : 2.0;
+      const rate = (this.def.id.startsWith('tank') ? 1.15 : 2.0) * (1 - this.turretJam * 0.92);
       // 炮塔惯性：角速度弹簧趋近目标，起转/制动有重量感而非匀速贴合
       const desiredVel = THREE.MathUtils.clamp(diff * 3.2, -rate, rate);
       this.turretVel += (desiredVel - this.turretVel) * Math.min(1, dt * 5.5);
@@ -314,6 +338,7 @@ export class Unit {
   }
 
   update(dt: number, now: number, camQuat: THREE.Quaternion): void {
+    this.nowCache = now;
     this.t += dt;
     this.cooldown = Math.max(0, this.cooldown - dt);
 
@@ -451,10 +476,15 @@ export class Unit {
       const right = this.groundH(px + rx * 2.6, pz + rz * 2.6);
       const left = this.groundH(px - rx * 2.6, pz - rz * 2.6);
       const pitchT = THREE.MathUtils.clamp(Math.atan2(behind - ahead, 6.8), -0.3, 0.3);
-      const rollT = THREE.MathUtils.clamp(Math.atan2(right - left, 5.2), -0.26, 0.26);
-      const k = Math.min(1, dt * 4.5);
-      this.hullPitch += (pitchT - this.hullPitch) * k;
-      this.hullRoll += (rollT - this.hullRoll) * k;
+      const rollT = THREE.MathUtils.clamp(Math.atan2(right - left, 5.2), -0.26, 0.26)
+        + THREE.MathUtils.clamp(turnRate * this.speedNow * 0.006, -0.07, 0.07) // 转向离心侧倾
+        + this.mobilityDamage * 0.05 * (this.id % 2 ? 1 : -1); // 断履带塌陷侧倾
+      // 惯性弹簧：车体俯仰/侧倾有质量感，过坎后回弹振荡而非贴合地形
+      const stiff = 26 / Math.max(0.6, this.massTons() / 22);
+      this.pitchVel += ((pitchT - this.hullPitch) * stiff - this.pitchVel * 5.2) * dt;
+      this.rollVel += ((rollT - this.hullRoll) * stiff - this.rollVel * 5.2) * dt;
+      this.hullPitch += this.pitchVel * dt;
+      this.hullRoll += this.rollVel * dt;
     }
     // 悬挂：纵向加速度驱动俯仰弹簧（加速抬头、刹车点头），路面起伏叠加高频小振
     if (dt > 0 && !this.def.air && this.def.category !== 'infantry' && this.def.category !== 'structure') {
@@ -472,13 +502,46 @@ export class Unit {
         + (this.def.id === 'heli' ? Math.sin(this.t * 1.7 + this.id) * 0.018 : 0);
       this.group.rotation.z = this.hullRoll + (this.def.id === 'heli' ? Math.sin(this.t * 1.3 + this.id * 2.1) * 0.022 : 0);
     }
+    // 炮塔行进稳定：车体俯仰/侧倾时炮管反向补偿保持指向（双向稳定器近似）
+    if (this.parts.recoil) {
+      this.parts.recoil.rotation.x -= (this.pitchVel * 0.012 + this.suspVel * 0.01) * Math.min(1, dt * 8);
+    }
+    // 微动态驱动（悬挂/天线/排气/气动/受损）
+    const accelNow = dt > 0 ? THREE.MathUtils.clamp((this.speedNow - this.prevSpeed) / dt, -14, 14) : 0;
+    this.updateMicro(dt, accelNow, turnRate);
     // 步兵班组：移动时散开行进摆动，驻足交火时卧倒/低姿
     if (this.parts.squad) {
-      const proneTarget = this.state === 'attacking' && this.speedNow < 0.6 ? 1 : 0;
+      const suppressed = this.nowCache < this.jammedUntil || this.nowCache < this.slowUntil;
+      const proneTarget = this.state === 'attacking' && this.speedNow < 0.6 ? 1 : suppressed ? 0.55 : 0;
       this.proneK += (proneTarget - this.proneK) * Math.min(1, dt * 2.6);
-      const bob = this.state === 'moving' ? Math.abs(Math.sin(this.t * 7.5 + this.id)) * 0.09 : 0;
+      const moving = this.speedNow > 0.35;
+      // 步频随速度：慢走/快跑步幅步频同步，卧倒移动=爬行（低频大幅摆动）
+      const crawl = this.proneK > 0.6 && moving;
+      this.gaitPhase += dt * (crawl ? 3.4 : 4.6 + this.speedNow * 1.55);
+      const bob = moving ? Math.abs(Math.sin(this.gaitPhase)) * (crawl ? 0.03 : 0.09) : 0;
       this.parts.squad.position.y = bob - this.proneK * 0.5;
-      this.parts.squad.rotation.x = this.proneK * 0.36; // 向前俯身低姿射击
+      this.parts.squad.rotation.x = this.proneK * 0.36
+        + (suppressed ? 0.14 : 0) // 受压制蜷缩低头
+        + (moving && !crawl ? 0.07 : 0); // 行进前倾
+      this.parts.squad.rotation.z = moving ? Math.sin(this.gaitPhase) * 0.035 : 0;
+      // 主射手四肢步态（程序化模型；GLB 单兵无骨骼靠整组 bob/蜷缩）
+      const swing = moving ? Math.sin(this.gaitPhase) * (crawl ? 0.85 : 0.62) : 0;
+      if (this.parts.legL) this.parts.legL.rotation.x = swing;
+      if (this.parts.legR) this.parts.legR.rotation.x = -swing;
+      this.shoulderT = Math.max(0, this.shoulderT - dt);
+      const shoulderKick = this.shoulderT > 0 ? Math.sin((this.shoulderT / 0.22) * Math.PI) * 0.34 : 0;
+      if (this.parts.armL) this.parts.armL.rotation.x = -swing * 0.55 - this.proneK * 0.5;
+      if (this.parts.armR) this.parts.armR.rotation.x = swing * 0.55 - this.proneK * 0.5 - shoulderKick;
+      if (this.parts.weapon) {
+        this.parts.weapon.rotation.x = (moving ? Math.sin(this.gaitPhase * 2) * 0.045 : Math.sin(this.t * 1.6 + this.id) * 0.012)
+          - shoulderKick * 0.8;
+        const wz = (this.parts.weapon.userData.baseZ ??= this.parts.weapon.position.z) as number;
+        this.parts.weapon.position.z = wz - shoulderKick * 0.22; // 后坐顶肩
+      }
+      if (this.parts.backpack) {
+        this.parts.backpack.rotation.x = moving ? Math.sin(this.gaitPhase * 2 - 0.7) * 0.07 : Math.sin(this.t * 1.6 + this.id) * 0.015;
+        this.parts.backpack.position.y = 1.55 + (moving ? Math.abs(Math.sin(this.gaitPhase - 0.5)) * 0.045 : 0);
+      }
       const spread = 1 + (this.state === 'moving' ? 0.16 : 0.05);
       // 班组成员行进相位差：各自起伏/摆臂感/枪口晃动，不再整队同步上下
       if (this.parts.squadMembers) {
@@ -503,12 +566,210 @@ export class Unit {
     this.lastPos.copy(this.group.position);
   }
 
+
+  /** 微动态总驱动：悬挂/天线/排气/步态/气动/受损（每帧，dt 秒） */
+  private updateMicro(dt: number, accel: number, turnRate: number) {
+    const hpK = this.hp / this.maxHp;
+    const isVehicle = this.def.category === 'vehicle' || this.def.category === 'support';
+    // 油门/热流：加速大油门冒黑烟，巡航小油门，空中按速度
+    const throttleT = this.def.air
+      ? THREE.MathUtils.clamp(0.35 + this.speedNow / 40, 0, 1)
+      : THREE.MathUtils.clamp(Math.abs(accel) / 3.2 + this.speedNow / 26, 0, 1);
+    this.throttle += (throttleT - this.throttle) * Math.min(1, dt * 3.5);
+    this.exhaustHeat = this.throttle * (hpK < 0.3 ? 1.25 : 1);
+    // 受损等级：履带损伤与炮塔卡死随血量（确定性按 id 选侧）
+    this.mobilityDamage = isVehicle ? THREE.MathUtils.clamp((0.42 - hpK) / 0.42, 0, 1) : 0;
+    this.turretJam = this.parts.turret ? THREE.MathUtils.clamp((0.3 - hpK) / 0.3, 0, 1) : 0;
+
+    if (isVehicle) {
+      // 四角悬挂：采样四轮地形高度 → 垂向起伏弹簧（俯仰/侧倾已在主姿态弹簧化）
+      const heading = this.group.rotation.y;
+      const fx = Math.sin(heading), fz = Math.cos(heading);
+      const rx = fz, rz = -fx;
+      const px = this.group.position.x, pz = this.group.position.z;
+      const c = (a: number, b: number) => this.groundH(px + fx * a + rx * b, pz + fz * a + rz * b);
+      const avg = (c(3.2, 1.7) + c(3.2, -1.7) + c(-3.2, 1.7) + c(-3.2, -1.7)) / 4;
+      const base = this.groundH(px, pz);
+      const heaveT = THREE.MathUtils.clamp((avg - base) * 0.55, -0.22, 0.22)
+        - this.mobilityDamage * 0.14; // 断履带侧沉降
+      this.heaveVel += ((heaveT - this.heave) * 30 - this.heaveVel * 6.5) * dt;
+      this.heave += this.heaveVel * dt;
+      if (this.state !== 'deploying') this.group.position.y = base + this.heave;
+      // 负重轮独立贴地（程序化轮组；GLB 轮已合并，靠车体四角悬挂近似）
+      if (this.parts.wheelSpin && this.parts.wheelBaseY) {
+        this.parts.wheelSpin.forEach((w, i) => {
+          const local = w.position;
+          const wx = px + fx * local.z + rx * local.x;
+          const wz = pz + fz * local.z + rz * local.x;
+          const lift = THREE.MathUtils.clamp((this.groundH(wx, wz) - base) * 0.7, -0.3, 0.34);
+          const targetY = this.parts.wheelBaseY![i] + lift;
+          w.position.y += (targetY - w.position.y) * Math.min(1, dt * 14);
+        });
+      }
+      // 履带垂度：静止垂落、行进被张紧+颠簸抖动，断履带侧塌陷
+      if (this.parts.trackSag) {
+        const tension = Math.min(1, this.speedNow / 7);
+        this.parts.trackSag.forEach((seg, i) => {
+          const side = i < 3 ? -1 : 1;
+          const mid = i % 3 === 1 ? 1 : 0.45;
+          const broken = this.mobilityDamage > 0.55 && side === (this.id % 2 ? 1 : -1);
+          const droop = broken ? 0.34 : (0.13 * (1 - tension * 0.72) * mid)
+            + Math.sin(this.t * 13 + i * 2.1) * 0.02 * tension;
+          seg.position.y += ((1.18 - droop) - seg.position.y) * Math.min(1, dt * 10);
+          seg.rotation.x = broken ? 0.16 * side : Math.sin(this.t * 11 + i) * 0.02 * tension;
+        });
+      }
+      // 天线鞭动：速度拖曳弯曲 + 颠簸激励的弹簧摆动
+      if (this.parts.antennas) {
+        const excite = Math.min(1, this.speedNow / 8);
+        const targetX = THREE.MathUtils.clamp(accel * 0.02 + this.speedNow * 0.012, -0.05, 0.3);
+        const targetZ = THREE.MathUtils.clamp(-turnRate * this.speedNow * 0.02, -0.28, 0.28);
+        this.antennaVel.x += ((targetX - this.antennaBend.x) * 26 - this.antennaVel.x * 2.6
+          + Math.sin(this.t * 17 + this.id) * 2.2 * excite) * dt;
+        this.antennaVel.y += ((targetZ - this.antennaBend.y) * 26 - this.antennaVel.y * 2.6
+          + Math.cos(this.t * 15 + this.id * 2) * 2.0 * excite) * dt;
+        this.antennaBend.x += this.antennaVel.x * dt;
+        this.antennaBend.y += this.antennaVel.y * dt;
+        this.parts.antennas.forEach((a, i) => {
+          const k = 1 - i * 0.25;
+          a.rotation.x = this.antennaBend.x * k;
+          a.rotation.z = this.antennaBend.y * k;
+        });
+      }
+      this.updateExhaust(dt, accel);
+      this.updateDamageFx(dt, hpK);
+    }
+
+    if (this.def.air) {
+      // 翼面气动弹性：过载（转弯/拉起）翼尖上弯 + 高频颤振
+      const gLoad = THREE.MathUtils.clamp(Math.abs(turnRate) * this.speedNow * 0.012, 0, 0.16);
+      const flutter = Math.sin(this.t * 23 + this.id) * 0.008 * Math.min(1, this.speedNow / 30);
+      if (this.parts.wingL) this.parts.wingL.rotation.z = -(0.02 + gLoad + flutter);
+      if (this.parts.wingR) this.parts.wingR.rotation.z = 0.02 + gLoad - flutter;
+      // 舵面随机动：副翼差动（压坡度）、升降舵（俯仰率）、方向舵（偏航率）
+      const ail = THREE.MathUtils.clamp(turnRate * 0.55, -0.5, 0.5);
+      if (this.parts.aileronL) this.parts.aileronL.rotation.x = ail;
+      if (this.parts.aileronR) this.parts.aileronR.rotation.x = -ail;
+      if (this.parts.elevator) this.parts.elevator.rotation.x =
+        THREE.MathUtils.clamp(-accel * 0.03 - this.hullPitch * 0.8, -0.45, 0.45);
+      if (this.parts.rudder) this.parts.rudder.rotation.y =
+        THREE.MathUtils.clamp(turnRate * 0.7, -0.5, 0.5);
+      // 旋翼锥度：升力越大锥角越大（爬升/加速/转弯加载）
+      if (this.parts.rotorBlades) {
+        const cone = 0.035 + this.throttle * 0.05 + Math.abs(turnRate) * 0.03;
+        this.parts.rotorBlades.forEach((b) => { b.rotation.z = cone; });
+      }
+      if (this.parts.tailBlur) {
+        const m = (this.parts.tailBlur as THREE.Mesh).material as THREE.MeshBasicMaterial;
+        m.opacity = 0.14 + this.throttle * 0.1;
+        this.parts.tailBlur.scale.setScalar(0.96 + this.throttle * 0.07);
+      }
+      this.updateExhaust(dt, accel);
+      this.updateDamageFx(dt, hpK);
+    }
+  }
+
+  /** 排气黑烟：加速大油门浓黑、巡航淡灰（自有精灵池，不依赖 Effects） */
+  private updateExhaust(dt: number, accel: number) {
+    this.puffTick -= dt;
+    const rate = this.def.air ? 0.05 : accel > 0.7 ? 0.045 : this.throttle > 0.25 ? 0.11 : 0.3;
+    if (this.puffTick <= 0 && this.parts.exhaustPort && this.state !== 'deploying') {
+      this.puffTick = rate;
+      if (this.exhaustPuffs.length < 22) {
+        const dark = !this.def.air && accel > 0.7;
+        const mat = new THREE.SpriteMaterial({
+          map: smokeTex(), transparent: true, depthWrite: false,
+          color: dark ? 0x1c1e1c : 0x8a8d86, opacity: dark ? 0.5 : 0.22,
+        });
+        const s = new THREE.Sprite(mat);
+        const pos = new THREE.Vector3();
+        this.exhaustWorld(pos);
+        s.position.copy(pos);
+        s.scale.setScalar(this.def.air ? 0.7 : 0.45);
+        this.sceneRef.add(s);
+        const back = new THREE.Vector3(0, 0, -1).applyQuaternion(this.group.quaternion);
+        this.exhaustPuffs.push({
+          s, life: 0, max: this.def.air ? 0.7 : 1.15,
+          vel: back.multiplyScalar(this.def.air ? 9 : 2.2).add(new THREE.Vector3(0, 1.1, 0)),
+        });
+      }
+    }
+    for (let i = this.exhaustPuffs.length - 1; i >= 0; i--) {
+      const p = this.exhaustPuffs[i];
+      p.life += dt;
+      if (p.life >= p.max) {
+        this.sceneRef.remove(p.s);
+        (p.s.material as THREE.SpriteMaterial).dispose();
+        this.exhaustPuffs.splice(i, 1);
+        continue;
+      }
+      const k = p.life / p.max;
+      p.s.position.addScaledVector(p.vel, dt);
+      p.vel.multiplyScalar(1 - dt * 1.6);
+      p.vel.y += dt * 0.7;
+      p.s.scale.setScalar((this.def.air ? 0.7 : 0.45) + k * 2.1);
+      (p.s.material as THREE.SpriteMaterial).opacity *= 1 - dt * 2.4;
+    }
+  }
+
+  /** 受损：漏油拖痕（地面深色轨迹）+ 发动机舱起火（贴合部位火舌精灵） */
+  private updateDamageFx(dt: number, hpK: number) {
+    if (hpK < 0.45 && !this.def.air && this.speedNow > 0.8) {
+      this.leakTick -= dt;
+      if (this.leakTick <= 0) {
+        this.leakTick = 0.16;
+        if (this.leakTrail.length < 46) {
+          const m = new THREE.Mesh(leakGeo(), leakMat());
+          const px = this.group.position.x, pz = this.group.position.z;
+          m.position.set(px + (Math.random() - 0.5) * 0.8,
+            this.groundH(px, pz) + 0.045, pz + (Math.random() - 0.5) * 0.8);
+          m.rotation.set(-Math.PI / 2, 0, Math.random() * Math.PI);
+          m.scale.setScalar(0.7 + Math.random() * 0.9);
+          m.renderOrder = 1;
+          this.sceneRef.add(m);
+          this.leakTrail.push({ m, life: 0 });
+        }
+      }
+    }
+    for (let i = this.leakTrail.length - 1; i >= 0; i--) {
+      const l = this.leakTrail[i];
+      l.life += dt;
+      if (l.life > 26) { this.sceneRef.remove(l.m); this.leakTrail.splice(i, 1); }
+    }
+    // 起火：血量<28% 发动机舱/炮塔座圈火舌（3 股错位抖动）
+    const burning = hpK < 0.28;
+    if (burning && this.fireSprites.length === 0 && this.parts.enginePos) {
+      for (let i = 0; i < 3; i++) {
+        const mat = new THREE.SpriteMaterial({
+          map: smokeTex(), transparent: true, depthWrite: false,
+          color: i === 0 ? 0xffd27a : 0xff7a2a, opacity: 0.85,
+          blending: THREE.AdditiveBlending,
+        });
+        const s = new THREE.Sprite(mat);
+        s.position.copy(this.parts.enginePos).add(new THREE.Vector3((i - 1) * 0.5, 0.3, (i % 2) * 0.4 - 0.2));
+        s.scale.set(0.9, 1.5, 1);
+        this.group.add(s);
+        this.fireSprites.push(s);
+      }
+    } else if (!burning && this.fireSprites.length) {
+      for (const s of this.fireSprites) { this.group.remove(s); (s.material as THREE.SpriteMaterial).dispose(); }
+      this.fireSprites = [];
+    }
+    this.fireSprites.forEach((s, i) => {
+      const fl = 0.82 + Math.sin(this.t * 19 + i * 2.4 + this.id) * 0.28
+        + Math.sin(this.t * 31 + i) * 0.12;
+      s.scale.set(0.9 * fl, 1.55 * fl, 1);
+      (s.material as THREE.SpriteMaterial).opacity = 0.62 + fl * 0.28;
+    });
+  }
+
   flashMuzzle() {
     // 炮口焰由 Effects 公告板+火光承担，旧球体闪光停用（去卡通）
     this.flashT = 0;
     this.muzzleFlash.visible = false;
     this.recoilT = 0.3;
     this.kickT = 0.3;
+    this.shoulderT = 0.22;
   }
 
   dispose(scene: THREE.Scene) {
@@ -520,6 +781,39 @@ export class Unit {
       }
     });
   }
+}
+
+
+// 微动态共享资源：烟雾/火焰精灵纹理、漏油贴片
+let _smokeTex: THREE.Texture | null = null;
+function smokeTex(): THREE.Texture {
+  if (_smokeTex) return _smokeTex;
+  const c = document.createElement('canvas'); c.width = c.height = 96;
+  const ctx = c.getContext('2d')!;
+  for (let i = 0; i < 26; i++) {
+    const x = 48 + (Math.random() - 0.5) * 44, y = 48 + (Math.random() - 0.5) * 44;
+    const r = 10 + Math.random() * 22;
+    const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+    g.addColorStop(0, 'rgba(255,255,255,0.16)');
+    g.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = g;
+    ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill();
+  }
+  _smokeTex = new THREE.CanvasTexture(c);
+  return _smokeTex;
+}
+let _leakGeo: THREE.BufferGeometry | null = null;
+let _leakMat: THREE.Material | null = null;
+function leakGeo(): THREE.BufferGeometry {
+  if (!_leakGeo) _leakGeo = new THREE.CircleGeometry(0.85, 14);
+  return _leakGeo;
+}
+function leakMat(): THREE.Material {
+  if (!_leakMat) _leakMat = new THREE.MeshBasicMaterial({
+    color: 0x141210, transparent: true, opacity: 0.62, depthWrite: false,
+    polygonOffset: true, polygonOffsetFactor: -3,
+  });
+  return _leakMat;
 }
 
 const iconCache = new Map<string, THREE.Texture>();
