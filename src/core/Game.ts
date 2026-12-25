@@ -1,6 +1,7 @@
 // 游戏核心：场景装配、相机控制、部署交互、资源、模式、胜负、SDK 对接
 import * as THREE from 'three';
-import { createTerrain, createSky, FIELD_SIZE, TerrainData } from '../world/Terrain';
+import { createTerrain, createSky, FIELD_SIZE, TerrainData, roadDistance, riverCenterX } from '../world/Terrain';
+import { makeRng } from '../world/noise';
 import { Unit, OrderKind } from '../units/Unit';
 import { UnitDef, Team, DEF_BY_ID, DEPLOYABLES } from '../units/types';
 import { Effects } from '../systems/Effects';
@@ -17,6 +18,7 @@ import { CaptureZones, CaptureZone } from '../systems/CaptureZones';
 import { SiegeSystem } from '../systems/Siege';
 import { trenchCoverAt } from '../world/Trenches';
 import { BREACH_RATIO } from '../systems/Siege';
+import { preloadModels, cloneModel, ModelName } from '../units/ModelLoader';
 import { QualityGovernor, QualityMode, QualityState } from './Quality';
 
 export type GameMode = 'pve' | 'pvp' | 'sandbox';
@@ -192,6 +194,10 @@ export class Game {
   private hostIsBlue = true;
   private sandboxMode = false;
   private disposed = false;
+  private seed = 1337;
+  /** Blender 场景英雄模型组（废墟楼/松/阔叶）；reset 时保留，dispose 时仅摘除不释放共享几何/材质 */
+  private heroScenery: THREE.Group | null = null;
+  private heroSceneryPlaced = false;
   private camQuat = new THREE.Quaternion();
   private lastContestToast = 0;
   private strategicWarned = false;
@@ -207,6 +213,7 @@ export class Game {
   constructor(cfg: GameConfig) {
     this.mode = cfg.mode;
     this.difficulty = cfg.difficulty;
+    this.seed = cfg.seed;
     const container = cfg.container;
     const nativeDpr = window.devicePixelRatio || 1;
 
@@ -228,6 +235,17 @@ export class Game {
     this.sunLight = sky.sun;
     this.rig = new CameraRig(this.camera, this.renderer.domElement, this.terrain.heightAt, FIELD_SIZE / 2);
     this.postfx = new PostFX(this.renderer, this.scene, this.camera, container.clientWidth, container.clientHeight);
+    // Blender 高精 GLB 预加载（不阻塞开局，加载完新部署单位自动用高精模型）
+    preloadModels(20000).then(() => { if (!this.disposed) this.postfx.refreshAnisotropy?.(); });
+    // 场景英雄模型（废墟楼/松/阔叶）单独等完整加载再放置：不用超时竞速，
+    // 否则慢网下超时先到、模型后到也永远不会进场景。失败静默回退现有程序化场景，绝不白屏。
+    preloadModels(0, ['building_ruin', 'tree_pine', 'tree_broad'])
+      .then(() => {
+        if (this.disposed) return;
+        this.placeHeroScenery();
+        this.postfx.refreshAnisotropy?.();
+      })
+      .catch(() => { /* preloadModels 永不 reject，此处仅兜底 */ });
     // 画质调度器：按帧时间自适应像素比/后期/阴影，清晰与流畅自动平衡
     this.quality = new QualityGovernor({
       isMobile: this.isMobile,
@@ -394,6 +412,94 @@ export class Game {
     window.addEventListener('resize', this.onResize);
     window.addEventListener('orientationchange', this.onResize);
     window.visualViewport?.addEventListener('resize', this.onResize);
+  }
+
+  /**
+   * 放置 Blender 场景英雄模型（同一 Game 实例只放一次，reset 重开保留不叠加）。
+   * 数量克制：废墟楼 4（约 4.5 万面/座）、松 12（约 1 万面/棵）、阔叶 6（约 4.7 万面/棵），
+   * 克隆体共享模板几何/材质，静态件已在 ModelLoader 按材质合并（每实例约 3~9 个 draw call）。
+   * 锚点避开道路网、双 HQ（0,±294）、补给台地（118,±262）、补给点、桥与南北主干道（x=36）；
+   * 每实例再过一遍距离守卫，不合格直接跳过（宁缺毋滥，绝不堵通道）。朝向/抖动用 seeded RNG，
+   * 同 seed 每局一致。加载失败时 cloneModel 返回 null，静默保留程序化场景。
+   */
+  private placeHeroScenery() {
+    if (this.disposed || this.heroSceneryPlaced) return;
+    this.heroSceneryPlaced = true;
+    const rng = makeRng(this.seed + 9137);
+    const group = new THREE.Group();
+    group.name = 'hero-scenery';
+    const counts: Record<string, number> = {};
+
+    interface Site { name: ModelName; x: number; z: number; offsets: [number, number][] }
+    const sites: Site[] = [
+      // 废墟楼：南北城镇前缘（程序化楼群 z≈197 起，锚点 z=±186 在其外侧），
+      // 左右各一座夹主干道而不占道，作城镇门户地标
+      { name: 'building_ruin', x: -92, z: 186, offsets: [[0, 0]] },
+      { name: 'building_ruin', x: 92, z: 186, offsets: [[0, 0]] },
+      { name: 'building_ruin', x: -92, z: -186, offsets: [[0, 0]] },
+      { name: 'building_ruin', x: 92, z: -186, offsets: [[0, 0]] },
+      // 松树簇：西岸林带与东部林缘四角，簇内 3 棵错落
+      { name: 'tree_pine', x: -240, z: 128, offsets: [[0, 0], [-7, 5], [6.5, 6]] },
+      { name: 'tree_pine', x: 240, z: 148, offsets: [[0, 0], [7, 5], [-6.5, 6]] },
+      { name: 'tree_pine', x: -240, z: -140, offsets: [[0, 0], [-7, -5], [6.5, -6]] },
+      { name: 'tree_pine', x: 240, z: -148, offsets: [[0, 0], [7, -5], [-6.5, -6]] },
+      // 阔叶簇：河东岸与麦田东缘点缀，南北对角簇各 2 棵、另两处单棵
+      { name: 'tree_broad', x: -150, z: 134, offsets: [[0, 0], [-8, 5]] },
+      { name: 'tree_broad', x: 198, z: 130, offsets: [[0, 0]] },
+      { name: 'tree_broad', x: -146, z: -134, offsets: [[0, 0]] },
+      { name: 'tree_broad', x: 198, z: -130, offsets: [[0, 0], [8, -5]] },
+    ];
+
+    const clearOf = (name: ModelName, x: number, z: number): boolean => {
+      if (Math.abs(x) > 300 || Math.abs(z) > 300) return false;
+      // 道路留白按占地半径分级（废墟含瓦砾半宽约 7m，树冠半径约 3~3.5m）
+      if (roadDistance(x, z) < (name === 'building_ruin' ? 22 : name === 'tree_broad' ? 15 : 13)) return false;
+      if (Math.abs(x - riverCenterX(z)) < 24) return false; // 不入河道/桥头
+      const bridge = this.terrain.landmarks.bridge;
+      if (Math.hypot(x - bridge.x, z - bridge.z) < 70) return false;
+      for (const sgn of [1, -1]) {
+        if (Math.hypot(x, z - sgn * (FIELD_SIZE / 2 - 26)) < 55) return false; // HQ
+        if (Math.hypot(x - 118, z - sgn * 262) < 45) return false; // 补给台地
+      }
+      for (const zone of this.capture?.zones ?? []) {
+        if (Math.hypot(x - zone.x, z - zone.z) < zone.radius + 14) return false; // 补给点争夺圈外
+      }
+      return true;
+    };
+
+    for (const site of sites) {
+      for (const [ox, oz] of site.offsets) {
+        const x = site.x + ox + (rng() - 0.5) * 4;
+        const z = site.z + oz + (rng() - 0.5) * 4;
+        if (!clearOf(site.name, x, z)) continue;
+        const cloned = cloneModel(site.name);
+        if (!cloned) continue; // 未加载/失败：静默回退程序化场景
+        const g = cloned.group;
+        // 尺寸微差避免克隆感；换算后松约 9.3~11.1m、阔叶约 7.8~8.9m、废墟檐高约 8.6~9.5m
+        const s = site.name === 'building_ruin' ? 0.95 + rng() * 0.1
+          : site.name === 'tree_pine' ? 0.9 + rng() * 0.18
+          : 0.92 + rng() * 0.13;
+        g.scale.setScalar(s);
+        // 废墟与城镇街区同向（小角度抖动，南北侧互转 180°），树木全向随机
+        g.rotation.y = site.name === 'building_ruin'
+          ? (site.z > 0 ? 0 : Math.PI) + (rng() - 0.5) * 0.24
+          : rng() * Math.PI * 2;
+        if (site.name !== 'building_ruin') {
+          g.rotation.x = (rng() - 0.5) * 0.03;
+          g.rotation.z = (rng() - 0.5) * 0.03;
+        }
+        // 贴地并略沉入坡面，避免悬空/露底
+        g.position.set(x, this.terrain.heightAt(x, z) - 0.2, z);
+        group.add(g);
+        counts[site.name] = (counts[site.name] ?? 0) + 1;
+      }
+    }
+
+    if (group.children.length) {
+      this.heroScenery = group;
+      this.scene.add(group);
+    }
+    console.info('[hero-scenery] placed', counts);
   }
 
   private bindEvents() {
@@ -1901,6 +2007,12 @@ export class Game {
   dispose() {
     this.disposed = true;
     this.running = false;
+    // 英雄场景模型克隆体共享 ModelLoader 模板几何/材质：只摘除不 dispose，
+    // 否则会毁掉模板，后续 Game 实例/单位克隆将拿到已释放资源
+    if (this.heroScenery) {
+      this.scene.remove(this.heroScenery);
+      this.heroScenery = null;
+    }
     this.boxEl?.remove();
     this.rig.dispose();
     window.removeEventListener('resize', this.onResize);

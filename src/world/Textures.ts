@@ -30,8 +30,8 @@ const PALETTES: Record<TexKind, Palette> = {
   fabric:     { base:[78,88,70],  dark:[54,62,50],  light:[108,118,96],  accent:[124,128,104] },
 };
 
-// 256px 足够战术视角平铺，相比 512px 减少 4 倍像素计算与显存
-const SIZE = 256;
+// AAA 拉满：512px 程序化纹理（旧 256），近景地表/混凝土细节翻倍；生成成本约 4 倍但只在启动期、按 kind+repeat 缓存
+const SIZE = 512;
 const cache = new Map<string, PBRSet>();
 
 function clamp(v: number, a = 0, b = 255) { return v < a ? a : v > b ? b : v; }
@@ -46,17 +46,18 @@ function heightField(kind: TexKind, x: number, y: number, seed: number): number 
   const f1 = fbm(nx*6, ny*6, seed, 3);
   const f2 = fbm(nx*24, ny*24, seed+41, 2);
   const ridged = ridgedNoise(nx*10, ny*10, seed+97, 2);
+  const f3 = fbm(nx*72, ny*72, seed+613, 2); // 高频细节层：512px 下才分辨得出
   switch (kind) {
     case 'grass':
       // 草叶簇：低频起伏为主，高频只作轻微点缀（避免斑驳噪点）
-      return 0.14 + f1*0.42 + f2*0.26 + Math.abs(Math.sin(nx*72 + f1*8))*0.1;
+      return 0.12 + f1*0.4 + f2*0.24 + Math.abs(Math.sin(nx*72 + f1*8))*0.1 + f3*0.14;
     case 'dirt':
-      return 0.1 + f1*0.48 + f2*0.22 + ridged*0.12;
+      return 0.08 + f1*0.44 + f2*0.2 + ridged*0.12 + f3*0.16;
     case 'mud':
       return f1*0.55 + Math.pow(Math.abs(Math.sin(nx*40+f1*6)),6)*0.25 + f2*0.2;
     case 'concrete':
       // 混凝土：细孔 + 低频斑驳 + 裂纹
-      return 0.5 + (f1-0.5)*0.35 + (f2-0.5)*0.2 - crackField(nx,ny,seed)*0.25;
+      return 0.5 + (f1-0.5)*0.32 + (f2-0.5)*0.18 + (f3-0.5)*0.14 - crackField(nx,ny,seed)*0.25;
     case 'asphalt':
       return 0.5 + (f1-0.5)*0.2 + (f2-0.5)*0.3 + (valueNoise2(nx*180,ny*180,seed)-0.5)*0.15;
     case 'metal':
@@ -69,7 +70,7 @@ function heightField(kind: TexKind, x: number, y: number, seed: number): number 
     case 'sand':
       return 0.5 + Math.sin(nx*44+f1*4)*0.04 + (f1-0.5)*0.2 + (f2-0.5)*0.13;
     case 'rock':
-      return 0.5 + (ridged-0.5)*0.5 + (f1-0.5)*0.2 - crackField(nx,ny,seed+8)*0.2;
+      return 0.5 + (ridged-0.5)*0.46 + (f1-0.5)*0.18 + (f3-0.5)*0.16 - crackField(nx,ny,seed+8)*0.2;
     case 'fabric':
       return 0.5 + (Math.sin(nx*300)+Math.sin(ny*300))*0.04 + (f1-0.5)*0.2;
   }
@@ -119,7 +120,7 @@ export function getPBR(kind: TexKind, seed = 1, repeat = 1): PBRSet {
   }
 
   // 法线强度
-  const normalStrength = kind === 'rock' || kind === 'concrete' ? 2.6 : kind === 'metal' ? 1.2 : kind === 'grass' || kind === 'dirt' || kind === 'sand' ? 1.35 : 2.0;
+  const normalStrength = kind === 'rock' || kind === 'concrete' ? 3.1 : kind === 'metal' ? 1.35 : kind === 'grass' || kind === 'dirt' || kind === 'sand' ? 1.65 : 2.3;
 
   for (let y = 0; y < SIZE; y++) {
     for (let x = 0; x < SIZE; x++) {
@@ -173,7 +174,7 @@ export function getPBR(kind: TexKind, seed = 1, repeat = 1): PBRSet {
         if (dry > 0.52) col = mix3(col, [124,112,64], Math.min(0.58, (dry-0.52)*1.45));
       }
       // 细微颗粒
-      const grainAmp = kind === 'fabric' ? 8 : (kind === 'grass' || kind === 'dirt' || kind === 'sand' || kind === 'mud' ? 6 : 12);
+      const grainAmp = kind === 'fabric' ? 9 : (kind === 'grass' || kind === 'dirt' || kind === 'sand' || kind === 'mud' ? 7 : 13);
       const grain = (rng()-0.5) * grainAmp;
       aImg.data[i*4]   = clamp(col[0] + grain);
       aImg.data[i*4+1] = clamp(col[1] + grain);
@@ -224,7 +225,7 @@ export function getPBR(kind: TexKind, seed = 1, repeat = 1): PBRSet {
     const t = new THREE.CanvasTexture(c);
     t.wrapS = t.wrapT = THREE.RepeatWrapping;
     t.repeat.set(repeat, repeat);
-    t.anisotropy = 8; // 掠射角下地形/道路纹理更锐利，开销可忽略
+    t.anisotropy = 16; // AAA：各向异性拉满，掠射角地形/道路纹理锐利
     if (srgb) t.colorSpace = THREE.SRGBColorSpace;
     t.needsUpdate = true;
     return t;

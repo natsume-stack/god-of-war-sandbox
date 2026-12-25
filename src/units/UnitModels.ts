@@ -3,6 +3,8 @@ import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { UnitDef, Team, TEAM_COLOR } from './types';
+import { cloneModel, UNIT_MODEL_MAP } from './ModelLoader';
+export { preloadModels, isModelReady, MODEL_TRANSFORMS, UNIT_MODEL_MAP } from './ModelLoader';
 import { pbrMaterial, getPBR } from '../world/Textures';
 
 const geoCache = new Map<string, THREE.BufferGeometry>();
@@ -133,6 +135,10 @@ interface Parts {
   tracks?: THREE.Object3D[];
   recoil?: THREE.Object3D;
   lights?: THREE.Mesh[];
+  turretBasePos?: THREE.Vector3; // 炮塔枢轴初始位置（殉爆掀炮塔动画基准，GLB 与程序化通用）
+  recoilBasePos?: THREE.Vector3; // 炮管枢轴初始位置（后坐动画基准）
+  recoilDir?: THREE.Vector3;     // 后坐方向（炮管父空间，默认 +Z 的反向位移）
+  muzzleDir?: THREE.Vector3;     // 炮口朝向（mainGun 本地空间，默认 +Z）
   squad?: THREE.Group;   // 步兵班组根节点（卧倒/散开动画）
   squadMembers?: THREE.Object3D[]; // 班组成员（行进相位差动画）
 }
@@ -1178,6 +1184,34 @@ function mergeStatic(root: THREE.Object3D, keep: Set<THREE.Object3D>) {
 
 export function buildModel(def: UnitDef, team: Team): BuiltModel {
   const p: Parts = {};
+  // GLB 高精模型优先（Blender 产出）；未预加载/加载失败自动回退下方程序化模型
+  const glbName = UNIT_MODEL_MAP[def.id];
+  if (glbName) {
+    const cloned = cloneModel(glbName, team);
+    if (cloned) {
+      const group = cloned.group;
+      if (cloned.turret) {
+        p.turret = cloned.turret;
+        p.turretBasePos = cloned.turret.position.clone();
+      }
+      if (cloned.barrel) {
+        p.mainGun = cloned.barrel;
+        p.recoil = cloned.barrel;
+        p.mainGunBaseZ = cloned.barrel.position.z;
+        p.recoilBasePos = cloned.barrel.position.clone();
+        p.recoilDir = new THREE.Vector3(0, 0, 1);
+        p.muzzleDir = new THREE.Vector3(0, 0, 1);
+      }
+      if (cloned.rotor) p.rotor = cloned.rotor;
+      if (cloned.tailRotor) p.tailRotor = cloned.tailRotor;
+      // GLB 不做静态合并（保留 Blender 材质/节点结构）；接触阴影与程序化版一致
+      if (def.category !== 'aircraft') {
+        const [cw, cd] = def.category === 'structure' ? [9.5, 9.5] : [7.2, 8.6];
+        group.add(contactShadow(cw, cd, def.category === 'structure' ? 0.26 : 0.19));
+      }
+      return { group, parts: p };
+    }
+  }
   let group: THREE.Group;
   if (def.category === 'infantry' || def.id === 'engineer') {
     group = buildInfantry(def, team, p);
@@ -1202,7 +1236,13 @@ export function buildModel(def: UnitDef, team: Team): BuiltModel {
   } else {
     group = buildSupportVehicle(def, team, p);
   }
-  if (p.recoil) p.mainGunBaseZ = p.recoil.position.z;
+  if (p.recoil) {
+    p.mainGunBaseZ = p.recoil.position.z;
+    p.recoilBasePos = p.recoil.position.clone();
+    p.recoilDir = new THREE.Vector3(0, 0, 1);
+    p.muzzleDir = new THREE.Vector3(0, 0, 1);
+  }
+  if (p.turret) p.turretBasePos = p.turret.position.clone();
   // 合并静态部件：动画节点（炮塔/炮管/旋翼/雷达/负重轮/车灯）保持独立
   const keep = new Set<THREE.Object3D>();
   if (p.turret) keep.add(p.turret);
@@ -1234,3 +1274,6 @@ export function buildModel(def: UnitDef, team: Team): BuiltModel {
   }
   return { group, parts: p };
 }
+
+/** buildModel 别名（GLB 优先、程序化回退） */
+export const buildUnitModel = buildModel;

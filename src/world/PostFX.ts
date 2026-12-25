@@ -1,13 +1,18 @@
-// 渲染输出：low 直渲（保留 WebGL MSAA + ACES，移动端零额外开销）；
-// medium/high 走 EffectComposer：RenderPass → 轻量 Bloom → 色彩分级/暗角 → OutputPass。
-// Composer 渲染目标带 samples（WebGL2 MSAA），避免后期开启后边缘锯齿反而变差。
+// 渲染输出（AAA 结构升级，不再照顾低端机）：
+// low 直渲（WebGL MSAA + ACES）；medium/high 走 EffectComposer：
+//   RenderPass → GTAOPass（仅 high，环境光遮蔽）→ UnrealBloomPass（仅火光辉光）
+//   → 色彩分级 ShaderPass（线性 HDR 域）→ OutputPass（ACES+sRGB，唯一色彩转换点）
+//   → SMAAPass（sRGB 域边缘检测，补 MSAA 管不到的着色/镜面锯齿）。
+// Composer 渲染目标 HalfFloat + MSAA samples（high 4 / medium 2）。
 // 全部动态加载，不进首屏包。
 import * as THREE from 'three';
 
 type ComposerBundle = {
   composer: import('three/examples/jsm/postprocessing/EffectComposer.js').EffectComposer;
+  gtao: import('three/examples/jsm/postprocessing/GTAOPass.js').GTAOPass;
   bloom: import('three/examples/jsm/postprocessing/UnrealBloomPass.js').UnrealBloomPass;
   grade: import('three/examples/jsm/postprocessing/ShaderPass.js').ShaderPass;
+  smaa: import('three/examples/jsm/postprocessing/SMAAPass.js').SMAAPass;
 };
 
 // 色彩分级（线性 HDR 域，OutputPass 之前）：通透上午风格——提阴影、增饱和、轻 S 曲线、弱暗角。
@@ -61,16 +66,16 @@ export class PostFX {
   private bundleSamples = 0; // 当前 composer 渲染目标的 MSAA 采样数
   private loading = false;
   enabled = true;
-  // 桌面默认 medium（Bloom+分级），移动端默认 low 直渲保帧率；外部 setQuality 可覆盖
-  quality: 'low' | 'medium' | 'high' =
-    /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ? 'low' : 'medium';
-  gtaoEnabled = false; // 兼容旧字段
+  // 默认拉满 high（含移动端）；帧率扛不住由 QualityGovernor 阶梯降级，不再预先阉割
+  quality: 'low' | 'medium' | 'high' = 'high';
+  gtaoEnabled = true; // 与 quality 同步：high 时 GTAO 开启
 
   constructor(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.PerspectiveCamera, w: number, h: number) {
     this.renderer = renderer;
     this.scene = scene;
     this.camera = camera;
     this.width = w; this.height = h;
+    this.refreshAnisotropy();
     if (this.quality !== 'low') this.ensureComposer();
   }
 
@@ -103,6 +108,9 @@ export class PostFX {
   private applyQualityParams() {
     if (!this.bundle) return;
     const high = this.quality === 'high';
+    // GTAO 只在 high 开；medium 保留 Bloom+调色+SMAA
+    this.bundle.gtao.enabled = high;
+    this.gtaoEnabled = high;
     // Bloom 只给炮火/爆炸/日盘留辉光；上午场景整体更亮，阈值再抬高避免整屏发雾
     this.bundle.bloom.strength = high ? 0.28 : 0.18;
     this.bundle.bloom.radius = high ? 0.5 : 0.4;
@@ -115,12 +123,14 @@ export class PostFX {
     if (this.bundle || this.loading) return;
     this.loading = true;
     try {
-      const [{ EffectComposer }, { RenderPass }, { UnrealBloomPass }, { ShaderPass }, { OutputPass }] = await Promise.all([
+      const [{ EffectComposer }, { RenderPass }, { GTAOPass }, { UnrealBloomPass }, { ShaderPass }, { OutputPass }, { SMAAPass }] = await Promise.all([
         import('three/examples/jsm/postprocessing/EffectComposer.js'),
         import('three/examples/jsm/postprocessing/RenderPass.js'),
+        import('three/examples/jsm/postprocessing/GTAOPass.js'),
         import('three/examples/jsm/postprocessing/UnrealBloomPass.js'),
         import('three/examples/jsm/postprocessing/ShaderPass.js'),
         import('three/examples/jsm/postprocessing/OutputPass.js'),
+        import('three/examples/jsm/postprocessing/SMAAPass.js'),
       ]);
       if (this.quality === 'low') return; // 加载期间被切回 low，放弃
       // HalfFloat 保证 Bloom/分级在 HDR 域工作；samples 恢复 MSAA（medium 2x / high 4x）
@@ -132,14 +142,38 @@ export class PostFX {
       const composer = new EffectComposer(this.renderer, rt);
       composer.setPixelRatio(pr);
       composer.addPass(new RenderPass(this.scene, this.camera));
+      // GTAO 战场尺度（单位=米，战场 600m、相机远平面 2000）：
+      // radius 6m 只做车辆/建筑/战壕的接触遮蔽，不做大范围压暗；
+      // distanceExponent 1.6 采样向近处集中，thickness 2.5 容忍薄结构（墙/车体）；
+      // blendIntensity 0.72 克制强度，避免上午通透场景被 AO 发黑。
+      const gtao = new GTAOPass(this.scene, this.camera, this.width * pr, this.height * pr);
+      gtao.output = GTAOPass.OUTPUT.Default;
+      gtao.blendIntensity = 0.72;
+      gtao.updateGtaoMaterial({
+        radius: 6,
+        distanceExponent: 1.6,
+        thickness: 2.5,
+        distanceFallOff: 0.85,
+        scale: 1.0,
+        samples: 16,
+        screenSpaceRadius: false,
+      });
+      gtao.updatePdMaterial({ radius: 8, radiusExponent: 2, rings: 2, samples: 16 });
+      composer.addPass(gtao);
       const bloom = new UnrealBloomPass(new THREE.Vector2(this.width, this.height), 0.16, 0.42, 0.92);
       composer.addPass(bloom);
       const grade = new ShaderPass(GradeShader);
       grade.uniforms.uAspect.value = this.width / Math.max(1, this.height);
       composer.addPass(grade);
+      // OutputPass 是全链唯一 tone mapping + sRGB 转换点（three 0.170）；
+      // 它之前的 GTAO/Bloom/调色都在线性 HDR 域，无双重转换。
       composer.addPass(new OutputPass());
+      // SMAA 放在 OutputPass 之后：sRGB 域做边缘检测更准；
+      // 与 MSAA samples 叠加分工——MSAA 管几何边缘，SMAA 管着色/镜面锯齿。
+      const smaa = new SMAAPass(this.width * pr, this.height * pr);
+      composer.addPass(smaa);
       composer.setSize(this.width, this.height);
-      this.bundle = { composer, bloom, grade };
+      this.bundle = { composer, gtao, bloom, grade, smaa };
       this.bundleSamples = this.quality === 'high' ? 4 : 2;
       this.applyQualityParams();
     } catch {
@@ -167,7 +201,30 @@ export class PostFX {
     else this.renderer.render(this.scene, this.camera);
   }
 
+  /** 全场景纹理各向异性拉满（上限 16）：掠射角下地形/道路/屋顶纹理保持锐利。
+   *  构造时自动跑一次；新素材（Blender 模型等）入场后父级可再调用。 */
+  refreshAnisotropy() {
+    const max = Math.min(16, this.renderer.capabilities.getMaxAnisotropy());
+    if (max <= 1) return;
+    const seen = new Set<THREE.Texture>();
+    this.scene.traverse((o) => {
+      const mats = (o as THREE.Mesh).material as THREE.Material | THREE.Material[] | undefined;
+      if (!mats) return;
+      for (const m of Array.isArray(mats) ? mats : [mats]) {
+        for (const raw of Object.values(m as any)) {
+          const v = raw as THREE.Texture | null;
+          if (v && v.isTexture && !seen.has(v)) {
+            seen.add(v);
+            if (v.anisotropy !== max) { v.anisotropy = max; v.needsUpdate = true; }
+          }
+        }
+      }
+    });
+  }
+
   dispose() {
+    this.bundle?.gtao.dispose();
+    this.bundle?.smaa.dispose();
     this.bundle?.composer.dispose();
     this.bundle = null;
     this.bundleSamples = 0;

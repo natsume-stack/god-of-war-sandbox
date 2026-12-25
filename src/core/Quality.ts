@@ -1,7 +1,8 @@
-// 自适应画质调度器：起始即高清，帧率不达标时按“保清晰”顺序阶梯降级——
-// 先降 Bloom/后期档 → 阴影贴图尺寸 → 粒子量 → 最后才小步降 DPR（步进 0.07）。
-// 降级快（≥800ms 一档，严重掉帧跳两档），升级慢（需持续数秒余量，滞回防抖动）。
-import { deviceCapability } from '../platform/Platform';
+// 自适应画质调度器（AAA 拉满版，不考虑低端机）：所有模式起始即最高档
+// （DPR=min(native,2.5)、postfx high 含 GTAO、阴影 4096、粒子 1.3），
+// 移动端也不再预先阉割；只有持续明显掉帧才按“保清晰”顺序阶梯降级——
+// 先降粒子/阴影尺寸 → 关 GTAO（medium）→ 关后期 → 最后才小步降 DPR（步进 0.07）。
+// 降级阈值宽容（宁可 ~40fps 也不降清晰度），升级慢（滞回防抖动）。
 
 export type QualityMode = 'auto' | 'clarity' | 'balanced' | 'smooth';
 export type PostFxTier = 'high' | 'medium' | 'low';
@@ -33,9 +34,9 @@ interface Profile {
 
 const STORAGE_KEY = 'war-quality-mode';
 const DPR_STEP = 0.07;
-const DOWN_INTERVAL_MS = 800;    // 两次降级最小间隔，防闪烁
+const DOWN_INTERVAL_MS = 1400;   // 两次降级最小间隔（宽容：给瞬时负载尖峰恢复机会）
 const UP_HEADROOM_MS = 3500;     // 升级前需持续有余量的时长
-const WARMUP_MS = 1500;          // 启动/切模式后着色器编译期不判罚
+const WARMUP_MS = 2500;          // 启动/切模式后着色器编译期不判罚
 const SPIKE_MS = 250;            // 切后台/长卡顿尖峰直接丢弃
 
 function loadMode(): QualityMode {
@@ -48,7 +49,8 @@ function loadMode(): QualityMode {
 
 export class QualityGovernor {
   private isMobile: boolean;
-  private maxDpr: number; // 起始高清上限：桌面 min(native,2)，手机 min(native,1.75)
+  private nativeDpr: number;
+  private maxDpr: number; // 起始上限 min(native,2.5)，桌面/移动一视同仁
   private onChange: (s: QualityState) => void;
   private _mode: QualityMode;
   private profile: Profile;
@@ -67,7 +69,8 @@ export class QualityGovernor {
   constructor(opts: { isMobile: boolean; nativeDpr: number; onChange: (s: QualityState) => void }) {
     this.isMobile = opts.isMobile;
     const native = Math.max(1, opts.nativeDpr || 1);
-    this.maxDpr = Math.min(native, opts.isMobile ? 1.75 : 2);
+    this.nativeDpr = native;
+    this.maxDpr = Math.min(native, 2.5);
     this.onChange = opts.onChange;
     this._mode = loadMode();
     this.profile = this.profileFor(this._mode);
@@ -121,9 +124,9 @@ export class QualityGovernor {
     const targetMs = 1000 / this.profile.targetFps;
 
     // ---- 降级：快 ----
-    if (effMs > targetMs * 1.08 && this.tier < this.ladder.length - 1) {
+    if (effMs > targetMs * 1.18 && this.tier < this.ladder.length - 1) {
       if (this.elapsedMs - this.lastDownAt >= DOWN_INTERVAL_MS) {
-        const severe = effMs > targetMs * 1.7; // 如目标 55 只跑到 ~32fps 以下
+        const severe = effMs > targetMs * 2.1; // 严重掉帧才跳两档
         this.tier = Math.min(this.ladder.length - 1, this.tier + (severe ? 2 : 1));
         this.lastDownAt = this.elapsedMs;
         this.headroomMs = 0;
@@ -169,23 +172,15 @@ export class QualityGovernor {
   private profileFor(mode: QualityMode): Profile {
     const cap = this.maxDpr;
     switch (mode) {
-      case 'clarity': // 清晰优先：DPR 下限 1.25，≥40fps 不降
-        return { targetFps: 40, dprFloor: Math.min(1.25, cap), dprCap: cap, startTier: 0 };
-      case 'balanced':
-        return { targetFps: 55, dprFloor: Math.min(1.0, cap), dprCap: cap, startTier: this.isMobile ? 0 : 1 };
-      case 'smooth': // 流畅优先：起步就关后期、DPR 封顶略低，下限 0.75
-        return {
-          targetFps: 60, dprFloor: Math.min(0.75, cap),
-          dprCap: Math.min(cap, this.isMobile ? 1.35 : 1.5),
-          startTier: this.isMobile ? 1 : 4,
-        };
-      case 'auto': default: {
-        // 按设备能力初判起始档；之后与 balanced 同规则自适应
-        const score = deviceCapability(this.isMobile); // 0~1
-        if (score >= 0.6) return { targetFps: 55, dprFloor: Math.min(1.0, cap), dprCap: cap, startTier: 0 };
-        if (score >= 0.38) return { targetFps: 52, dprFloor: Math.min(1.0, cap), dprCap: cap, startTier: this.isMobile ? 1 : 2 };
-        return { targetFps: 48, dprFloor: Math.min(0.9, cap), dprCap: cap, startTier: this.isMobile ? 2 : 4 };
-      }
+      case 'clarity': // 清晰优先：DPR 上限 3、下限 1.5，≥36fps 不降
+        return { targetFps: 36, dprFloor: Math.min(1.5, cap), dprCap: Math.min(this.nativeDpr, 3), startTier: 0 };
+      case 'balanced': // 均衡也从最高档起步，目标放宽到 48
+        return { targetFps: 48, dprFloor: Math.min(1.0, cap), dprCap: cap, startTier: 0 };
+      case 'smooth': // 流畅优先：仍从 high 起步但目标 55、DPR 封顶 1.5
+        return { targetFps: 55, dprFloor: Math.min(0.75, cap), dprCap: Math.min(cap, 1.5), startTier: 0 };
+      case 'auto': default:
+        // 不再按设备能力预判降档：最高档起步，靠帧率自适应纠正
+        return { targetFps: 42, dprFloor: Math.min(1.0, cap), dprCap: cap, startTier: 0 };
     }
   }
 
@@ -194,22 +189,16 @@ export class QualityGovernor {
   private rebuildLadder(): void {
     const { dprCap, dprFloor } = this.profile;
     const top = Math.round(dprCap * 100) / 100;
-    const head: Rung[] = this.isMobile
-      ? [
-          { postfx: 'medium', shadows: true, shadowMapSize: 1024, particleScale: 1, pixelRatio: top },
-          { postfx: 'low', shadows: true, shadowMapSize: 1024, particleScale: 1, pixelRatio: top },
-          { postfx: 'low', shadows: true, shadowMapSize: 1024, particleScale: 0.7, pixelRatio: top },
-          { postfx: 'low', shadows: true, shadowMapSize: 512, particleScale: 0.55, pixelRatio: top },
-        ]
-      : [
-          { postfx: 'high', shadows: true, shadowMapSize: 2048, particleScale: 1, pixelRatio: top },
-          { postfx: 'medium', shadows: true, shadowMapSize: 2048, particleScale: 1, pixelRatio: top },
-          { postfx: 'medium', shadows: true, shadowMapSize: 1024, particleScale: 1, pixelRatio: top },
-          { postfx: 'medium', shadows: true, shadowMapSize: 1024, particleScale: 0.75, pixelRatio: top },
-          { postfx: 'low', shadows: true, shadowMapSize: 1024, particleScale: 0.75, pixelRatio: top },
-          { postfx: 'low', shadows: true, shadowMapSize: 1024, particleScale: 0.55, pixelRatio: top },
-          { postfx: 'low', shadows: true, shadowMapSize: 512, particleScale: 0.55, pixelRatio: top },
-        ];
+    // 统一阶梯（桌面/移动同档）：GTAO 与 4096 阴影保留到第 3 档才让步
+    const head: Rung[] = [
+      { postfx: 'high', shadows: true, shadowMapSize: 4096, particleScale: 1.3, pixelRatio: top },
+      { postfx: 'high', shadows: true, shadowMapSize: 4096, particleScale: 1.1, pixelRatio: top },
+      { postfx: 'high', shadows: true, shadowMapSize: 2048, particleScale: 1.0, pixelRatio: top },
+      { postfx: 'medium', shadows: true, shadowMapSize: 2048, particleScale: 1.0, pixelRatio: top },
+      { postfx: 'medium', shadows: true, shadowMapSize: 1024, particleScale: 0.85, pixelRatio: top },
+      { postfx: 'low', shadows: true, shadowMapSize: 1024, particleScale: 0.7, pixelRatio: top },
+      { postfx: 'low', shadows: true, shadowMapSize: 512, particleScale: 0.55, pixelRatio: top },
+    ];
     const rungs = [...head];
     // DPR 小步下降到模式下限
     let dpr = top;
@@ -220,7 +209,7 @@ export class QualityGovernor {
     if (rungs[rungs.length - 1].pixelRatio > dprFloor + 1e-6) {
       rungs.push({ postfx: 'low', shadows: true, shadowMapSize: 512, particleScale: 0.45, pixelRatio: dprFloor });
     }
-    // 末档：关阴影保命（clarity 下限高、档数少，也只在持续 <40fps 时才走到）
+    // 末档：关阴影保命（只在持续严重掉帧时才走到）
     rungs.push({ postfx: 'low', shadows: false, shadowMapSize: 512, particleScale: 0.35, pixelRatio: dprFloor });
     this.ladder = rungs;
   }

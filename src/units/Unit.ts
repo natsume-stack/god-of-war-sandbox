@@ -183,7 +183,7 @@ export class Unit {
   muzzleWorld(out: THREE.Vector3): THREE.Vector3 {
     if (this.parts.mainGun) {
       this.parts.mainGun.getWorldPosition(out);
-      const dir = new THREE.Vector3(0, 0, 1).applyQuaternion(this.parts.mainGun.getWorldQuaternion(new THREE.Quaternion()));
+      const dir = (this.parts.muzzleDir?.clone() ?? new THREE.Vector3(0, 0, 1)).applyQuaternion(this.parts.mainGun.getWorldQuaternion(new THREE.Quaternion()));
       out.add(dir.multiplyScalar(1.8 * this.def.scale));
     } else {
       out.copy(this.group.position).add(new THREE.Vector3(0, this.modelHeight() * 0.7 * this.def.scale, 0));
@@ -236,28 +236,41 @@ export class Unit {
 
   // 炮塔平滑瞄准 + 炮管俯仰（车体转向由 faceTowards 慢速跟随，炮塔先到位开火）
   aimAt(point: THREE.Vector3, dt: number) {
-    if (!this.parts.turret) return;
+    // 无炮塔节点（如 GLB 只给了 Barrel）时仍做炮管俯仰，不报错、不丢动画
+    if (!this.parts.turret && !this.parts.recoil) return;
     const dx = point.x - this.group.position.x;
     const dz = point.z - this.group.position.z;
     const dist = Math.hypot(dx, dz);
     if (dist < 0.5) return;
-    let desired = Math.atan2(dx, dz) - this.group.rotation.y;
-    while (desired > Math.PI) desired -= Math.PI * 2;
-    while (desired < -Math.PI) desired += Math.PI * 2;
-    let diff = desired - this.parts.turret.rotation.y;
-    while (diff > Math.PI) diff -= Math.PI * 2;
-    while (diff < -Math.PI) diff += Math.PI * 2;
-    const rate = this.def.id.startsWith('tank') ? 1.15 : 2.0;
-    // 炮塔惯性：角速度弹簧趋近目标，起转/制动有重量感而非匀速贴合
-    const desiredVel = THREE.MathUtils.clamp(diff * 3.2, -rate, rate);
-    this.turretVel += (desiredVel - this.turretVel) * Math.min(1, dt * 5.5);
-    this.parts.turret.rotation.y += THREE.MathUtils.clamp(this.turretVel * dt, -Math.abs(diff), Math.abs(diff));
+    if (this.parts.turret) {
+      let desired = Math.atan2(dx, dz) - this.group.rotation.y;
+      while (desired > Math.PI) desired -= Math.PI * 2;
+      while (desired < -Math.PI) desired += Math.PI * 2;
+      let diff = desired - this.parts.turret.rotation.y;
+      while (diff > Math.PI) diff -= Math.PI * 2;
+      while (diff < -Math.PI) diff += Math.PI * 2;
+      const rate = this.def.id.startsWith('tank') ? 1.15 : 2.0;
+      // 炮塔惯性：角速度弹簧趋近目标，起转/制动有重量感而非匀速贴合
+      const desiredVel = THREE.MathUtils.clamp(diff * 3.2, -rate, rate);
+      this.turretVel += (desiredVel - this.turretVel) * Math.min(1, dt * 5.5);
+      this.parts.turret.rotation.y += THREE.MathUtils.clamp(this.turretVel * dt, -Math.abs(diff), Math.abs(diff));
+    }
     if (this.parts.recoil) {
       const dy = (point.y + 1.2) - (this.group.position.y + this.modelHeight() * 0.75 * this.def.scale);
       const elev = THREE.MathUtils.clamp(Math.atan2(dy, dist), -0.09, 0.34);
       const targetRot = this.gunBaseRotX - elev * (this.def.indirect ? 0.35 : 1); // 间瞄武器保留仰角基准
       this.parts.recoil.rotation.x += (targetRot - this.parts.recoil.rotation.x) * Math.min(1, dt * 5);
     }
+  }
+
+  /** 炮管后坐位移：沿 recoilDir（默认 +Z）偏移，GLB/程序化通用 */
+  private setRecoilOffset(amt: number) {
+    const r = this.parts.recoil;
+    if (!r) return;
+    const base = this.parts.recoilBasePos;
+    const dir = this.parts.recoilDir ?? new THREE.Vector3(0, 0, 1);
+    if (base) r.position.copy(base).addScaledVector(dir, amt);
+    else r.position.z = (this.parts.mainGunBaseZ ?? 0) + amt;
   }
 
   update(dt: number, now: number, camQuat: THREE.Quaternion): void {
@@ -321,8 +334,9 @@ export class Unit {
           if (this.def.id.startsWith('tank') && this.id % 3 === 0) {
             const age = now - this.deadAt;
             const pop = Math.sin(Math.min(1, age / 1.15) * Math.PI);
-            this.parts.turret.position.y = 1.86 + pop * 2.6;
-            this.parts.turret.position.x = pop * 1.1;
+            const tb = this.parts.turretBasePos;
+            this.parts.turret.position.y = (tb?.y ?? 1.86) + pop * 2.6;
+            this.parts.turret.position.x = (tb?.x ?? 0) + pop * 1.1;
             this.parts.turret.rotation.z = pop * 0.85;
             this.parts.turret.rotation.y += dt * pop * 2.2;
           }
@@ -345,9 +359,9 @@ export class Unit {
       this.recoilT = Math.max(0, this.recoilT - dt);
       const k = this.recoilT / 0.3;
       const amp = this.def.category === 'vehicle' ? 0.62 : 0.3;
-      if (this.parts.recoil) this.parts.recoil.position.z = (this.parts.mainGunBaseZ ?? 0) - Math.sin(k * Math.PI) * amp;
+      if (this.parts.recoil) this.setRecoilOffset(-Math.sin(k * Math.PI) * amp);
     } else if (this.parts.recoil) {
-      this.parts.recoil.position.z = this.parts.mainGunBaseZ ?? 0;
+      this.setRecoilOffset(0);
     }
     this.kickT = Math.max(0, this.kickT - dt);
 
