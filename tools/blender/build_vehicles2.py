@@ -15,17 +15,38 @@ M['olive'] = mat("armor_olive", (0.20, 0.23, 0.13), 0.55, 0.3, CAMO)
 def stripe(parent, x, y, z, w=0.9):
     box("team_stripe", (x, y, z), (w, 0.06, 0.22), M['team'], bevel=0.01, parent=parent)
 
+def flat(o):
+    """Kill smooth shading: cyl caps otherwise shade like convex hemispheres."""
+    for poly in o.data.polygons: poly.use_smooth = False
+    return o
+
+def bore(parent, x, y_face, z, r_out, r_in):
+    """Recessed muzzle: rim ring proud of face, dark bore disc set back inside."""
+    flat(cyl("muzzle_ring", (x, y_face-0.05, z), r_out, 0.16, M['dark'], rot=(math.pi/2, 0, 0), verts=18, parent=parent))
+    cyl("bore_sleeve", (x, y_face-0.16, z), r_in, 0.3, M['rubber'], rot=(math.pi/2, 0, 0), verts=14, parent=parent)
+    flat(cyl("bore_disc", (x, y_face-0.30, z), r_in, 0.03, M['rubber'], rot=(math.pi/2, 0, 0), verts=14, parent=parent))
+
+def strut(p1, p2, r, m, parent):
+    """Cylinder exactly between two points (hydraulics, guy wires, brackets)."""
+    from mathutils import Vector
+    a, b = Vector(p1), Vector(p2); d = b - a
+    o = cyl("strut", tuple((a+b)/2), r, d.length, m, verts=10, parent=parent)
+    o.rotation_mode = 'QUATERNION'
+    o.rotation_quaternion = Vector((0, 0, 1)).rotation_difference(d.normalized())
+    return o
+
 def wheel(x, y, r, w, parent):
-    cyl("tire", (x, y, r), r, w, M['rubber'], rot=(0, math.pi/2, 0), verts=28, parent=parent)
-    cyl("rim", (x, y, r), r*0.55, w*1.04, M['armor'], rot=(0, math.pi/2, 0), verts=20, parent=parent)
-    cyl("hub", (x, y, r), r*0.2, w*1.18, M['dark'], rot=(0, math.pi/2, 0), verts=12, parent=parent)
-    for k in range(8):  # bolts
+    cz = r + 0.055  # tread block corners land at z~=0
+    cyl("tire", (x, y, cz), r, w, M['rubber'], rot=(0, math.pi/2, 0), verts=28, parent=parent)
+    flat(cyl("rim", (x, y, cz), r*0.55, w*1.04, M['armor'], rot=(0, math.pi/2, 0), verts=20, parent=parent))
+    cyl("hub", (x, y, cz), r*0.2, w*1.18, M['dark'], rot=(0, math.pi/2, 0), verts=12, parent=parent)
+    for k in range(8):
         a = k*math.pi/4
-        cyl("bolt", (x + (w*0.55 if x > 0 else -w*0.55), y+math.cos(a)*r*0.38, r+math.sin(a)*r*0.38),
+        cyl("bolt", (x + (w*0.55 if x > 0 else -w*0.55), y+math.cos(a)*r*0.38, cz+math.sin(a)*r*0.38),
             0.035, 0.05, M['steel'], rot=(0, math.pi/2, 0), verts=8, parent=parent)
-    for k in range(18):  # tread blocks
+    for k in range(18):
         a = k*math.pi/9
-        box("tread", (x, y+math.cos(a)*r*0.99, r+math.sin(a)*r*0.99), (w*0.92, 0.16, 0.09),
+        box("tread", (x, y+math.cos(a)*r*0.96, cz+math.sin(a)*r*0.96), (w*0.92, 0.16, 0.08),
             M['rubber'], rot=(-a, 0, 0), bevel=0.015, parent=parent)
 
 def rws(x, y, z, parent, gun_len=1.6):
@@ -88,7 +109,8 @@ def tank_light():
         box("fender", (1.45*s, 0, 1.16), (0.45, 6.2, 0.06), M['armor'], bevel=0.02, parent=root)
         # APS radar panels on hull sides
         box("aps_panel", (1.62*s, 1.9, 1.05), (0.08, 0.85, 0.55), M['dark'], bevel=0.02, parent=root)
-        box("aps_face", (1.67*s, 1.9, 1.05), (0.03, 0.7, 0.42), M['glass'], parent=root)
+        box("aps_face", (1.67*s, 1.9, 1.05), (0.03, 0.7, 0.42), M['dark'], parent=root)
+        box("aps_strip", (1.69*s, 1.9, 1.18), (0.02, 0.6, 0.1), M['glass'], parent=root)
         for i in range(3):
             cyl("aps_launcher", (1.55*s, 1.35-i*0.22, 1.38), 0.06, 0.4, M['dark'],
                 rot=(math.radians(50), 0, s*math.radians(25)), verts=10, parent=root)
@@ -104,7 +126,7 @@ def tank_light():
     box("turret_roof", (0, -0.25, 0.66), (1.65, 1.9, 0.12), M['armor'], bevel=0.04, parent=tur)
     for s in (-1, 1):  # APS radar plates turret corners
         box("aps_turret", (1.02*s, 0.95, 0.4), (0.07, 0.7, 0.5), M['dark'], rot=(0, 0, s*math.radians(-14)), bevel=0.02, parent=tur)
-        box("aps_turret_face", (1.07*s, 0.98, 0.4), (0.03, 0.56, 0.38), M['glass'], rot=(0, 0, s*math.radians(-14)), parent=tur)
+        box("aps_turret_face", (1.07*s, 0.98, 0.4), (0.03, 0.56, 0.38), M['dark'], rot=(0, 0, s*math.radians(-14)), parent=tur)
         for i in range(4):
             box("era_side", (1.04*s, 0.55-i*0.4, 0.34), (0.08, 0.36, 0.3), M['era'], bevel=0.015, parent=tur)
     cyl("cupola", (-0.45, -0.3, 0.8), 0.3, 0.2, M['armor'], verts=18, parent=tur)
@@ -123,7 +145,7 @@ def tank_light():
     cyl("fume_extractor", (0, 3.95, 0), 0.14, 0.55, M['armor'], rot=(math.pi/2, 0, 0), verts=18, parent=bar)
     cyl("barrel_tip", (0, 4.75, 0), 0.085, 1.1, M['steel'], rot=(math.pi/2, 0, 0), verts=16, parent=bar)
     cyl("muzzle_brake", (0, 5.35, 0), 0.125, 0.3, M['dark'], rot=(math.pi/2, 0, 0), verts=16, parent=bar)
-    cyl("bore", (0, 5.52, 0), 0.07, 0.04, M['rubber'], rot=(math.pi/2, 0, 0), verts=14, parent=bar)
+    flat(cyl("bore", (0, 5.46, 0), 0.07, 0.03, M['rubber'], rot=(math.pi/2, 0, 0), verts=14, parent=bar))
     return root
 
 def tank_heavy():
@@ -157,11 +179,13 @@ def tank_heavy():
     for s in (-1, 1):
         for i in range(5):
             box("era_side", (1.38*s, 1.3-i*0.46, 0.5), (0.1, 0.42, 0.4), M['era'], bevel=0.015, parent=tur)
-        # rear slat armor cage
-        for i in range(6):
-            box("slat_v", (1.35*s, -1.95, 0.18+i*0.17), (0.05, 0.05, 0.9), M['dark'], parent=tur)
+        # rear side slat cage panel: verticals spaced along Y, rails along Y
         for i in range(4):
-            box("slat_h", (1.35*s, -1.95, 0.25+i*0.28), (0.05, 0.75, 0.05), M['dark'], parent=tur)
+            box("slat_v", (1.42*s, -1.62-i*0.24, 0.55), (0.05, 0.05, 1.0), M['dark'], parent=tur)
+        for i in range(4):
+            box("slat_h", (1.42*s, -1.98, 0.18+i*0.26), (0.05, 0.82, 0.05), M['dark'], parent=tur)
+        strut((1.3*s, -1.6, 0.95), (1.42*s, -1.62, 1.02), 0.03, M['dark'], tur)
+        strut((1.3*s, -1.6, 0.2), (1.42*s, -1.62, 0.14), 0.03, M['dark'], tur)
     for i in range(11):  # rear cage bars
         box("cage_bar", (-1.25+i*0.25, -2.32, 0.55), (0.05, 0.05, 1.0), M['dark'], parent=tur)
     box("cage_top", (0, -2.32, 1.06), (2.6, 0.05, 0.05), M['dark'], parent=tur)
@@ -189,7 +213,7 @@ def tank_heavy():
     cyl("fume_extractor", (0, 3.75, 0), 0.195, 0.68, M['armor'], rot=(math.pi/2, 0, 0), verts=20, parent=bar)
     cyl("barrel_tip", (0, 4.55, 0), 0.12, 0.95, M['steel'], rot=(math.pi/2, 0, 0), verts=18, parent=bar)
     cyl("muzzle_brake", (0, 5.1, 0), 0.175, 0.38, M['dark'], rot=(math.pi/2, 0, 0), verts=18, parent=bar)
-    cyl("bore", (0, 5.3, 0), 0.095, 0.04, M['rubber'], rot=(math.pi/2, 0, 0), verts=16, parent=bar)
+    flat(cyl("bore", (0, 5.24, 0), 0.095, 0.03, M['rubber'], rot=(math.pi/2, 0, 0), verts=16, parent=bar))
     return root
 
 def truck_cab(root, y=3.1, m=None):
@@ -223,27 +247,34 @@ def mlrs():
         box("mudguard", (1.25*s, -2.3, 1.18), (0.55, 2.9, 0.07), M['armor'], bevel=0.02, parent=root)
         box("storage", (1.15*s, 0.9, 1.05), (0.45, 1.6, 0.6), M['armor'], bevel=0.03, parent=root)
         # hydraulic stabilizer legs (deployed)
-        cyl("leg_outer", (1.45*s, -3.85, 0.85), 0.09, 1.1, M['steel'], rot=(0, s*math.radians(24), 0), verts=12, parent=root)
-        cyl("leg_inner", (1.68*s, -3.85, 0.38), 0.065, 0.85, M['dark'], rot=(0, s*math.radians(24), 0), verts=10, parent=root)
+        strut((1.35*s, -3.85, 1.28), (1.62*s, -3.85, 0.62), 0.09, M['steel'], root)
+        strut((1.62*s, -3.85, 0.62), (1.82*s, -3.85, 0.13), 0.065, M['dark'], root)
         cyl("leg_foot", (1.82*s, -3.85, 0.06), 0.3, 0.1, M['dark'], verts=16, parent=root)
     tur = empty("Turret", (0, -1.55, 1.45), root)
     cyl("turntable", (0, 0, 0.12), 1.05, 0.28, M['dark'], verts=24, parent=tur)
     box("pedestal", (0, 0, 0.45), (1.7, 2.2, 0.5), M['armor'], bevel=0.05, parent=tur)
     for s in (-1, 1):
         box("trunnion", (1.05*s, 0.55, 0.95), (0.22, 0.7, 1.1), M['armor'], bevel=0.04, parent=tur)
-        cyl("lift_cylinder", (0.85*s, -0.55, 0.75), 0.09, 1.5, M['steel'], rot=(math.radians(38), 0, 0), verts=12, parent=tur)
+        strut((0.85*s, -0.35, 0.42), (0.85*s, 1.55, 1.28), 0.09, M['steel'], tur)
+        strut((0.85*s, 1.55, 1.28), (0.85*s, 1.95, 1.62), 0.06, M['dark'], tur)
     stripe(tur, 0, -1.15, 0.5, 1.2)
     bar = empty("Barrel", (0, 0.55, 1.05), tur)
-    bar.rotation_euler = (math.radians(-38), 0, 0)  # elevated launch position
-    box("launcher_frame", (0, 0.9, 0), (2.35, 3.4, 0.18), M['dark'], bevel=0.03, parent=bar)
-    for i in range(10):  # 40 tubes: 10 cols x 4 rows
+    bar.rotation_euler = (math.radians(38), 0, 0)  # +X rotation lifts +Y muzzle up
+    # cradle rails under tube bundle (no solid plate slicing through tubes)
+    for s in (-1, 1):
+        box("cradle_rail", (1.18*s, 1.15, -0.62), (0.14, 4.3, 0.16), M['dark'], bevel=0.02, parent=bar)
+    box("cradle_cross", (0, -0.85, -0.62), (2.5, 0.16, 0.16), M['dark'], bevel=0.02, parent=bar)
+    for i in range(10):  # 40 long tubes: 10 cols x 4 rows, muzzle face y=3.25
         for j in range(4):
-            x = -1.02 + i*0.227; z = -0.42 + j*0.28
-            cyl("rocket_tube", (x, 0.95, z), 0.105, 3.3, M['armor'], rot=(math.pi/2, 0, 0), verts=14, parent=bar)
-            cyl("tube_muzzle", (x, 2.62, z), 0.11, 0.08, M['dark'], rot=(math.pi/2, 0, 0), verts=14, parent=bar)
-            cyl("tube_bore", (x, 2.67, z), 0.088, 0.04, M['rubber'], rot=(math.pi/2, 0, 0), verts=12, parent=bar)
-    for i in range(5):
-        box("frame_band", (0, -0.35+i*0.75, 0), (2.42, 0.12, 1.32), M['dark'], bevel=0.02, parent=bar)
+            x = -1.08 + i*0.24; z = -0.45 + j*0.30
+            cyl("rocket_tube", (x, 1.15, z), 0.105, 4.2, M['armor'], rot=(math.pi/2, 0, 0), verts=14, parent=bar)
+            bore(bar, x, 3.25, z, 0.115, 0.088)
+            flat(cyl("tube_base", (x, -0.97, z), 0.11, 0.06, M['dark'], rot=(math.pi/2, 0, 0), verts=14, parent=bar))
+    for yy in (-0.6, 1.15, 2.9):  # band frames: top/bottom/side rails around bundle
+        box("band_top", (0, yy, 0.62), (2.52, 0.13, 0.1), M['dark'], bevel=0.02, parent=bar)
+        box("band_bottom", (0, yy, -0.62), (2.52, 0.13, 0.1), M['dark'], bevel=0.02, parent=bar)
+        for s in (-1, 1):
+            box("band_side", (1.24*s, yy, 0), (0.1, 0.13, 1.34), M['dark'], bevel=0.02, parent=bar)
     box("sight_unit", (-1.35, 0.3, 0.55), (0.3, 0.7, 0.5), M['armor'], bevel=0.04, parent=tur)
     box("sight_glass", (-1.35, 0.67, 0.6), (0.2, 0.04, 0.3), M['glass'], parent=tur)
     antenna(1.05, 1.9, 2.5, 2.0, root)
@@ -270,7 +301,8 @@ def tos():
     box("pedestal", (0, -0.1, 0.5), (1.9, 2.6, 0.55), M['armor'], bevel=0.05, parent=tur)
     for s in (-1, 1):
         box("trunnion", (1.18*s, 0.6, 1.05), (0.24, 0.8, 1.25), M['armor'], bevel=0.04, parent=tur)
-        cyl("lift_cylinder", (0.95*s, -0.7, 0.8), 0.1, 1.6, M['steel'], rot=(math.radians(40), 0, 0), verts=12, parent=tur)
+        strut((0.95*s, 0.55, 0.4), (0.95*s, 1.97, 1.02), 0.1, M['steel'], tur)  # to box underside
+        strut((0.95*s, 1.55, 0.85), (0.95*s, 1.97, 1.02), 0.065, M['dark'], tur)
         box("ammo_rack", (1.25*s, -1.45, 0.55), (0.5, 0.9, 0.8), M['armor'], bevel=0.03, parent=tur)
     box("sight", (0.85, 1.15, 0.95), (0.34, 0.5, 0.3), M['armor'], bevel=0.03, parent=tur)
     box("sight_glass", (0.85, 1.41, 0.98), (0.22, 0.04, 0.18), M['glass'], parent=tur)
@@ -278,17 +310,20 @@ def tos():
     stripe(tur, 0, -1.45, 0.55, 1.25)
     antenna(-1.05, -1.5, 0.8, 2.3, tur)
     bar = empty("Barrel", (0, 0.6, 1.15), tur)
-    bar.rotation_euler = (math.radians(-24), 0, 0)
-    box("launcher_box", (0, 0.75, 0), (2.45, 3.1, 1.35), M['armor'], bevel=0.05, parent=bar)
-    for i in range(6):  # 24 large tubes: 6 cols x 4 rows
+    bar.rotation_euler = (math.radians(24), 0, 0)  # muzzle up-forward
+    box("launcher_box", (0, 0.45, 0), (2.45, 2.6, 1.35), M['armor'], bevel=0.05, parent=bar)  # front face y=1.75
+    box("launcher_face", (0, 1.78, 0), (2.5, 0.1, 1.4), M['dark'], bevel=0.02, parent=bar)
+    for i in range(6):  # 24 tubes protrude past face, muzzle y=2.55, bore recessed
         for j in range(4):
             x = -0.95 + i*0.38; z = -0.48 + j*0.32
-            cyl("tos_tube", (x, 0.8, z), 0.155, 3.25, M['armor'], rot=(math.pi/2, 0, 0), verts=18, parent=bar)
-            cyl("tos_muzzle", (x, 2.45, z), 0.165, 0.1, M['dark'], rot=(math.pi/2, 0, 0), verts=18, parent=bar)
-            cyl("tos_bore", (x, 2.51, z), 0.135, 0.04, M['rubber'], rot=(math.pi/2, 0, 0), verts=16, parent=bar)
-            cyl("tos_cap", (x, -0.86, z), 0.16, 0.08, M['dark'], rot=(math.pi/2, 0, 0), verts=16, parent=bar)
-    for i in range(4):
-        box("box_band", (0, -0.55+i*0.9, 0), (2.52, 0.14, 1.42), M['dark'], bevel=0.02, parent=bar)
+            cyl("tos_tube", (x, 0.95, z), 0.155, 3.2, M['armor'], rot=(math.pi/2, 0, 0), verts=18, parent=bar)
+            bore(bar, x, 2.55, z, 0.17, 0.135)
+            flat(cyl("tos_cap", (x, -0.68, z), 0.16, 0.07, M['dark'], rot=(math.pi/2, 0, 0), verts=16, parent=bar))
+    for yy in (-0.7, 0.45, 1.6):  # external band frames
+        box("band_top", (0, yy, 0.72), (2.56, 0.14, 0.1), M['dark'], bevel=0.02, parent=bar)
+        box("band_bottom", (0, yy, -0.72), (2.56, 0.14, 0.1), M['dark'], bevel=0.02, parent=bar)
+        for s in (-1, 1):
+            box("band_side", (1.27*s, yy, 0), (0.1, 0.14, 1.54), M['dark'], bevel=0.02, parent=bar)
     return root
 
 def aa_vehicle():
@@ -314,13 +349,19 @@ def aa_vehicle():
         for i in range(4):
             box("ammo_rib", (1.38*s, 0.05+i*0.36, 0.62), (0.05, 0.16, 0.8), M['dark'], parent=tur)
         cyl("hatch", (0.55*s, -0.55, 1.24), 0.28, 0.09, M['armor'], verts=18, parent=tur)
-    # search radar dish on rear mast (rotates with turret)
+    # search radar: phased-array panel tilted back on mast, braced both sides
     cyl("radar_mast", (0, -1.55, 1.35), 0.09, 0.85, M['dark'], verts=12, parent=tur)
-    dish = sphere("radar_dish", (0, -1.78, 1.95), (0.95, 0.32, 0.68), M['armor'], tur, seg=24, subdiv=1)
-    box("radar_face", (0, -2.06, 1.95), (1.7, 0.06, 1.2), M['dark'], bevel=0.05, parent=tur)
+    box("radar_hub", (0, -1.55, 1.82), (0.42, 0.42, 0.3), M['dark'], bevel=0.04, parent=tur)
+    panel = empty("Radar", (0, -1.62, 2.15), tur); panel.rotation_euler = (math.radians(-18), 0, 0)
+    box("radar_panel", (0, 0, 0), (1.85, 0.14, 1.25), M['armor'], bevel=0.04, parent=panel)
+    box("radar_face", (0, -0.09, 0), (1.7, 0.04, 1.1), M['dark'], bevel=0.02, parent=panel)
     for i in range(7):
-        box("radar_grid", (-0.72+i*0.24, -2.1, 1.95), (0.05, 0.04, 1.14), M['steel'], parent=tur)
-    cyl("radar_feed", (0, -2.35, 1.95), 0.05, 0.5, M['steel'], rot=(math.pi/2, 0, 0), verts=10, parent=tur)
+        box("radar_grid_v", (-0.72+i*0.24, -0.12, 0), (0.045, 0.03, 1.06), M['steel'], parent=panel)
+    for i in range(4):
+        box("radar_grid_h", (0, -0.12, -0.42+i*0.28), (1.66, 0.03, 0.045), M['steel'], parent=panel)
+    for s in (-1, 1):
+        strut((0.55*s, -1.35, 1.2), (0.72*s, -1.72, 1.78), 0.04, M['dark'], tur)
+        strut((0.2*s, -1.55, 1.82), (0.78*s, -1.78, 2.62), 0.035, M['dark'], tur)
     # EO tracking ball front roof
     cyl("eo_pedestal", (0.72, 0.95, 1.22), 0.16, 0.35, M['dark'], verts=14, parent=tur)
     sphere("eo_ball", (0.72, 0.95, 1.52), (0.26, 0.26, 0.26), M['armor'], tur, seg=20, subdiv=1)
@@ -331,7 +372,7 @@ def aa_vehicle():
     stripe(tur, 0, -1.92, 0.62, 1.2)
     antenna(-1.0, -1.2, 1.15, 2.2, tur)
     bar = empty("Barrel", (0, 1.45, 0.72), tur)
-    bar.rotation_euler = (math.radians(-14), 0, 0)  # slight elevation
+    bar.rotation_euler = (math.radians(12), 0, 0)  # slight elevation, muzzles up
     box("mantlet", (0, 0, 0), (1.15, 0.55, 0.7), M['armor'], bevel=0.07, parent=bar)
     for s in (-1, 1):  # twin 35mm
         cyl("aa_barrel", (0.34*s, 1.85, 0), 0.062, 3.3, M['steel'], rot=(math.pi/2, 0, 0), verts=16, parent=bar)
@@ -339,7 +380,7 @@ def aa_vehicle():
         for i in range(5):
             cyl("aa_ring", (0.34*s, 1.55+i*0.42, 0), 0.078, 0.08, M['dark'], rot=(math.pi/2, 0, 0), verts=14, parent=bar)
         cyl("aa_muzzle", (0.34*s, 3.55, 0), 0.09, 0.24, M['dark'], rot=(math.pi/2, 0, 0), verts=14, parent=bar)
-        cyl("aa_bore", (0.34*s, 3.68, 0), 0.05, 0.04, M['rubber'], rot=(math.pi/2, 0, 0), verts=12, parent=bar)
+        flat(cyl("aa_bore", (0.34*s, 3.62, 0), 0.05, 0.03, M['rubber'], rot=(math.pi/2, 0, 0), verts=12, parent=bar))
         box("feed_chute", (0.62*s, 0.35, -0.28), (0.22, 0.9, 0.3), M['dark'], bevel=0.03, parent=bar)
     return root
 
@@ -356,36 +397,40 @@ def missile_launcher():
             wheel(1.3*s, y, 0.58, 0.44, root)
         box("mudguard", (1.32*s, -3.0, 1.24), (0.6, 3.2, 0.07), M['armor'], bevel=0.02, parent=root)
         box("storage", (1.22*s, 0.55, 1.05), (0.5, 1.9, 0.65), M['armor'], bevel=0.03, parent=root)
-        cyl("leg_outer", (1.5*s, -4.75, 0.88), 0.1, 1.15, M['steel'], rot=(0, s*math.radians(22), 0), verts=12, parent=root)
-        cyl("leg_inner", (1.72*s, -4.75, 0.4), 0.07, 0.9, M['dark'], rot=(0, s*math.radians(22), 0), verts=10, parent=root)
+        strut((1.38*s, -4.75, 1.3), (1.66*s, -4.75, 0.64), 0.1, M['steel'], root)
+        strut((1.66*s, -4.75, 0.64), (1.86*s, -4.75, 0.13), 0.07, M['dark'], root)
         cyl("leg_foot", (1.86*s, -4.75, 0.06), 0.34, 0.1, M['dark'], verts=16, parent=root)
-        cyl("leg_front", (1.55*s, 1.15, 0.55), 0.08, 1.1, M['steel'], rot=(0, s*math.radians(18), 0), verts=10, parent=root)
+        strut((1.42*s, 1.15, 1.12), (1.72*s, 1.15, 0.13), 0.08, M['steel'], root)
         cyl("leg_front_foot", (1.72*s, 1.15, 0.06), 0.28, 0.1, M['dark'], verts=14, parent=root)
     tur = empty("Turret", (0, -2.3, 1.42), root)
     cyl("turntable", (0, 0, 0.14), 1.2, 0.3, M['dark'], verts=24, parent=tur)
     box("pedestal", (0, 0.1, 0.55), (2.0, 3.0, 0.6), M['armor'], bevel=0.05, parent=tur)
     for s in (-1, 1):
         box("trunnion", (1.05*s, -1.15, 1.15), (0.26, 0.85, 1.5), M['armor'], bevel=0.04, parent=tur)
-        cyl("lift_cylinder", (0.88*s, 0.55, 0.95), 0.11, 2.2, M['steel'], rot=(math.radians(52), 0, 0), verts=12, parent=tur)
-        cyl("lift_rod", (0.88*s, -0.35, 1.62), 0.07, 1.3, M['steel'], rot=(math.radians(52), 0, 0), verts=10, parent=tur)
+        strut((0.88*s, 0.9, 0.55), (0.88*s, 0.72, 2.1), 0.11, M['steel'], tur)
+        strut((0.88*s, 0.72, 2.1), (0.88*s, 0.64, 2.92), 0.07, M['dark'], tur)  # meets frame underside
     box("control_cab", (-0.95, 1.75, 0.75), (0.85, 1.1, 1.15), M['armor'], bevel=0.05, parent=tur)
     box("control_glass", (-0.95, 2.32, 0.95), (0.65, 0.05, 0.5), M['glass'], parent=tur)
     stripe(tur, 0, 1.68, 0.6, 1.3)
     antenna(1.05, 1.9, 0.9, 2.2, tur)
     bar = empty("Barrel", (0, -1.15, 1.55), tur)
-    bar.rotation_euler = (math.radians(-52), 0, 0)  # erected launch position
-    box("erector_frame", (0, 2.6, -0.42), (2.3, 6.2, 0.22), M['dark'], bevel=0.03, parent=bar)
-    for s in (-1, 1):  # twin large missile canisters
-        cyl("canister", (0.62*s, 2.75, 0.18), 0.52, 6.4, M['armor'], rot=(math.pi/2, 0, 0), verts=28, parent=bar)
-        cyl("canister_cap", (0.62*s, 5.98, 0.18), 0.54, 0.14, M['dark'], rot=(math.pi/2, 0, 0), verts=28, parent=bar)
-        cyl("canister_base", (0.62*s, -0.48, 0.18), 0.55, 0.18, M['dark'], rot=(math.pi/2, 0, 0), verts=28, parent=bar)
-        for i in range(6):
-            cyl("canister_band", (0.62*s, 0.15+i*1.05, 0.18), 0.545, 0.12, M['dark'], rot=(math.pi/2, 0, 0), verts=28, parent=bar)
-        box("canister_rail", (0.62*s, 2.75, 0.74), (0.18, 5.6, 0.1), M['dark'], parent=bar)
-        for i in range(8):
-            box("rail_bolt", (0.62*s, 0.35+i*0.68, 0.8), (0.09, 0.09, 0.05), M['steel'], parent=bar)
+    bar.rotation_euler = (math.radians(52), 0, 0)  # erected: canister mouths front-up
+    box("erector_frame", (0, 2.6, -0.62), (2.3, 6.2, 0.2), M['dark'], bevel=0.03, parent=bar)
+    for s in (-1, 1):  # twin rectangular launch canisters, mouth at local y=5.85
+        box("canister", (0.62*s, 2.7, 0), (1.06, 6.3, 1.06), M['armor'], bevel=0.05, parent=bar)
+        box("canister_mouth", (0.62*s, 5.88, 0), (1.14, 0.14, 1.14), M['dark'], bevel=0.02, parent=bar)
+        box("canister_lid", (0.62*s, 5.97, 0), (0.92, 0.06, 0.92), M['armor'], bevel=0.02, parent=bar)
+        box("canister_lid_inset", (0.62*s, 6.01, 0), (0.62, 0.04, 0.62), M['dark'], bevel=0.01, parent=bar)
+        box("canister_base", (0.62*s, -0.5, 0), (1.14, 0.18, 1.14), M['dark'], bevel=0.02, parent=bar)
+        for i in range(5):  # stiffener bands as frames, not solid slabs
+            yy = 0.2 + i*1.25
+            box("band_top", (0.62*s, yy, 0.56), (1.16, 0.13, 0.08), M['dark'], parent=bar)
+            box("band_bottom", (0.62*s, yy, -0.56), (1.16, 0.13, 0.08), M['dark'], parent=bar)
+            box("band_outer", (0.62*s + 0.56*s, yy, 0), (0.08, 0.13, 1.16), M['dark'], parent=bar)
+            box("band_inner", (0.62*s - 0.56*s, yy, 0), (0.08, 0.13, 1.16), M['dark'], parent=bar)
+        box("canister_rail", (0.62*s, 2.7, 0.58), (0.2, 5.4, 0.08), M['dark'], parent=bar)
     for i in range(5):
-        box("frame_cross", (0, 0.1+i*1.35, -0.28), (2.35, 0.16, 0.3), M['dark'], bevel=0.02, parent=bar)
+        box("frame_cross", (0, 0.1+i*1.35, -0.48), (2.35, 0.16, 0.24), M['dark'], bevel=0.02, parent=bar)
     return root
 
 def recon():
@@ -415,12 +460,20 @@ def recon():
     cyl("mast_3", (-0.75, -2.05, 5.3), 0.045, 1.3, M['steel'], verts=10, parent=root)
     for z in (3.62, 4.88):
         cyl("mast_collar", (-0.75, -2.05, z), 0.11, 0.16, M['dark'], verts=12, parent=root)
-    box("sensor_head", (-0.75, -2.05, 6.15), (0.62, 0.5, 0.42), M['armor'], bevel=0.06, parent=root)
-    sphere("sensor_ball", (-0.75, -1.78, 6.12), (0.17, 0.13, 0.17), M['glass'], root, seg=16, subdiv=1)
-    box("sensor_radar", (-0.75, -2.05, 6.52), (0.85, 0.1, 0.34), M['dark'], bevel=0.03, parent=root)
-    box("sensor_radar_face", (-0.75, -1.99, 6.52), (0.74, 0.04, 0.26), M['glass'], parent=root)
-    for s in (-1, 1):  # guy wires
-        cyl("guy_wire", (-0.75+0.55*s, -2.05, 3.4), 0.012, 3.6, M['dark'], rot=(0, s*math.radians(17), 0), verts=6, parent=root)
+    box("sensor_mount", (-0.75, -2.05, 5.98), (0.3, 0.3, 0.22), M['dark'], bevel=0.03, parent=root)
+    for s in (-1, 1):  # bracket arms mast-top -> head underside, head cannot float
+        strut((-0.75, -2.05, 5.72), (-0.75+0.26*s, -2.05, 6.02), 0.035, M['dark'], root)
+    box("sensor_head", (-0.75, -2.05, 6.18), (0.62, 0.5, 0.42), M['armor'], bevel=0.06, parent=root)
+    sphere("sensor_ball", (-0.75, -1.78, 6.15), (0.17, 0.13, 0.17), M['glass'], root, seg=16, subdiv=1)
+    cyl("sensor_post", (-0.75, -2.05, 6.46), 0.05, 0.2, M['dark'], verts=10, parent=root)
+    box("sensor_radar", (-0.75, -2.05, 6.68), (0.85, 0.1, 0.34), M['dark'], bevel=0.03, parent=root)
+    box("sensor_radar_face", (-0.75, -1.99, 6.68), (0.74, 0.04, 0.26), M['glass'], parent=root)
+    for s in (-1, 1):
+        strut((-0.75+0.14*s, -2.05, 6.52), (-0.75+0.36*s, -2.05, 6.62), 0.025, M['dark'], root)
+    # guy wires anchored: deck hardpoints -> mast collar at z=3.62
+    for hx, hy in ((-1.12, -1.35), (-0.38, -1.35), (-0.75, -2.72)):
+        cyl("guy_anchor", (hx, hy, 1.74), 0.06, 0.1, M['dark'], verts=8, parent=root)
+        strut((hx, hy, 1.78), (-0.75, -2.05, 3.62), 0.012, M['dark'], root)
     antenna(0.95, -2.3, 1.68, 2.6, root); antenna(1.05, -1.7, 1.68, 1.8, root)
     smoke_launchers(1.08, 1.55, 1.35, root)
     rws(0.15, 0.55, 1.7, root, 1.5)

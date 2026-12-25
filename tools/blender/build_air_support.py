@@ -57,7 +57,10 @@ def mats():
     M['steel']=mat("steel",(0.32,0.34,0.36),0.38,0.9)
     M['track']=mat("track",(0.10,0.09,0.08),0.62,0.7)
     M['rubber']=mat("rubber",(0.03,0.03,0.03),0.92,0.0)
-    M['glass']=mat("glass",(0.05,0.16,0.22),0.08,0.4)
+    M['glass']=mat("glass",(0.03,0.07,0.09),0.12,0.4)
+    M['window_dark']=mat("window_dark",(0.025,0.035,0.04),0.3,0.2)
+    M['dish']=mat("dish_olive",(0.30,0.34,0.28),0.55,0.35)
+    M['cross_red']=mat("cross_red",(0.55,0.03,0.03),0.55,0.05)
     M['concrete']=mat("concrete",(0.42,0.41,0.38),0.9,0.0)
     M['concrete_d']=mat("concrete_dark",(0.26,0.25,0.23),0.95,0.0)
     M['brick']=mat("brick",(0.38,0.18,0.12),0.9,0.0)
@@ -172,6 +175,93 @@ def fin(name,loc,chord,height,thick,sweep,m,parent=None,cant=0.0):
     o=bpy.data.objects.new(name,me); bpy.context.collection.objects.link(o)
     o.location=loc
     return finish(o,m,parent,0.015)
+
+def panel_radial(name,ang_deg,r0,r1,y,chord,thick,m,parent=None):
+    """Flat panel in XZ radial plane: spans r0..r1 from body axis, chord along Y.
+    Vertices computed directly (no object rotation) so it can never detach."""
+    a=math.radians(ang_deg); d=(math.cos(a),0,math.sin(a)); tg=(-math.sin(a),0,math.cos(a))
+    verts=[]
+    for r in (r0,r1):
+        for yy in (y+chord/2,y-chord/2):
+            for s in (-1,1):
+                verts.append((d[0]*r+tg[0]*thick/2*s, yy, d[2]*r+tg[2]*thick/2*s))
+    faces=[(0,1,3,2),(6,7,5,4),(0,2,6,4),(1,5,7,3),(2,3,7,6),(4,5,1,0)]
+    me=bpy.data.meshes.new(name); me.from_pydata(verts,[],faces); me.update()
+    o=bpy.data.objects.new(name,me); bpy.context.collection.objects.link(o)
+    return finish(o,m,parent,0.008)
+
+def cyl_between(name,p1,p2,r,m,parent=None,verts=10):
+    a,b=Vector(p1),Vector(p2); mid=(a+b)/2; d=b-a
+    o=cyl(name,tuple(mid),r,d.length,m,verts=verts,parent=parent)
+    o.rotation_mode='QUATERNION'
+    o.rotation_quaternion=Vector((0,0,1)).rotation_difference(d.normalized())
+    return o
+
+def dish_mesh(name,center,radius,depth,tilt_deg,m,parent=None,seg=36):
+    """True paraboloid dish (shallow bowl), axis tilted tilt_deg from vertical toward +Y.
+    Returns focal point (feed position). Double shell so back is solid too."""
+    tilt=math.radians(tilt_deg)
+    axis=Vector((0,math.sin(tilt),math.cos(tilt)))
+    u=Vector((1,0,0)); v=axis.cross(u).normalized(); u=v.cross(axis).normalized()
+    C=Vector(center); rings=7; verts=[]; faces=[]
+    # front (concave) shell: vertex 0 = dish vertex, then rings
+    verts.append(tuple(C))
+    for j in range(1,rings+1):
+        r=radius*j/rings; off=depth*(j/rings)**2
+        for i in range(seg):
+            a=i/seg*2*math.pi
+            pt=C+axis*off+(u*math.cos(a)+v*math.sin(a))*r
+            verts.append(tuple(pt))
+    for i in range(seg):
+        faces.append((0,1+(i+1)%seg,1+i))
+    for j in range(rings-1):
+        b0=1+j*seg; b1=1+(j+1)*seg
+        for i in range(seg):
+            faces.append((b0+i,b0+(i+1)%seg,b1+(i+1)%seg,b1+i))
+    # back shell offset behind, reversed
+    base=len(verts); back=axis*(-0.07)
+    verts.append(tuple(C+back))
+    for j in range(1,rings+1):
+        r=radius*j/rings; off=depth*(j/rings)**2
+        for i in range(seg):
+            a=i/seg*2*math.pi
+            pt=C+back+axis*off+(u*math.cos(a)+v*math.sin(a))*r
+            verts.append(tuple(pt))
+    for i in range(seg):
+        faces.append((base,base+1+i,base+1+(i+1)%seg))
+    for j in range(rings-1):
+        b0=base+1+j*seg; b1=base+1+(j+1)*seg
+        for i in range(seg):
+            faces.append((b0+i,b1+i,b1+(i+1)%seg,b0+(i+1)%seg))
+    # rim band
+    f0=1+(rings-1)*seg; b0=base+1+(rings-1)*seg
+    for i in range(seg):
+        faces.append((f0+i,f0+(i+1)%seg,b0+(i+1)%seg,b0+i))
+    me=bpy.data.meshes.new(name); me.from_pydata(verts,[],faces); me.update()
+    o=bpy.data.objects.new(name,me); bpy.context.collection.objects.link(o)
+    bpy.context.view_layer.objects.active=o; o.select_set(True)
+    bpy.ops.object.shade_smooth(); o.select_set(False)
+    finish(o,m,parent)
+    focal=radius*radius/(4*depth)
+    return tuple(C+axis*focal), axis, u, v
+
+def arch_prism(name,y0,y1,half_w,z_base,z_peak,m,parent=None,seg=14):
+    """Canvas tilt: smooth arched profile extruded along Y, capped ends."""
+    prof=[]
+    for i in range(seg+1):
+        a=math.pi*i/seg
+        prof.append((-half_w*math.cos(a), z_base+(z_peak-z_base)*math.sin(a)**0.8))
+    verts=[(x,y0,z) for x,z in prof]+[(x,y1,z) for x,z in prof]
+    n=len(prof); faces=[]
+    for i in range(n-1):
+        faces.append((i,i+1,n+i+1,n+i))
+    faces.append(tuple(range(n-1,-1,-1)))
+    faces.append(tuple(range(n,2*n)))
+    me=bpy.data.meshes.new(name); me.from_pydata(verts,[],faces); me.update()
+    o=bpy.data.objects.new(name,me); bpy.context.collection.objects.link(o)
+    bpy.context.view_layer.objects.active=o; o.select_set(True)
+    bpy.ops.object.shade_smooth(); o.select_set(False)
+    return finish(o,m,parent)
 
 def missile(x,y,z,length,r,parent,m_body=None):
     m_body=m_body or M['white']
@@ -316,7 +406,7 @@ def bomber():
         wing("wing",(0.9*s,1.6,0.55),13.2,6.2,2.0,0.34,6.4,M['airframe'],body,side=s,dihedral=math.radians(4))
         wing("aileron",(9.6*s,-3.35,1.55),4.2,1.15,0.85,0.16,1.5,M['airframe_d'],body,side=s,dihedral=math.radians(4))
         wing("flap",(1.4*s,-1.75,0.62),7.6,1.35,1.1,0.18,2.6,M['airframe_d'],body,side=s,dihedral=math.radians(4))
-        box("wingtip",(14.15*s,-4.15,1.85),(0.3,2.0,0.5),M['team'],bevel=0.06,parent=body)
+        box("wingtip",(14.15*s,-4.15,1.85),(0.28,1.9,0.42),M['airframe_d'],bevel=0.06,parent=body)
         # two engines per wing in pods
         for ex,ey,ez in ((4.6,2.35,0.05),(8.6,0.45,0.55)):
             cyl("engine_pod",(ex*s,ey,ez),0.78,3.9,M['airframe'],rot=(math.pi/2,0,0),verts=26,parent=body)
@@ -350,7 +440,7 @@ def bomber():
     wheel(-0.28,8.6,-2.6+0.45-0.45,0.45,0.3,body,M['airframe_d'])
     wheel(0.28,8.6,-2.6,0.45,0.3,body,M['airframe_d'])
     antenna(0,-4.5,1.95,0.8,body); antenna(0,5.5,1.95,0.65,body)
-    sphere("dorsal_dome",(0,-6.8,1.85),(0.55,0.85,0.42),M['white'],body,seg=20,subdiv=2)
+    sphere("dorsal_dome",(0,-6.8,1.78),(0.5,0.8,0.3),M['airframe_d'],body,seg=20,subdiv=2)
     return root
 
 def drone():
@@ -402,39 +492,29 @@ def drone():
 def loitering():
     clear(); root=empty("loitering",(0,0,0))
     body=empty("Body",(0,0,0.55),root)
-    lathe("fuselage",[(-1.35,0.16,0),(-0.9,0.23,0),(0.2,0.26,0),(0.95,0.24,0),(1.35,0.17,0),(1.55,0.05,0)],
+    # slim fuselage, nose +Y
+    lathe("fuselage",[(-1.35,0.15,0),(-0.9,0.21,0),(0.2,0.24,0),(0.95,0.22,0),(1.3,0.16,0),(1.52,0.04,0)],
           M['airframe'],body,seg=24,zscale=0.95)
-    sphere("eo_head",(0,1.28,-0.14),(0.2,0.24,0.2),M['dark'],body,seg=20,subdiv=2)
-    sphere("eo_lens",(0,1.48,-0.18),(0.1,0.07,0.1),M['glass'],body,seg=14,subdiv=1)
-    cyl("warhead_band",(0,0.82,0),0.255,0.18,M['team'],rot=(math.pi/2,0,0),verts=24,parent=body)
-    cyl("body_band",(0,-0.35,0),0.27,0.1,M['airframe_d'],rot=(math.pi/2,0,0),verts=24,parent=body)
-    # X wings: two wing pairs at 45 deg
+    # optical head embedded in nose underside
+    sphere("eo_head",(0,1.22,-0.10),(0.17,0.20,0.17),M['dark'],body,seg=20,subdiv=2)
+    sphere("eo_lens",(0,1.40,-0.13),(0.085,0.06,0.085),M['glass'],body,seg=14,subdiv=1)
+    cyl("warhead_band",(0,0.78,0),0.235,0.16,M['team'],rot=(math.pi/2,0,0),verts=24,parent=body)
+    cyl("body_band",(0,-0.38,0),0.25,0.09,M['airframe_d'],rot=(math.pi/2,0,0),verts=24,parent=body)
+    # X wings: panels computed in place, root embedded in fuselage (r0=0.05 < body radius)
     for ang in (45,135,225,315):
-        a=math.radians(ang)
-        dx,dz=math.cos(a),math.sin(a)
-        w=box("x_wing",(dx*0.85,0.05,dz*0.85),(1.55,0.62,0.055),M['airframe'],
-              rot=(0,0,0),bevel=0.02,parent=body)
-        w.rotation_euler=(0,0,a)
-        # tip + control surface
-        tip=box("x_tip",(dx*1.58,-0.08,dz*1.58),(0.34,0.5,0.07),M['team'],bevel=0.02,parent=body)
-        tip.rotation_euler=(0,0,a)
-        cs=box("x_elevon",(dx*1.15,-0.38,dz*1.15),(0.75,0.3,0.045),M['airframe_d'],bevel=0.015,parent=body)
-        cs.rotation_euler=(0,0,a)
-    for ang in (0,90,180,270):  # rear fins
-        a=math.radians(ang); dx,dz=math.cos(a),math.sin(a)
-        f=box("rear_fin",(dx*0.42,-1.05,dz*0.42),(0.72,0.55,0.045),M['airframe_d'],bevel=0.015,parent=body)
-        f.rotation_euler=(0,0,a)
-    rot=empty("Rotor",(0,-1.5,0),body)
-    cone("spinner",(0,-0.12,0),0.11,0.02,0.28,M['dark'],rot=(-math.pi/2,0,0),verts=14,parent=rot)
-    for k in range(2):
-        a=k*math.pi+0.5
-        box("prop_blade",(math.cos(a)*0.48,0,math.sin(a)*0.48),(0.9,0.04,0.15),M['dark'],
-            rot=(0,-a,math.radians(20)),bevel=0.015,parent=rot)
-    # launch rail / stand hint under body
-    box("launch_rail",(0,-0.1,-0.52),(0.16,2.1,0.12),M['dark'],bevel=0.03,parent=root)
-    for dy in (-0.8,0.7):
-        box("rail_leg",(0,dy,-0.28),(0.5,0.1,0.5),M['dark'],parent=root)
-    antenna(0,-0.75,0.26,0.34,body)
+        panel_radial("x_wing",ang,0.05,1.45,0.08,0.58,0.05,M['airframe'],body)
+        panel_radial("x_elevon",ang,0.75,1.42,-0.32,0.24,0.04,M['airframe_d'],body)
+        panel_radial("x_tip",ang,1.28,1.47,0.08,0.58,0.065,M['team'],body)
+    # rear cruciform fins, same construction
+    for ang in (0,90,180,270):
+        panel_radial("rear_fin",ang,0.05,0.62,-1.02,0.5,0.04,M['airframe_d'],body)
+    # pusher propeller at tail
+    rot=empty("Rotor",(0,-1.48,0),body)
+    cyl("prop_hub",(0,0,0),0.09,0.18,M['dark'],rot=(math.pi/2,0,0),verts=14,parent=rot)
+    cone("spinner",(0,-0.16,0),0.09,0.015,0.24,M['dark'],rot=(-math.pi/2,0,0),verts=14,parent=rot)
+    for ang in (20,200):
+        panel_radial("prop_blade",ang,0.06,0.78,0,0.16,0.035,M['dark'],rot)
+    antenna(0,-0.72,0.22,0.3,body)
     return root
 
 # ---------- ground support ----------
@@ -448,12 +528,15 @@ def supply_truck():
         for i in range(6):
             box("bed_stake",(1.22*s,0.65-i*0.88,1.55),(0.07,0.09,0.95),M['dark'],parent=root)
     box("tailgate",(0,-4.02,1.35),(2.45,0.08,0.62),M['armor'],bevel=0.02,parent=root)
-    # canvas: arched profile via lathe-like segments
-    for i in range(9):
-        y=0.72-i*0.56
-        sphere("canvas_arch",(0,y,1.95),(1.24,0.34,0.85),M['canvas'],root,seg=22,subdiv=1)
-    box("canvas_back",(0,-3.95,2.15),(2.3,0.1,1.55),M['canvas'],bevel=0.06,parent=root)
-    box("canvas_flap",(0,-4.06,2.5),(1.1,0.06,0.9),M['canvas'],rot=(math.radians(10),0,0),parent=root)
+    # canvas tilt: one smooth arched prism + hoop ribs following the arc
+    arch_prism("canvas_tilt",0.78,-3.92,1.23,1.52,2.82,M['canvas'],root)
+    for i in range(7):
+        y=0.55-i*0.72
+        for k in range(9):
+            a=math.pi*k/8
+            box("canvas_hoop",(-1.245*math.cos(a),y,1.52+1.32*math.sin(a)**0.8),(0.16,0.05,0.07),
+                M['webbing'],rot=(0,math.radians(90)-a,0),bevel=0.015,parent=root)
+    box("canvas_flap",(0,-3.96,2.2),(1.15,0.06,1.0),M['canvas'],rot=(math.radians(8),0,0),bevel=0.03,parent=root)
     for i in range(7):  # rope ties
         y=0.55-i*0.72
         for s in (-1,1):
@@ -471,12 +554,12 @@ def supply_truck():
         box("jerry_handle",(-1.0+i*0.34,0.35,1.62),(0.2,0.08,0.07),M['dark'],parent=root)
     # red-cross / supply marking panels (team_stripe frame + white cross)
     for s in (-1,1):
-        box("marking_panel",(1.3*s,-1.55,2.25),(0.05,1.25,1.0),M['white'],bevel=0.02,parent=root)
-        box("cross_v",(1.34*s,-1.55,2.25),(0.04,0.28,0.8),M['team'],parent=root)
-        box("cross_h",(1.34*s,-1.55,2.25),(0.04,0.8,0.28),M['team'],parent=root)
-    box("marking_rear",(0,-4.1,2.15),(1.0,0.05,0.85),M['white'],parent=root)
-    box("cross_rear_v",(0,-4.14,2.15),(0.24,0.04,0.68),M['team'],parent=root)
-    box("cross_rear_h",(0,-4.14,2.15),(0.68,0.04,0.24),M['team'],parent=root)
+        box("marking_panel",(1.245*s,-1.55,2.02),(0.04,0.64,0.56),M['white'],bevel=0.015,parent=root)
+        box("cross_v",(1.275*s,-1.55,2.02),(0.03,0.15,0.44),M['cross_red'],parent=root)
+        box("cross_h",(1.275*s,-1.55,2.02),(0.03,0.44,0.15),M['cross_red'],parent=root)
+    box("marking_rear",(0.62,-4.0,1.95),(0.58,0.04,0.5),M['white'],parent=root)
+    box("cross_rear_v",(0.62,-4.03,1.95),(0.14,0.03,0.4),M['cross_red'],parent=root)
+    box("cross_rear_h",(0.62,-4.03,1.95),(0.4,0.03,0.14),M['cross_red'],parent=root)
     for s in (-1,1):
         wheel(1.08*s,2.55,0.56,0.56,0.4,root)
         wheel(1.08*s,-1.7,0.56,0.56,0.42,root)
@@ -516,10 +599,9 @@ def command():
     for i in range(5):
         box("ac_fin",(-1.05+i*0.2,0.35,3.58),(0.1,1.1,0.05),M['dark'],parent=root)
     cyl("dish_pedestal",(0.68,-0.75,3.3),0.16,0.45,M['dark'],verts=14,parent=root)
-    dish=sphere("sat_dish",(0.68,-0.95,3.85),(0.72,0.72,0.3),M['white'],root,seg=26,subdiv=2)
-    dish.rotation_euler=(math.radians(-52),0,0)
-    cyl("dish_feed",(0.68,-0.45,4.05),0.03,0.85,M['dark'],rot=(math.radians(52),0,0),verts=8,parent=root)
-    sphere("dish_lnb",(0.68,-0.18,4.28),(0.09,0.09,0.09),M['dark'],root,seg=12,subdiv=1)
+    _fp,_ax,_u,_v=dish_mesh("sat_dish",(0.68,-0.95,3.62),0.66,0.2,48,M['dish'],root,seg=28)
+    cyl_between("dish_feed",(0.68,-0.95,3.62),_fp,0.028,M['dark'],root,verts=8)
+    sphere("dish_lnb",_fp,(0.085,0.085,0.085),M['dark'],root,seg=12,subdiv=1)
     cyl("mast",(0,-3.35,4.6),0.055,3.3,M['steel'],verts=10,parent=root)
     for i,h in enumerate((5.6,6.05)):
         box("mast_cross",(0,-3.35,h),(1.15-i*0.3,0.06,0.06),M['steel'],parent=root)
@@ -566,7 +648,7 @@ def minelayer():
     cyl("roof_mg_barrel",(0.6,2.95,2.82),0.028,0.8,M['steel'],rot=(math.pi/2,0,0),verts=10,parent=root)
     # mine dispenser: hopper + chute at rear
     wedge("hopper",(0,-1.55,1.82),2.5,2.6,0.85,0.55,M['armor'],root)
-    box("hopper_lid",(0,-1.55,2.78),(2.35,2.45,0.12),M['armor'],bevel=0.04,parent=root)
+    box("hopper_lid",(0,-1.55,2.72),(2.42,2.52,0.1),M['armor'],bevel=0.04,parent=root)
     for i in range(4):
         box("lid_rib",(-0.85+i*0.57,-1.55,2.87),(0.14,2.3,0.07),M['dark'],parent=root)
     chute=box("mine_chute",(0,-3.75,1.05),(1.7,1.9,0.14),M['steel'],rot=(math.radians(32),0,0),bevel=0.03,parent=root)
@@ -588,7 +670,8 @@ def minelayer():
             mine(-0.55+j*1.1,0.55-i*0.02,1.95,root) if i==0 else None
     for x in (-0.85,0,0.85):
         mine(x,0.75,1.92,root)
-    box("warning_panel",(0,-4.62,0.85),(1.5,0.06,0.5),M['team'],parent=root)
+    box("warning_panel",(0,-4.62,0.85),(1.15,0.06,0.34),M['armor2'],parent=root)
+    box("warning_stripe",(0,-4.66,0.85),(1.15,0.03,0.11),M['team'],parent=root)
     antenna(-1.05,1.15,1.85,2.0,root)
     box("toolbox",(1.25,-0.4,1.5),(0.45,1.3,0.5),M['armor'],bevel=0.03,parent=root)
     cyl("spare_wheel",(-1.35,0.9,1.35),0.55,0.32,M['rubber'],rot=(0,math.pi/2,0),verts=24,parent=root)
@@ -679,23 +762,24 @@ def radar():
     cyl("pedestal_ring",(0,0.55,1.98),0.72,0.18,M['steel'],verts=20,parent=root)
     tur=empty("Turret",(0,0.55,2.05),root)
     box("yoke",(0,-0.25,0.55),(0.65,0.6,1.15),M['dark'],bevel=0.06,parent=tur)
-    dish=sphere("radar_dish",(0,0.35,1.55),(2.35,0.55,1.45),M['white'],tur,seg=32,subdiv=2)
-    dish.rotation_euler=(math.radians(-38),0,0)
-    # dish grid ribs
-    for i in range(9):
-        x=-2.0+i*0.5
-        rib=box("dish_rib",(x,0.62,1.55),(0.07,0.1,2.55),M['steel'],bevel=0.02,parent=tur)
-        rib.rotation_euler=(math.radians(-38),0,0)
-    for j in range(5):
-        z=0.55+j*0.52; y=0.35+(z-1.55)*math.tan(math.radians(38))+0.28
-        rib=box("dish_rib_h",(0,y,z),(4.35-j*0.25,0.09,0.07),M['steel'],bevel=0.02,parent=tur)
-        rib.rotation_euler=(math.radians(-38),0,0)
-    box("dish_stripe",(0,0.95,2.72),(3.4,0.14,0.3),M['team'],rot=(math.radians(-38),0,0),parent=tur)
-    # feed arm + horn
-    cyl("feed_arm",(0,1.55,2.15),0.045,1.9,M['steel'],rot=(math.radians(52),0,0),verts=10,parent=tur)
-    cone("feed_horn",(0,2.25,2.72),0.3,0.1,0.55,M['dark'],rot=(math.radians(128),0,0),verts=18,parent=tur)
+    # true paraboloid dish, olive-grey, tilted up-forward; feed horn at focal point
+    _fp,_ax,_u,_v=dish_mesh("radar_dish",(0,0.1,1.35),2.05,0.52,36,M['dish'],tur,seg=40)
+    _C=Vector((0,0.1,1.35))
+    # rim stiffener ring segments + back ribs to hub
+    for k in range(16):
+        a=k*math.pi/8
+        rim=_C+_ax*0.52+(_u*math.cos(a)+_v*math.sin(a))*2.05
+        cyl_between("dish_back_rib",tuple(_C-_ax*0.1),tuple(rim-_ax*0.09),0.035,M['steel'],tur,verts=8)
+    box("dish_hub",(0,-0.05,1.18),(0.55,0.5,0.55),M['dark'],bevel=0.06,parent=tur)
+    cyl_between("feed_arm",(0,0.1,1.35),_fp,0.045,M['steel'],tur,verts=10)
+    _horn=cone("feed_horn",tuple(Vector(_fp)+_ax*0.12),0.3,0.1,0.55,M['dark'],verts=18,parent=tur)
+    _horn.rotation_mode='QUATERNION'
+    _horn.rotation_quaternion=Vector((0,0,1)).rotation_difference(-_ax)
+    for k in range(3):
+        a=math.radians(90+k*120)
+        rim=_C+_ax*0.52+(_u*math.cos(a)+_v*math.sin(a))*1.95
+        cyl_between("feed_strut",tuple(rim),_fp,0.028,M['steel'],tur,verts=8)
     for s in (-1,1):
-        cyl("feed_strut",(1.35*s,1.35,1.95),0.03,2.3,M['steel'],rot=(math.radians(58),0,s*math.radians(38)),verts=8,parent=tur)
         cyl("actuator",(0.7*s,-0.55,0.7),0.07,1.25,M['steel'],rot=(math.radians(42),0,0),verts=10,parent=tur)
     box("iff_array",(0,0.15,0.42),(1.7,0.18,0.42),M['armor'],bevel=0.04,parent=tur)
     for i in range(6):
@@ -725,14 +809,14 @@ def hq():
         for i in range(6):
             x=-6.1+i*1.85
             box("window_frame",(x,2.58,z),(1.15,0.14,1.25),M['dark'],parent=root)
-            box("window",(x,2.66,z),(1.0,0.07,1.1),M['glass'],parent=root)
+            box("window",(x,2.66,z),(1.0,0.07,1.1),M['window_dark'],parent=root)
             box("window_bar",(x,2.7,z),(0.07,0.06,1.1),M['dark'],parent=root)
             if (i+f)%2==0:
                 box("ac_unit",(x+0.55,2.85,z-0.95),(0.8,0.42,0.55),M['white'],bevel=0.04,parent=root)
-            box("window_back",(x,-5.02,z),(1.0,0.07,1.1),M['glass'],parent=root)
+            box("window_back",(x,-5.02,z),(1.0,0.07,1.1),M['window_dark'],parent=root)
     for s in (-1,1):
         for i in range(3):
-            box("side_window",(-1.5+5.53*s,-3.4+i*2.2,3.0),(0.07,1.0,1.1),M['glass'],parent=root)
+            box("side_window",(-1.5+5.53*s,-3.4+i*2.2,3.0),(0.07,1.0,1.1),M['window_dark'],parent=root)
     # entrance portico + steps + team stripe band
     box("stripe_band",(-1.5,2.6,3.18),(11.05,0.12,0.5),M['team'],parent=root)
     box("portico_roof",(-1.5,3.85,3.35),(4.4,2.3,0.22),M['concrete_d'],bevel=0.05,parent=root)
@@ -747,7 +831,7 @@ def hq():
     box("annex",(5.9,-2.4,1.75),(4.6,5.6,2.8),M['brick'],bevel=0.07,parent=root)
     box("annex_roof",(5.9,-2.4,3.32),(5.1,6.1,0.34),M['concrete_d'],bevel=0.05,parent=root)
     for i in range(3):
-        box("annex_window",(4.6+i*1.35,0.45,2.0),(0.9,0.08,1.0),M['glass'],parent=root)
+        box("annex_window",(4.6+i*1.35,0.45,2.0),(0.9,0.08,1.0),M['window_dark'],parent=root)
     box("annex_door",(7.2,0.45,1.25),(1.0,0.1,1.95),M['dark'],parent=root)
     # comms tower (lattice) rear-left
     tx,ty=-6.9,-4.6
@@ -765,8 +849,18 @@ def hq():
     sphere("tower_light",(tx,ty,14.05),(0.1,0.1,0.1),M['red'],root,seg=10,subdiv=1)
     for i in range(3):
         box("tower_dipole",(tx,ty,11.2+i*0.75),(1.5-i*0.3,0.05,0.05),M['dark'],parent=root)
-    dish=sphere("tower_dish",(tx+0.85,ty+0.4,9.3),(0.85,0.4,0.85),M['white'],root,seg=22,subdiv=2)
-    dish.rotation_euler=(math.radians(-48),0,math.radians(-30))
+    _tfp,_tax,_tu,_tv=dish_mesh("tower_dish",(tx+0.8,ty+0.35,9.15),0.8,0.24,42,M['dish'],root,seg=28)
+    cyl_between("tower_dish_feed",(tx+0.8,ty+0.35,9.15),_tfp,0.03,M['dark'],root,verts=8)
+    sphere("tower_dish_lnb",_tfp,(0.08,0.08,0.08),M['dark'],root,seg=10,subdiv=1)
+    # fortification: boarded windows, sandbags under ground-floor windows, camo drape on roof edge
+    for i in (0,3,5):
+        x=-6.1+i*1.85
+        for j in range(3):
+            box("window_board",(x,2.74,1.6+j*0.36),(1.12,0.05,0.3),M['wood'],rot=(0,0,math.radians(4 if j%2 else -3)),bevel=0.015,parent=root)
+    sandbags(root,-6.9,3.9,3.05,0.42,rows=3)
+    box("camo_drape",(-1.5,2.95,5.55),(10.6,1.15,0.07),M['canvas'],rot=(math.radians(38),0,0),bevel=0.02,parent=root)
+    box("camo_drape_side",(4.35,-1.2,5.55),(0.07,7.4,1.0),M['canvas'],rot=(0,math.radians(-32),0),bevel=0.02,parent=root)
+    antenna(-4.2,0.8,5.85,2.9,root); antenna(0.8,-4.3,5.85,3.6,root)
     # flagpole + team flag front
     cyl("flagpole",(3.6,4.6,4.4),0.055,8.8,M['steel'],verts=12,parent=root)
     sphere("flag_finial",(3.6,4.6,8.9),(0.11,0.11,0.11),M['steel'],root,seg=12,subdiv=1)
@@ -780,8 +874,8 @@ def hq():
     box("guard_post",(6.9,4.9,1.35),(1.7,1.7,2.35),M['concrete'],bevel=0.06,parent=root)
     box("guard_roof",(6.9,4.9,2.68),(2.05,2.05,0.2),M['concrete_d'],bevel=0.04,parent=root)
     for s in (-1,1):
-        box("guard_window",(6.9+0.87*s,4.9,1.85),(0.06,0.95,0.7),M['glass'],parent=root)
-    box("guard_window_f",(6.9,5.78,1.85),(0.95,0.06,0.7),M['glass'],parent=root)
+        box("guard_window",(6.9+0.87*s,4.9,1.85),(0.06,0.95,0.7),M['window_dark'],parent=root)
+    box("guard_window_f",(6.9,5.78,1.85),(0.95,0.06,0.7),M['window_dark'],parent=root)
     box("guard_stripe",(6.9,5.79,1.15),(1.72,0.05,0.34),M['team'],parent=root)
     for x in (-4.6,-1.5,1.6):
         box("barrier",(x,5.55,0.55),(2.2,0.55,0.85),M['concrete'],bevel=0.07,parent=root)
@@ -852,7 +946,7 @@ def soldier_parts(root,ox=0.0,oy=0.0,scale=1.0,pose='stand',rifle=True):
     S("torso",(0,0,torso_z),(0.27,0.19,0.34),M['uniform'],seg=24)
     # plate carrier front/back + MOLLE rows + mag pouches
     B("plate_front",(0,0.19,torso_z+0.02),(0.42,0.1,0.52),M['webbing'],bev=0.05)
-    B("plate_back",(0,-0.2,torso_z+0.02),(0.42,0.1,0.52),M['webbing'],bev=0.05)
+    B("plate_back",(0,-0.2,torso_z+0.02),(0.38,0.09,0.5),M['uniform'],bev=0.05)
     for r in range(4):
         B("molle",(0,0.25,torso_z-0.18+r*0.13),(0.4,0.03,0.05),M['dark'],bev=0.01)
     for i in range(3):
@@ -862,10 +956,11 @@ def soldier_parts(root,ox=0.0,oy=0.0,scale=1.0,pose='stand',rifle=True):
     B("radio",(-0.17,0.24,torso_z+0.2),(0.11,0.08,0.2),M['dark'],bev=0.025)
     C("radio_antenna",(-0.2,0.22,torso_z+0.55),0.012,0.55,M['dark'],verts=6)
     # backpack + bedroll + canteen + entrenching tool
-    B("backpack",(0,-0.36,torso_z+0.05),(0.46,0.26,0.62),M['uniform'],bev=0.09)
-    for i in range(3):
-        B("pack_strap",(0,-0.5,torso_z-0.16+i*0.2),(0.48,0.03,0.06),M['webbing'],bev=0.01)
-    C("bedroll",(0,-0.38,torso_z+0.45),0.13,0.52,M['canvas'],rot=(0,math.pi/2,0),verts=16)
+    B("backpack",(0,-0.315,torso_z+0.0),(0.37,0.17,0.47),M['uniform'],bev=0.07)
+    B("pack_flap",(0,-0.4,torso_z+0.16),(0.34,0.04,0.2),M['webbing'],bev=0.02)
+    for i in range(2):
+        B("pack_strap",(0,-0.41,torso_z-0.1+i*0.18),(0.38,0.025,0.045),M['webbing'],bev=0.01)
+    C("bedroll",(0,-0.33,torso_z+0.32),0.085,0.4,M['canvas'],rot=(0,math.pi/2,0),verts=14)
     C("canteen",(0.3,-0.22,hip_z+0.18),0.075,0.2,M['armor'],verts=14)
     B("etool",(-0.3,-0.24,hip_z+0.2),(0.16,0.06,0.34),M['dark'],bev=0.02)
     # shoulders / arms holding rifle forward (or resting)
@@ -896,7 +991,7 @@ def soldier_parts(root,ox=0.0,oy=0.0,scale=1.0,pose='stand',rifle=True):
         S("ear",(0.125*s,0,head_z),(0.03,0.045,0.06),M['skin'],seg=12)
         B("headset_cup",(0.15*s,0,head_z+0.01),(0.06,0.13,0.15),M['dark'],bev=0.025)
     B("goggles",(0,0.125,head_z+0.045),(0.24,0.06,0.09),M['glass'],bev=0.03)
-    B("goggle_strap",(0,-0.02,head_z+0.05),(0.28,0.24,0.05),M['dark'],bev=0.02)
+    C("goggle_strap",(0,-0.01,head_z+0.05),0.142,0.045,M['dark'],verts=20)
     helm=S("helmet",(0,-0.015,head_z+0.075),(0.165,0.18,0.155),M['uniform'],seg=26)
     C("helmet_rim",(0,-0.01,head_z+0.035),0.175,0.055,M['uniform'],verts=26)
     for i in range(6):  # helmet cover loops / rails
@@ -907,7 +1002,7 @@ def soldier_parts(root,ox=0.0,oy=0.0,scale=1.0,pose='stand',rifle=True):
         C("nvg_tube",(0.055*s,0.24,head_z+0.1),0.032,0.16,M['dark'],rot=(math.pi/2.15,0,0),verts=12)
         C("nvg_lens",(0.055*s,0.315,head_z+0.075),0.026,0.03,M['glass'],rot=(math.pi/2.15,0,0),verts=12)
     B("helmet_light",(0.17,0.08,head_z+0.12),(0.06,0.1,0.07),M['dark'],bev=0.02)
-    B("team_helmet_band",(0,-0.01,head_z+0.16),(0.345,0.37,0.05),M['team'],bev=0.02)
+    B("team_helmet_patch",(0.165,-0.01,head_z+0.1),(0.025,0.13,0.09),M['team'],bev=0.008)
     if not rifle:
         return None
     # rifle: Barrel empty at receiver, pointing +Y
@@ -961,12 +1056,12 @@ def mortar_team():
         box("baseplate_rib",(math.cos(a)*0.3,0.1+math.sin(a)*0.3,0.13),(0.3,0.07,0.05),M['steel'],rot=(0,0,a),parent=root)
     cyl("base_socket",(0,0.1,0.18),0.11,0.16,M['steel'],verts=14,parent=root)
     bar=empty("Barrel",(0,0.1,0.24),root)
-    bar.rotation_euler=(math.radians(-58),0,0)  # high elevation, muzzle up-forward
-    cyl("mortar_tube",(0,0.62,0),0.075,1.35,M['armor'],rot=(math.pi/2,0,0),verts=20,parent=bar)
-    cyl("muzzle_ring",(0,1.32,0),0.09,0.1,M['dark'],rot=(math.pi/2,0,0),verts=18,parent=bar)
-    cyl("bore",(0,1.38,0),0.062,0.03,M['rubber'],rot=(math.pi/2,0,0),verts=16,parent=bar)
+    bar.rotation_euler=(math.radians(58),0,0)  # tube +Y rotated up: muzzle high, forward
+    cyl("mortar_tube",(0,0.68,0),0.088,1.5,M['armor'],rot=(math.pi/2,0,0),verts=20,parent=bar)
+    cyl("muzzle_ring",(0,1.45,0),0.105,0.11,M['dark'],rot=(math.pi/2,0,0),verts=18,parent=bar)
+    cyl("bore",(0,1.51,0),0.072,0.03,M['rubber'],rot=(math.pi/2,0,0),verts=16,parent=bar)
     for i in range(4):
-        cyl("tube_ring",(0,0.25+i*0.3,0),0.083,0.05,M['dark'],rot=(math.pi/2,0,0),verts=18,parent=bar)
+        cyl("tube_ring",(0,0.3+i*0.32,0),0.096,0.05,M['dark'],rot=(math.pi/2,0,0),verts=18,parent=bar)
     cyl("breech",(0,-0.08,0),0.1,0.22,M['dark'],rot=(math.pi/2,0,0),verts=16,parent=bar)
     # bipod legs + traversing mechanism + sight
     for s in (-1,1):
@@ -980,9 +1075,9 @@ def mortar_team():
         box("handwheel_spoke",(0.37,0.52+math.cos(a)*0.09,0.78+math.sin(a)*0.09),(0.03,0.2,0.035),M['steel'],rot=(a,0,0),parent=root)
     box("sight_unit",(-0.3,0.45,0.95),(0.16,0.22,0.2),M['dark'],bevel=0.03,parent=root)
     cyl("sight_optic",(-0.3,0.58,1.02),0.04,0.16,M['glass'],rot=(math.pi/2,0,0),verts=12,parent=root)
-    box("team_stripe_tube",(0,0.35,0.32),(0.2,0.3,0.06),M['team'],rot=(math.radians(-58),0,0),parent=root)
+    box("team_stripe_tube",(0,0.28,0.62),(0.2,0.06,0.3),M['team'],rot=(math.radians(58),0,0),parent=root)
     # ammo: crates + bombs ready
-    for i,(x,y) in enumerate([(-1.05,-0.55),(-1.0,0.25),(1.1,-0.7)]):
+    for i,(x,y) in enumerate([(-1.75,-1.05),(1.8,-1.15),(-1.85,0.35)]):
         box("ammo_crate",(x,y,0.28),(0.78,0.62,0.5),M['wood'],rot=(0,0,random.uniform(-0.12,0.12)),bevel=0.03,parent=root)
         box("crate_lid",(x,y,0.56),(0.82,0.66,0.08),M['wood'],bevel=0.02,parent=root)
         box("crate_strap",(x,y,0.32),(0.82,0.12,0.54),M['dark'],parent=root)
@@ -995,17 +1090,17 @@ def mortar_team():
             box("bomb_fin",(x+math.cos(a)*0.07,y+math.sin(a)*0.07,z-0.17),(0.02,0.09,0.13),M['dark'],rot=(0,0,a),parent=root)
         cyl("bomb_band",(x,y,z+0.08),0.066,0.05,M['team'],rot=(tilt,0,0),verts=16,parent=root)
     for i in range(5):
-        bomb(-0.75+i*0.24,-0.95,0.3)
+        bomb(-0.55+i*0.24,-1.3,0.3)
     bomb(0.72,0.15,0.32,tilt=0.35)
     bomb(0.95,-0.15,0.3)
     # two crew: gunner kneeling left, loader kneeling right holding bomb pose (rifle slung = no rifle)
-    soldier_parts(root,ox=-0.95,oy=-0.55,scale=0.97,pose='kneel',rifle=False)
-    soldier_parts(root,ox=0.95,oy=-0.62,scale=0.97,pose='kneel',rifle=False)
+    soldier_parts(root,ox=-1.18,oy=-0.42,scale=0.97,pose='kneel',rifle=False)
+    soldier_parts(root,ox=1.18,oy=-0.48,scale=0.97,pose='kneel',rifle=False)
     # sandbag arc front
     for row in range(2):
         for i in range(9):
             a=math.radians(-55+i*13.75)
-            sphere("sandbag",(math.sin(a)*1.75,0.25+math.cos(a)*1.55,0.24+row*0.3),(0.3,0.2,0.17),
+            sphere("sandbag",(math.sin(a)*2.0,0.3+math.cos(a)*1.8,0.17+row*0.27),(0.3,0.2,0.155),
                    M['sand'],root,seg=12,subdiv=0,jitter=0.02)
     return root
 

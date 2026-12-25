@@ -55,19 +55,24 @@ def mats():
     M['steel']=mat("steel",(0.32,0.34,0.36),0.38,0.9)
     M['track']=mat("track",(0.10,0.09,0.08),0.62,0.7)
     M['rubber']=mat("rubber",(0.03,0.03,0.03),0.92,0.0)
-    M['glass']=mat("glass",(0.05,0.16,0.22),0.08,0.4)
+    M['glass']=mat("glass",(0.03,0.08,0.11),0.12,0.4)
     M['era']=mat("era",(0.13,0.16,0.09),0.6,0.3)
-    M['concrete']=mat("concrete",(0.42,0.41,0.38),0.9,0.0)
-    M['concrete_d']=mat("concrete_dark",(0.26,0.25,0.23),0.95,0.0)
-    M['brick']=mat("brick",(0.38,0.18,0.12),0.9,0.0)
-    M['wood']=mat("wood",(0.30,0.20,0.11),0.85,0.0)
-    M['bark']=mat("bark",(0.16,0.11,0.07),0.95,0.0)
-    M['leaf']=mat("leaf",(0.08,0.20,0.06),0.9,0.0)
-    M['leaf2']=mat("leaf_light",(0.16,0.30,0.08),0.9,0.0)
-    M['sand']=mat("sandbag",(0.40,0.34,0.22),0.95,0.0)
-    M['rust']=mat("rust",(0.30,0.16,0.08),0.8,0.4)
+    M['concrete']=mat("concrete",(0.115,0.105,0.082),0.95,0.0)
+    M['concrete_d']=mat("concrete_dark",(0.045,0.042,0.037),0.97,0.0)
+    M['brick']=mat("brick",(0.085,0.030,0.018),0.95,0.0)
+    M['wood']=mat("wood",(0.085,0.048,0.022),0.9,0.0)
+    M['bark']=mat("bark",(0.032,0.021,0.013),0.98,0.0)
+    M['leaf']=mat("leaf",(0.010,0.032,0.008),0.97,0.0)
+    M['leaf2']=mat("leaf_light",(0.022,0.052,0.012),0.97,0.0)
+    M['sand']=mat("sandbag",(0.095,0.068,0.036),0.97,0.0)
+    M['rust']=mat("rust",(0.085,0.032,0.012),0.85,0.3)
     M['red']=mat("red_light",(0.6,0.02,0.02),0.3,0.1)
-    M['white']=mat("paint_white",(0.75,0.75,0.72),0.6,0.1)
+    M['white']=mat("paint_white",(0.20,0.19,0.17),0.85,0.1)
+    M['soil']=mat("soil_dark",(0.026,0.018,0.011),1.0,0.0)
+    M['soil2']=mat("soil_mid",(0.052,0.037,0.022),1.0,0.0)
+    M['char']=mat("char",(0.035,0.033,0.03),1.0,0.0)
+    M['leaf3']=mat("leaf_olive",(0.038,0.065,0.016),0.97,0.0)
+    M['bark_d']=mat("bark_dark",(0.016,0.011,0.007),1.0,0.0)
 
 # ---------- primitives ----------
 def finish(o,m,parent=None,bevel=0.0,subdiv=0):
@@ -115,6 +120,14 @@ def wedge(name,loc,w,l,h_front,h_back,m,parent=None,rot_z=0):
     o=bpy.data.objects.new(name,me); bpy.context.collection.objects.link(o)
     o.location=loc; o.rotation_euler=(0,0,rot_z)
     return finish(o,m,parent,0.015)
+
+def branch_between(p1,p2,r,m,parent=None,name="branch"):
+    a,b=Vector(p1),Vector(p2); d=b-a; L=d.length
+    bpy.ops.mesh.primitive_cone_add(vertices=10,radius1=r,radius2=r*0.55,depth=L,location=(a+b)/2)
+    o=bpy.context.object; o.name=name
+    o.rotation_mode='QUATERNION'; o.rotation_quaternion=Vector((0,0,1)).rotation_difference(d.normalized())
+    bpy.ops.object.shade_smooth()
+    return finish(o,m,parent)
 
 def empty(name,loc,parent=None):
     o=bpy.data.objects.new(name,None); bpy.context.collection.objects.link(o)
@@ -189,7 +202,8 @@ def tank():
         box("periscope",(-0.95+i*0.2,2.55,1.52),(0.14,0.1,0.09),M['glass'],bevel=0.01,parent=root)
     cyl("fuel_drum_l",(-0.75,-3.85,1.05),0.32,1.3,M['armor'],rot=(0,math.pi/2,0),verts=18,parent=root)
     cyl("fuel_drum_r",(0.75,-3.85,1.05),0.32,1.3,M['armor'],rot=(0,math.pi/2,0),verts=18,parent=root)
-    cyl("log",(0,-3.7,0.55),0.16,3.1,M['wood'],rot=(0,math.pi/2,0),verts=12,parent=root)
+    cyl("log",(0,-3.78,0.62),0.16,3.1,M['wood'],rot=(0,math.pi/2,0),verts=12,parent=root)
+    for s in (-1,1): box("log_bracket",(1.25*s,-3.62,0.72),(0.09,0.4,0.5),M['dark'],parent=root)
     # turret
     tur=empty("Turret",(0,0.25,1.46),root)
     wedge("turret_body",(0,0.1,0),2.35,3.1,0.55,0.78,M['armor'],tur)
@@ -293,8 +307,9 @@ def artillery():
         box("fender",(1.6*s,0,1.3),(0.5,7.2,0.06),M['armor2'],bevel=0.02,parent=root)
         for i in range(5):
             box("skirt",(1.76*s,2.7-i*1.35,0.95),(0.06,1.28,0.58),M['armor2'],bevel=0.02,parent=root)
-        box("spade_arm",(1.05*s,-3.9,0.55),(0.16,1.3,0.16),M['dark'],rot=(math.radians(28),0,0),parent=root)
-    box("spade",(0,-4.45,0.28),(2.5,0.14,0.85),M['dark'],rot=(math.radians(18),0,0),bevel=0.03,parent=root)
+        box("spade_arm",(1.05*s,-3.95,0.72),(0.16,1.35,0.16),M['dark'],rot=(math.radians(24),0,0),parent=root)
+    box("spade",(0,-4.5,0.46),(2.5,0.14,0.85),M['dark'],rot=(math.radians(18),0,0),bevel=0.03,parent=root)
+    box("spade_edge",(0,-4.62,0.11),(2.5,0.2,0.1),M['steel'],rot=(math.radians(18),0,0),parent=root)
     box("driver_cab",(-0.85,2.7,1.85),(1.15,1.3,0.65),M['armor2'],bevel=0.05,parent=root)
     box("cab_glass",(-0.85,3.36,1.95),(0.95,0.05,0.38),M['glass'],parent=root)
     for i in range(6):
@@ -308,8 +323,9 @@ def artillery():
     smoke_launchers(1.3,1.35,0.7,tur)
     for s in (-1,1):
         box("ammo_box",(1.05*s,-1.75,0.75),(0.55,0.7,0.9),M['armor2'],bevel=0.03,parent=tur)
+        box("shell_rack",(1.05*s,-1.72,0.28),(0.5,0.62,0.1),M['dark'],parent=tur)
         for i in range(3):
-            cyl("shell",(0.95*s,-2.35,0.35+i*0.02),0.085,0.85,M['steel'],rot=(0,0,0),verts=12,parent=tur)
+            cyl("shell",(0.88*s+i*0.17*s,-1.72,0.42),0.075,0.55,M['steel'],rot=(math.pi/2,0,0),verts=12,parent=tur)
     box("mg_mount",(-0.6,1.05,1.55),(0.09,0.09,0.3),M['dark'],parent=tur)
     box("mg_body",(-0.6,1.35,1.72),(0.1,0.65,0.14),M['dark'],bevel=0.02,parent=tur)
     cyl("mg_barrel",(-0.6,1.95,1.74),0.025,0.65,M['steel'],rot=(math.pi/2,0,0),verts=8,parent=tur)
@@ -350,15 +366,15 @@ def heli():
             a=k*math.pi*2/7
             cyl("pod_tube",(2.55*s+math.cos(a)*0.17,1.42,-0.28+math.sin(a)*0.17),0.065,0.06,M['dark'],rot=(math.pi/2,0,0),verts=10,parent=body)
         box("pylon",(1.55*s,0.55,-0.22),(0.16,0.8,0.42),M['dark'],parent=body)
-        for dz in (0,0.3):
+        for dz in (0,):
             cyl("atgm",(1.55*s,0.75,-0.62+dz*0),0.09,1.5,M['armor2'],rot=(math.pi/2,0,0),verts=14,parent=body)
             cone("atgm_nose",(1.55*s,1.62,-0.62),0.09,0.01,0.28,M['dark'],rot=(math.pi/2,0,0),verts=14,parent=body)
             for f in range(4):
                 box("atgm_fin",(1.55*s+math.cos(f*math.pi/2)*0.13,0.12,-0.62+math.sin(f*math.pi/2)*0.13),(0.03,0.3,0.2),M['dark'],rot=(f*math.pi/2,0,0),parent=body)
         # gear
         cyl("gear_strut",(0.95*s,1.15,-0.95),0.07,0.85,M['steel'],rot=(0,s*math.radians(18),0),verts=10,parent=body)
-        cyl("wheel",(1.12*s,1.15,-1.38),0.30,0.2,M['rubber'],rot=(0,math.pi/2,0),verts=18,parent=body)
-        cyl("wheel_hub",(1.12*s,1.15,-1.38),0.14,0.22,M['steel'],rot=(0,math.pi/2,0),verts=12,parent=body)
+        cyl("wheel",(1.12*s,1.15,-1.25),0.30,0.2,M['rubber'],rot=(0,math.pi/2,0),verts=18,parent=body)
+        cyl("wheel_hub",(1.12*s,1.15,-1.25),0.14,0.22,M['steel'],rot=(0,math.pi/2,0),verts=12,parent=body)
         box("flare_dispenser",(0.92*s,-1.55,-0.35),(0.18,0.65,0.4),M['dark'],bevel=0.03,parent=body)
         box("nav_light",(2.82*s,0.55,0.22),(0.09,0.22,0.09),M['red'] if s<0 else M['leaf2'],parent=body)
     # chin gun turret
@@ -396,169 +412,254 @@ def heli():
 
 def bunker():
     clear(); root=empty("bunker",(0,0,0))
-    # earth mound
-    sphere("mound",(0,-0.6,-0.4),(4.6,3.6,1.7),M['sand'],root,seg=28,subdiv=2,jitter=0.08)
-    box("base",(0,0,0.35),(6.4,4.6,0.7),M['concrete_d'],bevel=0.06,parent=root)
-    box("walls",(0,-0.2,1.45),(5.6,3.8,1.6),M['concrete'],bevel=0.08,parent=root)
-    box("roof",(0,-0.2,2.42),(6.2,4.4,0.45),M['concrete'],bevel=0.08,parent=root)
-    box("roof_lip",(0,1.95,2.2),(6.2,0.35,0.5),M['concrete_d'],bevel=0.05,parent=root)
-    # firing slits front (+Y)
-    for x in (-1.7,0,1.7):
-        box("slit_frame",(x,1.72,1.62),(1.35,0.22,0.62),M['concrete_d'],bevel=0.04,parent=root)
-        box("slit",(x,1.85,1.62),(1.15,0.1,0.34),M['rubber'],parent=root)
-        cyl("mg_barrel",(x,2.25,1.6),0.035,0.85,M['dark'],rot=(math.pi/2,0,0),verts=10,parent=root)
+    # --- hand-placed: low earth berms (flat, dark soil), NO ellipsoid mound ---
+    # front berm: high edge against wall (y=2.2, h=1.0) sloping to toe (y=3.9, h=0.18)
+    wedge("berm_front",(0,3.05,0),7.4,1.7,0.18,1.0,M['soil'],root)
+    wedge("berm_front_top",(0,2.62,0.82),6.6,0.85,0.30,0.42,M['soil2'],root)
+    # side berms: sloped boxes leaning on side walls, toe outboard
     for s in (-1,1):
-        box("side_slit",(2.82*s,0.5,1.62),(0.1,0.9,0.32),M['rubber'],parent=root)
-        box("side_frame",(2.8*s,0.5,1.62),(0.16,1.1,0.55),M['concrete_d'],bevel=0.03,parent=root)
-    box("door",(0,-2.12,1.25),(1.0,0.12,1.9),M['dark'],bevel=0.03,parent=root)
+        box("berm_side",(3.55*s,-0.2,0.58),(1.5,5.4,0.7),M['soil'],rot=(0,s*math.radians(22),0),bevel=0.16,parent=root)
+        box("berm_side_top",(3.15*s,-0.2,0.88),(0.9,4.8,0.45),M['soil2'],rot=(0,s*math.radians(16),0),bevel=0.12,parent=root)
+    # rear low berm, door kept clear in middle
+    for s in (-1,1):
+        wedge("berm_rear",(2.15*s,-2.85,0),3.1,1.2,0.75,0.15,M['soil'],root)
+    # scattered soil clods on berms (explicit positions)
+    for (x,y,z,s) in [(-2.6,3.3,0.42,0.22),(-1.2,3.55,0.30,0.17),(0.4,3.25,0.48,0.20),(1.9,3.6,0.28,0.15),
+                      (3.0,3.15,0.52,0.19),(-3.75,1.2,0.55,0.18),(3.8,-1.4,0.5,0.2),(-3.8,-2.0,0.45,0.16)]:
+        sphere("soil_clod",(x,y,z),(s,s*0.85,s*0.6),M['soil2'],root,seg=9,subdiv=0)
+    # --- concrete body ---
+    box("base",(0,0,0.32),(6.4,4.6,0.64),M['concrete_d'],bevel=0.05,parent=root)
+    box("walls",(0,-0.2,1.42),(5.6,3.8,1.56),M['concrete'],bevel=0.06,parent=root)
+    box("roof",(0,-0.2,2.40),(6.2,4.4,0.42),M['concrete'],bevel=0.06,parent=root)
+    box("roof_soil",(0,-0.55,2.66),(5.5,3.1,0.12),M['soil'],bevel=0.05,parent=root)
+    box("roof_lip",(0,1.95,2.18),(6.2,0.35,0.48),M['concrete_d'],bevel=0.04,parent=root)
+    # weather stains on front wall
+    for (x,w) in [(-2.3,0.5),(-0.6,0.35),(1.1,0.6),(2.45,0.4)]:
+        box("stain",(x,1.715,1.15),(w,0.025,1.5),M['concrete_d'],parent=root)
+    # firing slits front (+Y): frame proud of wall face y=1.70, black slot, MG barrel out
+    for x in (-1.7,0,1.7):
+        box("slit_frame",(x,1.78,1.62),(1.35,0.24,0.62),M['concrete_d'],bevel=0.04,parent=root)
+        box("slit",(x,1.92,1.62),(1.15,0.06,0.34),M['char'],parent=root)
+        box("slit_sill",(x,1.86,1.26),(1.45,0.3,0.12),M['concrete_d'],bevel=0.02,parent=root)
+        cyl("mg_barrel",(x,2.32,1.60),0.035,0.85,M['dark'],rot=(math.pi/2,0,0),verts=10,parent=root)
+    for s in (-1,1):
+        box("side_frame",(2.84*s,0.5,1.62),(0.16,1.1,0.55),M['concrete_d'],bevel=0.03,parent=root)
+        box("side_slit",(2.94*s,0.5,1.62),(0.06,0.9,0.32),M['char'],parent=root)
+    box("door",(0,-2.14,1.22),(1.0,0.12,1.9),M['dark'],bevel=0.03,parent=root)
     for i in range(4):
-        box("door_rib",(0,-2.2,0.6+i*0.45),(0.9,0.05,0.09),M['steel'],parent=root)
-    cyl("vent",(2.1,-1.2,2.95),0.22,0.65,M['rust'],verts=14,parent=root)
-    cone("vent_cap",(2.1,-1.2,3.38),0.34,0.05,0.28,M['rust'],verts=14,parent=root)
-    cyl("periscope",(-2.0,0.9,2.95),0.09,0.7,M['dark'],verts=10,parent=root)
-    box("periscope_head",(-2.0,1.05,3.32),(0.2,0.34,0.18),M['dark'],bevel=0.03,parent=root)
-    # sandbag rows front and roof edge
-    for row in range(3):
-        for i in range(14):
-            x=-3.0+i*0.46+(0.2 if row%2 else 0)
-            sphere("sandbag",(x,2.55+row*0.05,0.28+row*0.30),(0.30,0.20,0.17),M['sand'],root,seg=12,subdiv=1,jitter=0.02)
-    for i in range(12):
-        sphere("sandbag_roof",(-2.75+i*0.5,1.85,2.82),(0.30,0.20,0.17),M['sand'],root,seg=12,subdiv=1,jitter=0.02)
-    for i in range(26):  # rubble
-        sphere("rubble",(random.uniform(-4.2,4.2),random.uniform(2.2,4.2),0.12),(random.uniform(0.1,0.35),)*3,M['concrete_d'],root,seg=8,subdiv=0,jitter=0.05)
-    for i in range(8):  # rebar
-        cyl("rebar",(random.uniform(-2.6,2.6),1.9,2.35),0.025,random.uniform(0.5,1.1),M['rust'],rot=(random.uniform(0.6,1.2),0,random.uniform(-0.4,0.4)),verts=6,parent=root)
-    antenna(-2.6,-1.6,2.65,2.8,root)
-    box("ammo_crate",(2.6,-2.5,0.35),(0.9,0.6,0.55),M['wood'],bevel=0.03,parent=root)
-    box("ammo_crate2",(2.55,-2.45,0.92),(0.8,0.55,0.5),M['wood'],rot=(0,0,0.18),bevel=0.03,parent=root)
+        box("door_rib",(0,-2.22,0.58+i*0.45),(0.9,0.05,0.09),M['steel'],parent=root)
+    cyl("vent",(2.1,-1.2,2.92),0.22,0.6,M['rust'],verts=14,parent=root)
+    cone("vent_cap",(2.1,-1.2,3.34),0.34,0.05,0.26,M['rust'],verts=14,parent=root)
+    cyl("periscope",(-2.0,0.9,2.92),0.09,0.66,M['dark'],verts=10,parent=root)
+    box("periscope_head",(-2.0,1.04,3.28),(0.2,0.34,0.18),M['dark'],bevel=0.03,parent=root)
+    # --- sandbag wall in front of slits, top row z~1.02 below slit sill 1.26 ---
+    for row in range(4):
+        for i in range(15):
+            x=-3.22+i*0.46+(0.23 if row%2 else 0)
+            if x>3.35: continue
+            sphere("sandbag",(x,2.42,0.17+row*0.27),(0.31,0.21,0.16),M['sand'],root,seg=12,subdiv=1)
+    for s in (-1,1):  # sandbag cheeks returning to side walls
+        for row in range(3):
+            for i in range(4):
+                sphere("sandbag_cheek",(3.05*s,2.25-i*0.44,0.17+row*0.27),(0.21,0.31,0.16),M['sand'],root,seg=12,subdiv=1)
+    for i in range(12):  # roof-edge sandbags sit on roof slab top z=2.61
+        sphere("sandbag_roof",(-2.75+i*0.5,1.82,2.76),(0.30,0.20,0.16),M['sand'],root,seg=12,subdiv=1)
+    # rubble at berm toe, explicit, resting on ground
+    for (x,y,s,a) in [(-3.4,4.15,0.34,0.4),(-2.2,4.35,0.24,1.2),(-0.7,4.2,0.3,2.1),(0.9,4.4,0.22,0.9),
+                      (2.4,4.18,0.32,1.7),(3.6,4.3,0.25,2.8),(-4.35,1.8,0.28,0.6),(4.4,-0.6,0.3,1.4)]:
+        box("rubble",(x,y,s*0.32),(s,s*0.8,s*0.62),M['concrete_d'],rot=(0,0,a),bevel=0.03,parent=root)
+    # exposed rebar at roof front edge, explicit
+    for (x,tilt) in [(-2.4,0.9),(-1.1,1.15),(0.3,0.8),(1.6,1.05),(2.7,0.95)]:
+        cyl("rebar",(x,2.02,2.42),0.025,0.85,M['rust'],rot=(tilt,0,0.12),verts=6,parent=root)
+    antenna(-2.6,-1.6,2.62,2.8,root)
+    box("ammo_crate",(2.45,-2.95,0.28),(0.9,0.6,0.55),M['wood'],bevel=0.03,parent=root)
+    box("ammo_crate2",(2.45,-2.95,0.81),(0.8,0.55,0.5),M['wood'],rot=(0,0,0.14),bevel=0.03,parent=root)
     return root
 
 def building():
     clear(); root=empty("building_ruin",(0,0,0))
     W,D,FH=12,9,3.1
     box("slab0",(0,0,0.15),(W+0.6,D+0.6,0.3),M['concrete_d'],bevel=0.04,parent=root)
-    # walls per floor with window holes simulated by segments; damage grows upward/right
+    # window fate table per (floor, bay): G=rare glass, B=boards, H=black hole (most)
+    fate={(0,0):'B',(0,3):'G',(1,1):'G',(1,2):'B',(2,0):'B'}
     for f in range(3):
         z0=0.3+f*FH
-        box("slab",(0,0,z0+FH-0.12),(W,D,0.24),M['concrete'],bevel=0.03,parent=root)
-        # front/back walls: pillars + lintels leaving windows
+        if f<2:
+            box("slab",(0,0,z0+FH-0.12),(W,D,0.24),M['concrete'],bevel=0.03,parent=root)
+        else:  # top slab broken: left part remains, right part collapsed into room
+            box("slab_top_l",(-3.1,0,z0+FH-0.12),(5.8,D,0.24),M['concrete'],bevel=0.03,parent=root)
+            box("slab_top_fallen",(3.35,0.3,z0+1.05),(4.1,5.2,0.24),M['concrete_d'],
+                rot=(math.radians(17),math.radians(-11),0.08),bevel=0.03,parent=root)
+            for i in range(6):  # rebar across broken slab edge x=0.2..0.9
+                cyl("slab_rebar",(0.55,-3.4+i*1.35,z0+FH-0.16),0.028,1.15,M['rust'],
+                    rot=(0,math.radians(96),0),verts=6,parent=root)
         for side in (-1,1):
             y=side*(D/2-0.15)
             for i in range(5):
                 x=-W/2+0.4+i*(W-0.8)/4
-                if f==2 and side==1 and i>=3: continue  # blown corner
+                if f==2 and side==1 and i>=3: continue   # blown front-right corner
                 if f==2 and side==-1 and i==4: continue
+                if f==1 and side==1 and i==4:  # cracked pillar, shortened
+                    box("pillar_broken",(x,y,z0+0.95),(0.55,0.3,1.9),M['brick'],rot=(0,0,0.05),bevel=0.04,parent=root)
+                    continue
                 box("pillar",(x,y,z0+FH/2),(0.55,0.3,FH),M['concrete'],bevel=0.03,parent=root)
             for i in range(4):
-                x=-W/2+ (i+0.5)*W/4
-                if f==2 and side==1 and i>=2: 
-                    # jagged remnant
-                    box("remnant",(x-0.8,y,z0+0.5),(1.2,0.3,1.0),M['brick'],rot=(0,0,0.06),bevel=0.04,parent=root)
+                x=-W/2+(i+0.5)*W/4
+                if f==2 and side==1 and i>=2:
+                    box("remnant",(x-0.85,y,z0+0.42),(1.25,0.3,0.85),M['brick'],rot=(0,0,0.07),bevel=0.04,parent=root)
                     continue
                 box("sill",(x,y,z0+0.45),(W/4-0.55,0.3,0.9),M['brick'] if f==0 else M['concrete'],bevel=0.03,parent=root)
                 box("lintel",(x,y,z0+FH-0.45),(W/4-0.55,0.3,0.9),M['concrete'],bevel=0.03,parent=root)
-                if random.random()<0.55:  # remaining glass / boards
-                    if random.random()<0.5:
-                        box("glass",(x,y,z0+1.75),(W/4-0.7,0.05,1.15),M['glass'],parent=root)
-                    else:
-                        for b in range(3):
-                            box("board",(x,y+side*0.18,z0+1.35+b*0.42),(W/4-0.6,0.05,0.3),M['wood'],rot=(0,0,random.uniform(-0.05,0.05)),parent=root)
+                kind=fate.get((f,i),'H') if side==1 else ('B' if (f,i)==(1,3) else 'H')
+                if kind=='G':
+                    box("glass",(x-0.35,y,z0+1.78),(1.05,0.05,1.1),M['glass'],parent=root)
+                    box("hole_dark",(x+0.62,y-side*0.1,z0+1.75),(0.85,0.05,1.25),M['char'],parent=root)
+                elif kind=='B':
+                    box("hole_dark",(x,y-side*0.12,z0+1.75),(W/4-0.75,0.05,1.3),M['char'],parent=root)
+                    for b in range(3):
+                        box("board",(x,y+side*0.19,z0+1.32+b*0.44),(W/4-0.55,0.05,0.3),M['wood'],
+                            rot=(0,0,(-0.05,0.03,-0.02)[b]),parent=root)
+                else:
+                    box("hole_dark",(x,y-side*0.14,z0+1.75),(W/4-0.72,0.05,1.32),M['char'],parent=root)
+                    # jagged glass shards in two corners of the hole
+                    box("shard",(x-0.95,y,z0+2.28),(0.34,0.04,0.3),M['glass'],rot=(0,0,0.5),parent=root)
+                    box("shard",(x+0.98,y,z0+1.28),(0.28,0.04,0.36),M['glass'],rot=(0,0,-0.4),parent=root)
                 box("frame_v",(x,y,z0+1.75),(0.07,0.34,1.3),M['dark'],parent=root)
+                # scorch streak above + rain stain below selected windows
+                if (f*4+i)%3==0:
+                    box("scorch",(x,y+side*0.16,z0+2.58),(1.35,0.025,0.42),M['concrete_d'],parent=root)
+                if (f+i)%2==0:
+                    box("stain",(x+0.55,y+side*0.16,z0+0.70),(0.30,0.025,0.85),M['concrete_d'],parent=root)
         for side in (-1,1):
             x=side*(W/2-0.15)
             for i in range(3):
                 y=-D/2+(i+0.5)*D/3
-                if f==2 and side==1 and i==2: continue
+                if f==2 and side==1 and i>=1: continue  # right wall upper gone
                 box("side_sill",(x,y,z0+0.45),(0.3,D/3-0.5,0.9),M['concrete'],bevel=0.03,parent=root)
                 box("side_lintel",(x,y,z0+FH-0.45),(0.3,D/3-0.5,0.9),M['concrete'],bevel=0.03,parent=root)
+                box("side_hole",(x-side*0.14,y,z0+1.75),(0.05,D/3-0.75,1.32),M['char'],parent=root)
             for i in range(4):
                 y=-D/2+0.4+i*(D-0.8)/3
-                if f==2 and side==1 and i>=2: continue
+                if f==2 and side==1 and i>=1: continue
                 box("side_pillar",(x,y,z0+FH/2),(0.3,0.55,FH),M['concrete'],bevel=0.03,parent=root)
-        # interior partitions + stairs hint
+            if f==2 and side==1:  # jagged remnant of right wall
+                box("side_remnant",(x,-3.4,z0+0.55),(0.3,2.0,1.1),M['brick'],rot=(0.06,0,0),bevel=0.04,parent=root)
         box("partition",(-1.5,0,z0+FH/2),(0.18,D-1.2,FH-0.3),M['concrete_d'],bevel=0.02,parent=root)
-        for s_i in range(6):
-            box("stair",(3.6,-2.6+s_i*0.42,z0+0.25+s_i*0.24),(1.6,0.42,0.14),M['concrete_d'],parent=root)
-        # balconies front
-        for i in range(3):
-            if f==2 and i==2: continue
+        if f<2:
+            for s_i in range(6):
+                box("stair",(3.6,-2.6+s_i*0.42,z0+0.25+s_i*0.24),(1.6,0.42,0.14),M['concrete_d'],parent=root)
+        for i in range(3):  # balconies front; top-right missing, mid one tilted/broken rail
+            if f==2 and i>=1: continue
             x=-3.8+i*3.8
-            box("balcony",(x,D/2+0.55,z0+0.92),(2.4,1.1,0.14),M['concrete'],bevel=0.03,parent=root)
-            for b in range(7):
+            tilt=math.radians(6) if (f,i)==(1,1) else 0
+            box("balcony",(x,D/2+0.55,z0+0.92),(2.4,1.1,0.14),M['concrete'],rot=(tilt,0,0),bevel=0.03,parent=root)
+            nb=4 if (f,i)==(1,1) else 7
+            for b in range(nb):
                 box("rail_bar",(x-1.1+b*0.37,D/2+1.05,z0+1.35),(0.045,0.045,0.75),M['rust'],parent=root)
-            box("rail_top",(x,D/2+1.05,z0+1.74),(2.4,0.06,0.06),M['rust'],parent=root)
-            if random.random()<0.7:
-                box("ac_unit",(x+0.75,D/2+0.35,z0+1.25),(0.75,0.35,0.55),M['white'],bevel=0.03,parent=root)
-    # roof remnants
-    box("roof_slab",(-2.6,0,0.3+3*FH+0.1),(6.4,D-0.4,0.26),M['concrete_d'],rot=(0,math.radians(2.5),0),bevel=0.04,parent=root)
-    box("roof_tilt",(3.4,1.2,0.3+3*FH-0.9),(4.6,5.5,0.24),M['concrete_d'],rot=(math.radians(14),math.radians(-9),0.1),bevel=0.04,parent=root)
-    cyl("water_tank",(-4.2,-2.6,0.3+3*FH+0.95),0.85,1.5,M['rust'],verts=18,parent=root)
-    antenna(-5.2,3.4,0.3+3*FH,3.2,root)
-    # collapsed corner rubble pile
-    for i in range(90):
-        a=random.random()*math.pi*2; r=random.random()**0.6*3.4
-        x=5.2+math.cos(a)*r; y=3.6+math.sin(a)*r*0.8
-        z=max(0.15,(1-r/3.6)*2.4*random.random())
-        s=random.uniform(0.18,0.75)
-        box("rubble",(x,y,z),(s,s*random.uniform(0.4,0.8),s*0.6),random.choice([M['concrete'],M['concrete_d'],M['brick']]),
-            rot=(random.random()*0.8,random.random()*0.8,random.random()*3),bevel=0.03,parent=root)
-    for i in range(40):
-        box("debris",(random.uniform(-7,7),random.uniform(-6.5,6.5),0.12),(random.uniform(0.2,0.7),0.3,0.16),
-            random.choice([M['concrete_d'],M['brick']]),rot=(0,0,random.random()*3),bevel=0.02,parent=root)
-    for i in range(16):  # rebar sticking from broken slab
-        cyl("rebar",(random.uniform(1,5.6),random.uniform(2.5,4.4),random.uniform(6.2,9.2)),0.028,random.uniform(0.7,1.6),M['rust'],
-            rot=(random.uniform(0.4,1.4),0,random.uniform(-0.6,0.6)),verts=6,parent=root)
-    box("sign",(-2.5,D/2+0.22,2.75),(4.6,0.1,0.85),M['rust'],rot=(0,0,math.radians(-4)),bevel=0.03,parent=root)
-    box("doorway",(0,D/2-0.1,1.35),(1.5,0.35,2.4),M['rubber'],parent=root)
-    box("awning",(0,D/2+0.75,2.72),(2.6,1.5,0.08),M['dark'],rot=(math.radians(18),0,0),parent=root)
+            if (f,i)!=(1,1):
+                box("rail_top",(x,D/2+1.05,z0+1.74),(2.4,0.06,0.06),M['rust'],parent=root)
+            if (f,i) in ((0,0),(1,2)):
+                box("ac_unit",(x+0.75,D/2+0.32,z0+1.28),(0.75,0.34,0.55),M['white'],bevel=0.03,parent=root)
+    # roof: left slab only, big hole over right half with rebar + fallen slab visible
+    box("roof_slab",(-3.2,-0.4,0.3+3*FH+0.08),(5.6,D-1.0,0.24),M['concrete_d'],rot=(0,math.radians(1.6),0),bevel=0.04,parent=root)
+    box("roof_edge_broken",(-0.25,1.8,0.3+3*FH-0.28),(1.5,3.4,0.22),M['concrete_d'],
+        rot=(math.radians(-13),math.radians(7),0.05),bevel=0.03,parent=root)
+    for i in range(7):
+        cyl("roof_rebar",(-0.1,-3.6+i*1.2,0.3+3*FH+0.02),0.028,1.5,M['rust'],
+            rot=(0,math.radians(88+i*3),0),verts=6,parent=root)
+    cyl("water_tank",(-4.2,-2.6,0.3+3*FH+0.92),0.85,1.45,M['rust'],rot=(0.05,0.04,0),verts=18,parent=root)
+    cone("tank_lid",(-4.28,-2.66,0.3+3*FH+1.72),0.88,0.25,0.32,M['rust'],rot=(0.09,0.05,0),verts=18,parent=root)
+    antenna(-5.2,3.4,0.3+3*FH,3.0,root)
+    # rubble pile against collapsed front-right corner + wall-base scatter (explicit table)
+    rubble=[(5.6,4.9,0.85,0.9),(6.5,4.2,0.7,0.4),(4.8,5.6,0.62,1.7),(6.9,5.3,0.55,2.4),(5.9,3.6,0.5,1.1),
+            (7.4,3.4,0.45,0.2),(4.4,4.7,0.48,2.9),(6.2,6.1,0.42,1.4),(7.8,4.6,0.4,0.8),(5.2,6.4,0.36,2.0),
+            (6.6,2.6,0.38,1.9),(8.2,5.6,0.34,0.5),(4.0,5.9,0.34,1.2),(7.1,6.6,0.3,2.7)]
+    for (x,y,s,a) in rubble:
+        box("rubble",(x,y,s*0.40),(s,s*0.75,s*0.6),M['concrete_d'] if a>1.2 else M['brick'],
+            rot=(0.12,0.08,a),bevel=0.03,parent=root)
+    box("rubble_slab",(6.3,5.0,0.72),(2.3,1.5,0.2),M['concrete'],rot=(0.18,-0.1,0.6),bevel=0.03,parent=root)
+    for (x,y,s,a) in [(-4.5,5.3,0.5,0.7),(-1.8,5.5,0.42,1.9),(1.2,5.35,0.55,2.6),(3.1,5.6,0.4,0.3),
+                      (-6.7,2.2,0.48,1.3),(-6.8,-1.6,0.4,2.2),(2.2,-5.4,0.5,0.9),(-3.4,-5.5,0.44,1.6)]:
+        box("debris",(x,y,s*0.36),(s,s*0.7,s*0.55),M['brick'] if a>1.5 else M['concrete_d'],
+            rot=(0,0,a),bevel=0.02,parent=root)
+    box("sign",(-2.5,D/2+0.20,2.72),(4.6,0.09,0.85),M['rust'],rot=(0,0,math.radians(-5)),bevel=0.03,parent=root)
+    box("doorway",(0,D/2-0.12,1.32),(1.5,0.3,2.35),M['char'],parent=root)
+    box("awning",(0.15,D/2+0.72,2.62),(2.6,1.45,0.07),M['dark'],rot=(math.radians(24),0,math.radians(3)),parent=root)
     return root
 
 def pine():
     clear(); root=empty("tree_pine",(0,0,0))
-    cyl("trunk",(0,0,2.2),0.30,4.4,M['bark'],verts=14,parent=root)
-    cone("trunk_taper",(0,0,5.6),0.26,0.05,4.6,M['bark'],verts=12,parent=root)
-    for i in range(7):  # root flares
-        a=i*math.pi*2/7
-        box("root",(math.cos(a)*0.55,math.sin(a)*0.55,0.22),(1.1,0.24,0.4),M['bark'],rot=(0,0,a),bevel=0.06,parent=root)
-    layers=11
-    for i in range(layers):
-        t=i/(layers-1); z=2.6+t*6.4; r=2.35*(1-t*0.82)
-        c=cone("canopy",(random.uniform(-0.08,0.08),random.uniform(-0.08,0.08),z),r,r*0.32,1.55,
-               M['leaf'] if i%2==0 else M['leaf2'],verts=30,parent=root)
-        for v in c.data.vertices:
-            v.co.x+=random.uniform(-0.13,0.13); v.co.y+=random.uniform(-0.13,0.13); v.co.z+=random.uniform(-0.09,0.09)
-        # drooping branch tips
-        for k in range(12):
-            a=k*math.pi/6+i*0.4
-            cone("branch",(math.cos(a)*r*0.82,math.sin(a)*r*0.82,z-0.55),0.30,0.03,1.15,M['leaf'],
-                 rot=(math.sin(a)*1.15,-math.cos(a)*1.15,0),verts=12,parent=root)
-    cone("top",(0,0,9.65),0.42,0.02,1.5,M['leaf2'],verts=14,parent=root)
-    for i in range(14):  # cones
-        a=random.random()*6.28; z=random.uniform(3,7.5); r=2.1*(1-(z-2.6)/8)
-        sphere("pinecone",(math.cos(a)*r,math.sin(a)*r,z),(0.09,0.09,0.16),M['wood'],root,seg=8,subdiv=0)
+    # trunk: tapered, slight lean, root flare cone (no cross roots)
+    cone("trunk_flare",(0,0,0.32),0.46,0.30,0.64,M['bark_d'],verts=14,parent=root)
+    branch_between((0,0,0.3),(0.10,0.05,3.4),0.27,M['bark'],root,"trunk_low")
+    branch_between((0.10,0.05,3.2),(0.22,0.10,6.6),0.17,M['bark'],root,"trunk_mid")
+    branch_between((0.22,0.10,6.4),(0.34,0.14,9.3),0.09,M['bark'],root,"trunk_top")
+    # dead lower branch stubs
+    for (a,z) in [(0.6,1.9),(2.4,2.3),(4.1,1.6),(5.3,2.7)]:
+        branch_between((0.05,0.02,z),(math.cos(a)*0.85,math.sin(a)*0.85,z-0.28),0.045,M['bark_d'],root,"stub")
+    # branch layers: explicit table (z, radius, center offset, droop) irregular, not a cone stack
+    layers=[(2.85,2.45,0.00,0.00,1.00),(3.55,2.30,0.14,-0.10,0.95),(4.25,2.12,-0.10,0.12,0.92),
+            (4.95,1.92,0.10,0.06,0.88),(5.65,1.70,-0.06,-0.10,0.84),(6.35,1.48,0.12,0.08,0.80),
+            (7.0,1.26,-0.04,0.02,0.76),(7.65,1.04,0.08,-0.06,0.72),(8.25,0.82,0.02,0.05,0.68),
+            (8.8,0.60,0.06,0.00,0.64)]
+    for li,(z,r,ox,oy,droop) in enumerate(layers):
+        cx,cy=0.10+ox,0.05+oy
+        # dark core, narrower than branch tips so silhouette is branches, not solid cone
+        core=cone("canopy_core",(cx,cy,z+0.28),r*0.78,r*0.34,1.25,
+                  M['leaf'] if li%2==0 else M['leaf2'],verts=22,parent=root)
+        for v in core.data.vertices:  # deterministic irregularity
+            v.co.x+=0.09*math.sin(v.co.y*3.1+li*1.7); v.co.y+=0.09*math.cos(v.co.x*2.7+li)
+        nb=11 if li<6 else 9
+        for k in range(nb):
+            a=k*2*math.pi/nb+li*0.55+0.18*math.sin(k*2.3+li)
+            rr=r*(0.88+0.16*math.sin(k*1.9+li*2.1))   # uneven branch lengths
+            tip=(cx+math.cos(a)*rr,cy+math.sin(a)*rr,z-0.42*droop)
+            mid=(cx+math.cos(a)*rr*0.55,cy+math.sin(a)*rr*0.55,z+0.10)
+            branch_between((cx,cy,z+0.22),mid,0.05,M['bark_d'],root,"branch_wood")
+            # drooping needle cluster: elongated cone from mid to beyond tip, pointing down-out
+            end=(cx+math.cos(a)*rr*1.06,cy+math.sin(a)*rr*1.06,z-0.62*droop)
+            cl=branch_between(mid,end,0.21*(1-li*0.04),M['leaf'] if (k+li)%3 else M['leaf2'],root,"needle_cluster")
+            cl.scale=(1.45,0.62,1.0)
+    cone("top",(0.36,0.15,9.55),0.34,0.02,1.35,M['leaf2'],verts=14,parent=root)
+    for (a,z) in [(0.4,3.6),(1.8,4.6),(3.2,5.4),(4.6,4.1),(5.7,6.2),(2.7,7.0)]:
+        r=2.2*(1-(z-2.8)/9.5)
+        sphere("pinecone",(0.12+math.cos(a)*r,0.05+math.sin(a)*r,z),(0.085,0.085,0.15),M['wood'],root,seg=8,subdiv=0)
     return root
 
 def broad():
     clear(); root=empty("tree_broad",(0,0,0))
-    cyl("trunk",(0,0,1.7),0.42,3.4,M['bark'],verts=16,parent=root)
-    cone("trunk_up",(0.15,0.1,4.1),0.36,0.14,2.2,M['bark'],rot=(0.08,0.06,0),verts=14,parent=root)
-    for i in range(6):
-        a=i*math.pi/3
-        box("root",(math.cos(a)*0.7,math.sin(a)*0.7,0.25),(1.4,0.3,0.48),M['bark'],rot=(0,0,a),bevel=0.08,parent=root)
-    branches=[(0.9,0.3,5.0,0.7),( -0.9,0.5,5.2,-0.75),(0.2,-1.0,5.0,0.2),(-0.4,-0.8,5.5,-0.4),(0.6,0.9,5.6,0.45),(0,0,6.1,0)]
-    tips=[]
-    for bx,by,bz,tilt in branches:
-        cyl("branch",(bx*0.55,by*0.55,(3.6+bz)/2),0.15,2.4,M['bark'],rot=(by*0.55,-bx*0.55,0),verts=10,parent=root)
-        tips.append((bx*1.7,by*1.7,bz+0.7))
-    tips.append((0,0,7.6))
-    for (x,y,z) in tips:
-        for j in range(3):
-            r=random.uniform(1.25,1.85)
-            sphere("canopy",(x+random.uniform(-0.7,0.7),y+random.uniform(-0.7,0.7),z+random.uniform(-0.45,0.55)),
-                   (r,r*0.92,r*0.78),M['leaf'] if j%2==0 else M['leaf2'],root,seg=20,subdiv=1,jitter=0.16)
-    for i in range(24):  # hanging leaf clusters
-        a=random.random()*6.28; r=random.uniform(1.8,3.1); z=random.uniform(4.6,7.4)
-        sphere("leaf_cluster",(math.cos(a)*r,math.sin(a)*r,z),(0.5,0.5,0.42),M['leaf2'],root,seg=10,subdiv=1,jitter=0.08)
+    # trunk with flare + forked main limbs to explicit canopy anchor points
+    cone("trunk_flare",(0,0,0.35),0.58,0.40,0.7,M['bark_d'],verts=16,parent=root)
+    branch_between((0,0,0.4),(0.08,0.04,2.6),0.40,M['bark'],root,"trunk")
+    limbs=[((0.08,0.04,2.5),(1.55,0.55,4.6)),((0.08,0.04,2.6),(-1.45,0.75,4.8)),
+           ((0.05,0.0,2.7),(0.35,-1.65,4.7)),((0.05,0.02,2.8),(-0.75,-1.15,5.3)),
+           ((0.08,0.04,2.9),(0.95,1.35,5.4)),((0.08,0.04,3.0),(0.05,0.1,5.9))]
+    for p1,p2 in limbs:
+        branch_between(p1,p2,0.20,M['bark'],root,"limb")
+        # secondary fork from limb tip
+        tip=Vector(p2); out=(tip-Vector((0,0,2.6))); out.z=0
+        if out.length>0.1:
+            out.normalize()
+            branch_between(p2,tuple(tip+out*0.9+Vector((0,0,0.75))),0.10,M['bark'],root,"fork")
+            side=Vector((-out.y,out.x,0))
+            branch_between(p2,tuple(tip+side*0.8+Vector((0,0,0.9))),0.09,M['bark'],root,"fork")
+    # canopy: explicit cluster table (x,y,z, rx,ry,rz, mat) deep olive, overlapping, no surface balls
+    clusters=[
+        (0.0,0.1,6.55,1.85,1.70,1.35,'leaf'),(1.65,0.65,5.85,1.45,1.30,1.10,'leaf2'),
+        (-1.60,0.85,6.05,1.50,1.35,1.12,'leaf'),(0.45,-1.75,5.95,1.42,1.28,1.05,'leaf2'),
+        (-0.85,-1.25,6.45,1.38,1.25,1.08,'leaf3'),(1.05,1.50,6.45,1.40,1.26,1.06,'leaf'),
+        (-0.25,0.95,7.15,1.35,1.22,1.02,'leaf2'),(0.85,-0.55,7.05,1.30,1.18,1.0,'leaf3'),
+        (-1.15,-0.35,7.0,1.28,1.15,0.98,'leaf'),(2.35,-0.35,5.45,1.12,1.0,0.9,'leaf3'),
+        (-2.4,0.1,5.55,1.15,1.02,0.92,'leaf2'),(0.1,2.35,5.9,1.18,1.05,0.9,'leaf'),
+        (-0.15,-2.5,5.6,1.12,1.0,0.88,'leaf'),(1.55,-1.45,6.6,1.15,1.04,0.92,'leaf2'),
+        (-1.7,1.7,6.7,1.12,1.0,0.9,'leaf3'),(0.25,0.15,7.85,1.25,1.12,0.95,'leaf2'),
+        (2.0,1.25,5.3,0.95,0.86,0.78,'leaf'),(-2.05,-1.15,5.9,0.98,0.88,0.8,'leaf3')]
+    for idx,(x,y,z,rx,ry,rz,mk) in enumerate(clusters):
+        o=sphere("canopy",(x,y,z),(rx,ry,rz),M[mk],root,seg=18,subdiv=1)
+        for v in o.data.vertices:  # deterministic lumpiness, breaks perfect ellipsoid
+            v.co.x+=0.17*math.sin(v.co.y*2.4+idx*1.9)+0.09*math.sin(v.co.z*3.7+idx)
+            v.co.y+=0.17*math.cos(v.co.x*2.1+idx*1.3)
+            v.co.z+=0.13*math.sin(v.co.x*2.9+v.co.y*1.7+idx*2.2)
     return root
 
 BUILDERS=[("tank_mbt",tank),("ifv",ifv),("artillery",artillery),("heli",heli),
