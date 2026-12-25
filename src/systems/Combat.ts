@@ -1,7 +1,7 @@
 // 战斗系统：空间哈希寻敌 + 真实弹道飞行 + 伤害结算 + 自主特殊能力
 // 性能：用均匀网格把寻敌/分离从 O(n²) 降到近似 O(n)；弹道命中延迟结算，伤害在命中瞬间生效。
 import * as THREE from 'three';
-import { Unit } from '../units/Unit';
+import { Unit, cruiseAlt } from '../units/Unit';
 import { Team } from '../units/types';
 import { Effects, WeaponKind } from './Effects';
 import { roleOf, TacticalSystem } from './Tactical';
@@ -238,7 +238,10 @@ export class Combat {
       const hasManualOrder = !!u.moveGoal && now < u.manualUntil;
       const holdPosition = inRange && canTarget && !u.assaultMode && !hasManualOrder;
 
-      if (u.def.speed > 0 && u.moveGoal && (!holdPosition || !canTarget)) {
+      if (u.def.air) {
+        // 空中单位永不悬停驻足（直升机除外可悬停）：固定翼按攻击航线/盘旋飞行力学运动
+        this.flyStep(u, dt, now, holdPosition && canTarget);
+      } else if (u.def.speed > 0 && u.moveGoal && (!holdPosition || !canTarget)) {
         const dist = u.position.distanceTo(u.moveGoal);
         if (dist > 2.2) this.moveTowards(u, u.moveGoal, dt, units);
         else { u.moveGoal = null; if (u.state === 'moving') u.state = 'idle'; this.brakeStep(u, dt); }
@@ -249,7 +252,7 @@ export class Combat {
       // 攻击
       if (u.target && canTarget) u.aimAt(u.target.position, dt);
       if (u.def.damage > 0 && u.target && canTarget && inRange) {
-        u.faceTowards(u.target.position, dt);
+        if (!u.def.air || u.def.id === 'heli') u.faceTowards(u.target.position, dt);
         u.state = 'attacking';
         if (u.canAttack()) {
           const jamFactor = now < u.jammedUntil ? 2.2 : 1;
@@ -295,13 +298,26 @@ export class Combat {
           }
         }
       }
-      // 固定翼尾迹凝结（高速时双发白线）
-      if (u.def.air && (u.def.id === 'fighter' || u.def.id === 'bomber') && u.speedNow > 7) {
+      // 尾喷/尾迹/下洗：加力火焰锥、高空凝结尾迹、尾喷热流、直升机下洗尘浪
+      if (u.def.air) {
         u.trailTick -= dt;
         if (u.trailTick <= 0) {
-          u.trailTick = 0.09;
+          u.trailTick = u.afterburner > 0.05 ? 0.045 : 0.1;
           _v2.set(-Math.sin(u.group.rotation.y), 0, -Math.cos(u.group.rotation.y));
-          effects.contrail(u.position, _v2, u.def.scale);
+          u.exhaustWorld(_v1);
+          if (u.def.id === 'fighter' && u.afterburner > 0.05)
+            effects.afterburner(_v1, _v2, u.def.scale * 0.8, u.afterburner);
+          else if (u.def.id === 'fighter' || u.def.id === 'bomber')
+            effects.jetExhaust(_v1, _v2, u.def.scale * 0.8, 0.32 + u.throttle * 0.3);
+          // 凝结尾迹只在高空/高速出现，低空通场不拖白线
+          if ((u.def.id === 'fighter' || u.def.id === 'bomber' || u.def.id === 'drone')
+              && u.position.y > 26 && u.flightSpeed > 11)
+            effects.contrail(u.position, _v2, u.def.scale * 0.8);
+          if (u.def.id === 'heli') {
+            const gy = this.d.heightAt(u.position.x, u.position.z);
+            const agl = u.position.y - gy;
+            if (agl < 24) effects.downwash(u.position, gy, 10, THREE.MathUtils.clamp(1.15 - agl / 24, 0.25, 1));
+          }
         }
       }
 
@@ -547,6 +563,180 @@ export class Combat {
       if (u.position.distanceTo(target.position) < detectRange) return true;
     }
     return false;
+  }
+
+
+  /**
+   * 飞行力学（游戏尺度，物理关系真实）：
+   * 协调转弯 ω = g·tan(bank)/v，bank 由所需转弯率反解并钳制机型上限；
+   * 俯冲加速/上拉减速（能量交换）、爬升率限制、失速下限速度；
+   * 攻击航线 进入→通场/俯冲→上拉脱离→盘旋再进入；无人机高空盘旋圆。
+   */
+  private flyStep(u: Unit, dt: number, now: number, engaging: boolean) {
+    const id = u.def.id;
+    const jamSlow = now < u.slowUntil ? 0.72 : 1;
+    const cruise = u.def.speed * jamSlow;
+    if (!u.flightAnchor) u.flightAnchor = u.position.clone();
+    u.flightPhaseT += dt;
+    const tgt = u.target && u.target.alive() ? u.target : null;
+    // 锚点：手动移动令优先，其次目标，再次出生盘旋点
+    if (u.moveGoal) u.flightAnchor.copy(u.moveGoal);
+    else if (tgt && id !== 'fighter') u.flightAnchor.copy(tgt.position);
+
+    let wpX = u.flightAnchor.x, wpZ = u.flightAnchor.z;
+    let targetAlt = cruiseAlt(id);
+    let speedT = cruise;
+    let maxBank = 0.6;
+    const distTgt = tgt ? Math.hypot(tgt.position.x - u.position.x, tgt.position.z - u.position.z) : Infinity;
+
+    if (id === 'heli') {
+      // 直升机：可悬停，机头下压加速、拉杆减速（姿态在 Unit 映射），侧飞靠横向速度分量
+      maxBank = 0.42;
+      const goal = u.moveGoal ?? (tgt ? tgt.position : u.flightAnchor);
+      const gd = Math.hypot(goal.x - u.position.x, goal.z - u.position.z);
+      const standoff = tgt && !u.moveGoal ? u.def.range * 0.72 : 0;
+      targetAlt = 15 + Math.sin(now * 0.5 + u.id) * 1.2;
+      if (gd > standoff + 2) {
+        const dirx = (goal.x - u.position.x) / gd, dirz = (goal.z - u.position.z) / gd;
+        const sp = Math.min(cruise, 2 + (gd - standoff) * 0.55);
+        const dvx = dirx * sp - u.vel.x, dvz = dirz * sp - u.vel.z;
+        const dv = Math.hypot(dvx, dvz), maxDv = 5.2 * dt;
+        if (dv > 0.01) { const k = Math.min(1, maxDv / dv); u.vel.x += dvx * k; u.vel.z += dvz * k; }
+        u.flightPhase = 'ingress';
+      } else {
+        // 悬停微漂：速度衰减 + 小幅位置漂移修正
+        u.vel.x *= Math.exp(-dt * 1.6); u.vel.z *= Math.exp(-dt * 1.6);
+        u.vel.x += Math.sin(now * 0.7 + u.id * 2) * dt * 0.5;
+        u.vel.z += Math.cos(now * 0.6 + u.id) * dt * 0.5;
+        u.flightPhase = 'hover';
+        if (u.moveGoal && gd <= 3) u.moveGoal = null;
+      }
+      u.position.x += u.vel.x * dt; u.position.z += u.vel.z * dt;
+      u.flightSpeed = Math.hypot(u.vel.x, u.vel.z);
+      // 压坡度与横向加速度耦合，偏航协调（机头朝速度/目标）
+      const latAcc = u.flightSpeed > 1 ? 0 : 0;
+      u.flightBank += ((THREE.MathUtils.clamp(latAcc, -maxBank, maxBank)) - u.flightBank) * Math.min(1, dt * 2);
+      const vyT = THREE.MathUtils.clamp((targetAlt - u.position.y) * 0.55, -4.5, 4.5);
+      u.flightVy += (vyT - u.flightVy) * Math.min(1, dt * 2.2);
+      u.position.y += u.flightVy * dt;
+      u.flightPath = Math.atan2(u.flightVy, Math.max(4, u.flightSpeed));
+      u.afterburner = 0;
+      this.clampField(u);
+      if (u.state !== 'attacking') u.state = u.flightSpeed > 1 ? 'moving' : 'idle';
+      return;
+    }
+
+    // ===== 固定翼航线规划 =====
+    const orbitR = id === 'drone' ? 58 : id === 'bomber' ? 86 : id === 'loitering' ? 46 : 64;
+    maxBank = id === 'fighter' ? 1.12 : id === 'loitering' ? 0.95 : id === 'drone' ? 0.5 : 0.62;
+    const setOrbitWp = (cx: number, cz: number, r: number) => {
+      // 切线航点：沿盘旋圆切线方向前方一点，产生持续压坡度盘旋
+      const dx = u.position.x - cx, dz = u.position.z - cz;
+      const d = Math.max(1, Math.hypot(dx, dz));
+      const radialK = THREE.MathUtils.clamp((d - r) / r, -0.7, 0.7);
+      const tx = -dz / d * u.orbitDir - dx / d * radialK;
+      const tz = dx / d * u.orbitDir - dz / d * radialK;
+      wpX = u.position.x + tx * 60; wpZ = u.position.z + tz * 60;
+    };
+
+    if (id === 'drone') {
+      u.flightPhase = 'orbit';
+      setOrbitWp(u.flightAnchor.x, u.flightAnchor.z, orbitR);
+      targetAlt = cruiseAlt(id); speedT = cruise * 0.82;
+    } else if (id === 'fighter') {
+      if (tgt && tgt.def.air) {
+        // 空战追击：瞄准目标前方提前点，远距/爬升开加力，近距收油门防过冲
+        u.flightPhase = 'pursuit';
+        const lead = THREE.MathUtils.clamp(distTgt / Math.max(10, u.flightSpeed), 0, 2.2);
+        wpX = tgt.position.x + tgt.vel.x * lead; wpZ = tgt.position.z + tgt.vel.z * lead;
+        targetAlt = tgt.position.y + 2;
+        speedT = cruise * (distTgt > 90 ? 1.32 : distTgt < 42 ? 0.86 : 1.08);
+      } else if (u.moveGoal) {
+        u.flightPhase = 'ingress'; wpX = u.moveGoal.x; wpZ = u.moveGoal.z;
+        if (Math.hypot(wpX - u.position.x, wpZ - u.position.z) < 34) u.moveGoal = null;
+        speedT = cruise * 1.12;
+      } else {
+        u.flightPhase = 'orbit'; setOrbitWp(u.flightAnchor.x, u.flightAnchor.z, orbitR);
+        speedT = cruise * 0.9;
+      }
+    } else if (id === 'bomber') {
+      // 高空通场：进入(42m)→通场投弹(微降36m直飞过目标)→上拉脱离→盘旋再进入
+      if (!tgt) { u.flightPhase = 'orbit'; setOrbitWp(u.flightAnchor.x, u.flightAnchor.z, orbitR); }
+      else if (u.flightPhase === 'egress') {
+        targetAlt = 46; speedT = cruise * 1.02;
+        setOrbitWp(tgt.position.x, tgt.position.z, orbitR);
+        if (distTgt > orbitR * 0.92 && u.flightPhaseT > 4) { u.flightPhase = 'ingress'; u.flightPhaseT = 0; }
+      } else if (distTgt < 30 && u.flightPhase === 'run') {
+        u.flightPhase = 'egress'; u.flightPhaseT = 0; u.orbitDir *= -1;
+        setOrbitWp(tgt.position.x, tgt.position.z, orbitR); targetAlt = 46;
+      } else {
+        u.flightPhase = distTgt < u.def.range * 0.75 ? 'run' : 'ingress';
+        wpX = tgt.position.x; wpZ = tgt.position.z;
+        targetAlt = u.flightPhase === 'run' ? 36 : 42;
+        speedT = cruise * (u.flightPhase === 'run' ? 1.06 : 0.96);
+      }
+    } else if (id === 'loitering') {
+      // 盘旋待机→锁定后俯冲攻击→拉起再盘旋（未命中/冷却中）
+      if (tgt && engaging && distTgt < u.def.range * 0.9) {
+        u.flightPhase = 'dive';
+        wpX = tgt.position.x; wpZ = tgt.position.z;
+        targetAlt = Math.max(7, tgt.position.y + 5);
+        speedT = cruise * 1.38;
+        if (distTgt < 16) { u.flightPhase = 'egress'; u.flightPhaseT = 0; }
+      } else if (u.flightPhase === 'egress' && u.flightPhaseT < 3.2) {
+        targetAlt = 38; speedT = cruise * 1.05;
+        setOrbitWp(u.flightAnchor.x, u.flightAnchor.z, orbitR);
+      } else {
+        u.flightPhase = 'orbit';
+        setOrbitWp(u.flightAnchor.x, u.flightAnchor.z, orbitR);
+        targetAlt = cruiseAlt(id); speedT = cruise * 0.85;
+      }
+    }
+
+    // ===== 协调转弯：所需转弯率 → 压坡度（钳制）→ 实际角速度 =====
+    if (u.flightSpeed < cruise * 0.55) u.flightSpeed = cruise * 0.72; // 出生/部署初速
+    const desired = Math.atan2(wpX - u.position.x, wpZ - u.position.z);
+    let diff = desired - u.group.rotation.y;
+    while (diff > Math.PI) diff -= Math.PI * 2;
+    while (diff < -Math.PI) diff += Math.PI * 2;
+    const g = 9.8;
+    const omegaMax = g * Math.tan(maxBank) / Math.max(8, u.flightSpeed);
+    const omegaT = THREE.MathUtils.clamp(diff * 1.15, -omegaMax, omegaMax);
+    u.flightOmega += (omegaT - u.flightOmega) * Math.min(1, dt * 2.4); // 滚转进入/改出惯性
+    u.group.rotation.y += u.flightOmega * dt;
+    u.flightBank = Math.atan(u.flightSpeed * u.flightOmega / g); // bank 与 ω、v 物理一致
+
+    // ===== 能量：俯冲加速、上拉/爬升减速、加力补能、失速下限 =====
+    const climbT = THREE.MathUtils.clamp((targetAlt - u.position.y) * 0.32,
+      id === 'loitering' && u.flightPhase === 'dive' ? -13 : -7,
+      id === 'fighter' ? 8.5 : 5.5);
+    u.flightVy += (climbT - u.flightVy) * Math.min(1, dt * 1.7);
+    const path = Math.asin(THREE.MathUtils.clamp(u.flightVy / Math.max(8, u.flightSpeed), -0.85, 0.85));
+    u.flightPath = path;
+    const gravityAcc = -g * Math.sin(path) * 0.62; // 俯冲重力分量加速
+    const thrustAcc = THREE.MathUtils.clamp((speedT - u.flightSpeed) * 0.34, -3.2, id === 'fighter' ? 6.5 : 3.4);
+    u.flightSpeed += (gravityAcc + thrustAcc) * dt;
+    const vMin = cruise * 0.58, vMax = cruise * 1.5;
+    u.flightSpeed = THREE.MathUtils.clamp(u.flightSpeed, vMin, vMax);
+    // 加力：战斗机追击远距/上拉脱离/大坡度爬升时点火
+    const abT = id === 'fighter' && (speedT > cruise * 1.15 || (u.flightVy > 3.5 && Math.abs(u.flightBank) > 0.55)) ? 1 : 0;
+    u.afterburner += (abT - u.afterburner) * Math.min(1, dt * 2.8);
+
+    // 速度矢量严格沿机头（无横移滑行），垂直分量由航迹倾角给出
+    const fx = Math.sin(u.group.rotation.y), fz = Math.cos(u.group.rotation.y);
+    const vh = u.flightSpeed * Math.cos(path);
+    u.vel.set(fx * vh, u.flightVy, fz * vh);
+    u.position.addScaledVector(u.vel, dt);
+    const gy = this.d.heightAt(u.position.x, u.position.z);
+    if (u.position.y < gy + 5) { u.position.y = gy + 5; u.flightVy = Math.max(u.flightVy, 1.5); }
+    this.clampField(u);
+    if (u.state !== 'attacking') u.state = 'moving';
+  }
+
+  private clampField(u: Unit) {
+    const half = this.d.fieldHalf - 6;
+    u.position.x = THREE.MathUtils.clamp(u.position.x, -half, half);
+    u.position.z = THREE.MathUtils.clamp(u.position.z, -half, half);
   }
 
   private moveTowards(u: Unit, goal: THREE.Vector3, dt: number, units: Unit[]) {

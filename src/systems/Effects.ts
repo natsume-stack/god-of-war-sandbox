@@ -919,6 +919,60 @@ export class Effects {
     }
   }
 
+  /** 加力燃烧室：蓝芯马赫环火焰锥 + 橙外焰 + 强热浪热源（fighter 加力/上拉脱离） */
+  afterburner(pos: THREE.Vector3, back: THREE.Vector3, scale = 1, intensity = 1) {
+    const k = Math.min(1, intensity);
+    // 马赫环：沿尾喷轴 4 个明暗交替亮结（钻石激波），蓝白芯→橙外焰
+    for (let i = 0; i < 4; i++) {
+      const d = (0.7 + i * 1.05) * scale * (0.6 + k * 0.7);
+      _v.copy(pos).addScaledVector(back, d);
+      this.make('glow', { pos: _v, vel: _v2.copy(back).multiplyScalar(14 + i * 3),
+        life: 0.16, size: (1.15 - i * 0.17) * scale * (0.7 + k * 0.6),
+        sizeEnd: 0.25 * scale, color: i < 2 ? 0x9fd4ff : i === 2 ? 0xffc46a : 0xff7a2e,
+        alphaMul: (0.95 - i * 0.16) * k });
+    }
+    // 火焰锥主体舌状火
+    for (let i = 0; i < this.n(3); i++) {
+      _v.copy(pos).addScaledVector(back, rnd(0.4, 2.4) * scale * (0.6 + k));
+      this.make('fire', { pos: _v, vel: _v2.copy(back).multiplyScalar(rnd(16, 24)),
+        life: rnd(0.14, 0.26), size: rnd(0.55, 0.85) * scale, sizeEnd: 0.12 * scale,
+        color: Math.random() < 0.45 ? 0x7ab8ff : 0xff9a3c, gravity: 0, drag: 0.4,
+        rotVel: rnd(-5, 5), alphaMul: 0.9 * k });
+    }
+    // 尾喷热流扭曲：强热源随火焰锥
+    this.registerHeatSource(_v.copy(pos).addScaledVector(back, 2.2 * scale),
+      2.6 * scale, 0.85 * k, 0.55, 2.0, 'exhaust');
+    if (Math.random() < 0.4) this.flashLight(pos, 0xffa04e, 90 * k, 30, 0.12);
+  }
+
+  /** 喷气尾喷热流（非加力）：透明热柱扭曲 + 微弱尾烟 */
+  jetExhaust(pos: THREE.Vector3, back: THREE.Vector3, scale = 1, strength = 0.4) {
+    this.registerHeatSource(_v.copy(pos).addScaledVector(back, 1.8 * scale),
+      2.0 * scale, strength, 0.7, 1.8, 'exhaust');
+    if (!this.coarse && Math.random() < 0.5) {
+      _v.copy(pos).addScaledVector(back, 1.2 * scale);
+      this.puff(_v, _v2.copy(back).multiplyScalar(rnd(5, 8)), rnd(0.5, 0.9),
+        0.3 * scale, 1.3 * scale, 0xb8bcb4, 0.16, 0.05);
+    }
+  }
+
+  /** 直升机下洗：低空悬停/慢飞时地面径向尘浪环 + 草浪压伏感 */
+  downwash(pos: THREE.Vector3, groundY: number, radius = 9, strength = 1) {
+    const count = this.coarse ? 3 : 6;
+    for (let i = 0; i < count; i++) {
+      const a = Math.random() * Math.PI * 2;
+      const r = radius * rnd(0.35, 0.75);
+      _v.set(pos.x + Math.cos(a) * r, groundY + rnd(0.2, 0.7), pos.z + Math.sin(a) * r);
+      _v2.set(Math.cos(a) * rnd(6, 10) * strength, rnd(0.4, 1.4), Math.sin(a) * rnd(6, 10) * strength);
+      this.puff(_v, _v2, rnd(0.7, 1.2), rnd(0.8, 1.3), rnd(2.4, 3.6), 0xa68f6a, 0.3 * strength, 0.5);
+    }
+    if (Math.random() < 0.5) {
+      _v.set(pos.x, groundY + 0.3, pos.z);
+      this.make('ring', { pos: _v, life: 0.9, size: radius * 0.4, sizeEnd: radius * 1.25,
+        color: 0xbfae8e, alphaMul: 0.28 * strength });
+    }
+  }
+
   // 履带压痕/草丛压倒暗带：沿行进方向的长条焦痕贴花（复用 scorch 池）
   trackMark(pos: THREE.Vector3, heading: number, width = 2.6, length = 5) {
     const p = this.make('scorch', { pos, life: rnd(14, 22), size: width * 0.5,

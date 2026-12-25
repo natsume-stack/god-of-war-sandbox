@@ -83,6 +83,17 @@ export class Unit {
   speedNow = 0;                 // 实测移动速度（轮转/扬尘/倾斜用）
   lastFiredAt = -99;            // 最近开火时刻（开火暴露：林木/城镇遮蔽失效，Combat 维护）
   reverseGear = false;          // 倒车状态（Combat 机动物理维护）
+  // ===== 飞行模型状态（Combat 飞行力学维护，Unit 只做姿态映射）=====
+  flightBank = 0;               // 压坡度角 rad（带符号，正=右压）
+  flightPath = 0;               // 航迹倾角 rad（正=爬升，负=俯冲）
+  flightVy = 0;                 // 垂直速度 m/s
+  flightOmega = 0;              // 实际转弯角速度 rad/s
+  afterburner = 0;              // 加力程度 0..1（fighter）
+  flightPhase = 'orbit';        // orbit/ingress/run/egress/dive/hover/pursuit
+  flightPhaseT = 0;
+  orbitDir = Math.random() < 0.5 ? 1 : -1;
+  flightAnchor: THREE.Vector3 | null = null; // 盘旋/待机锚点
+  flightSpeed = 0;              // 空速（固定翼不为零）
 
   /** 行走机构：履带爬坡/泥泞优于轮式，步兵最灵活，空中不受地表影响 */
   driveType(): 'tracked' | 'wheeled' | 'foot' | 'air' | 'static' {
@@ -347,7 +358,7 @@ export class Unit {
       this.deployT += dt;
       const k = Math.min(1, this.deployT / this.deployDur);
       const ease = 1 - Math.pow(1 - k, 3);
-      const baseY = this.def.air ? 16 : this.groundH(this.group.position.x, this.group.position.z);
+      const baseY = this.def.air ? cruiseAlt(this.def.id) : this.groundH(this.group.position.x, this.group.position.z);
       this.group.position.y = baseY - (1 - ease) * 3 + (this.def.air ? 0 : 0);
       const s = this.def.scale * (0.3 + 0.7 * ease);
       this.group.scale.setScalar(s);
@@ -439,11 +450,7 @@ export class Unit {
       this.parts.wheelSpin.forEach(wheel => (wheel.rotation.x -= w));
     }
 
-    // 空军盘旋高度 + 轻微起伏
-    if (this.def.air && this.state !== 'deploying') {
-      const targetY = 16 + Math.sin(this.t * 0.6 + this.id) * 0.8;
-      this.group.position.y += (targetY - this.group.position.y) * Math.min(1, dt * 2);
-    }
+    // 高度由 Combat 飞行力学积分（爬升率/俯冲），此处不再锁死盘旋高度
 
     // 实测速度 + 车体姿态：地形坡度俯仰/侧倾、空中转弯倾斜、开火后坐
     if (dt > 0) {
@@ -461,11 +468,18 @@ export class Unit {
     }
     this.prevHeading = heading;
     if (this.def.air) {
-      // 直升机/飞机：前飞低头、转弯压坡度
-      const pitchT = -Math.min(0.24, this.speedNow * 0.014);
-      const rollT = THREE.MathUtils.clamp(turnRate * 0.34, -0.5, 0.5);
-      this.hullPitch += (pitchT - this.hullPitch) * Math.min(1, dt * 3.2);
-      this.hullRoll += (rollT - this.hullRoll) * Math.min(1, dt * 3.2);
+      // 姿态与航迹耦合：俯仰=航迹倾角+迎角（低速大迎角、俯冲低头），
+      // 滚转=协调转弯压坡度。符号：rotation.x 正=机头下俯，rotation.z 负=右压。
+      const aoa = this.def.id === 'heli' ? 0
+        : THREE.MathUtils.clamp(2.6 / Math.max(6, this.flightSpeed) - 0.055, -0.02, 0.14);
+      const pitchT = this.def.id === 'heli'
+        ? THREE.MathUtils.clamp(this.speedNow * 0.011 - this.flightVy * 0.03, -0.16, 0.34) // 前飞/加速低头、爬升抬头
+        : -(this.flightPath + aoa);
+      const rollT = -this.flightBank;
+      const kP = Math.min(1, dt * (this.def.id === 'heli' ? 3.4 : 2.6));
+      const kR = Math.min(1, dt * (this.def.id === 'fighter' ? 3.6 : 2.2));
+      this.hullPitch += (pitchT - this.hullPitch) * kP;
+      this.hullRoll += (rollT - this.hullRoll) * kR;
     } else if (this.def.category === 'vehicle' || this.def.category === 'support') {
       // 按地形坡度贴合车体（沿车头/侧向采样）
       const fx = Math.sin(heading), fz = Math.cos(heading);
@@ -573,7 +587,8 @@ export class Unit {
     const isVehicle = this.def.category === 'vehicle' || this.def.category === 'support';
     // 油门/热流：加速大油门冒黑烟，巡航小油门，空中按速度
     const throttleT = this.def.air
-      ? THREE.MathUtils.clamp(0.35 + this.speedNow / 40, 0, 1)
+      ? THREE.MathUtils.clamp(0.3 + this.flightSpeed / 46 + this.afterburner * 0.55
+          + Math.max(0, this.flightVy) * 0.03, 0, 1)
       : THREE.MathUtils.clamp(Math.abs(accel) / 3.2 + this.speedNow / 26, 0, 1);
     this.throttle += (throttleT - this.throttle) * Math.min(1, dt * 3.5);
     this.exhaustHeat = this.throttle * (hpK < 0.3 ? 1.25 : 1);
@@ -672,7 +687,7 @@ export class Unit {
   /** 排气黑烟：加速大油门浓黑、巡航淡灰（自有精灵池，不依赖 Effects） */
   private updateExhaust(dt: number, accel: number) {
     this.puffTick -= dt;
-    const rate = this.def.air ? 0.05 : accel > 0.7 ? 0.045 : this.throttle > 0.25 ? 0.11 : 0.3;
+    const rate = this.def.id === 'fighter' || this.def.id === 'bomber' ? 9e9 : this.def.air ? 0.14 : accel > 0.7 ? 0.045 : this.throttle > 0.25 ? 0.11 : 0.3;
     if (this.puffTick <= 0 && this.parts.exhaustPort && this.state !== 'deploying') {
       this.puffTick = rate;
       if (this.exhaustPuffs.length < 22) {
@@ -836,4 +851,10 @@ function makeIconSprite(icon: string): THREE.Sprite {
   const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false, opacity: 0.6 }));
   sprite.renderOrder = 30;
   return sprite;
+}
+
+/** 各机型巡航高度（游戏尺度 m）：轰炸机/无人机高空、战斗机中空、直升机低空 */
+export function cruiseAlt(id: string): number {
+  return id === 'bomber' ? 42 : id === 'drone' ? 46 : id === 'fighter' ? 30
+    : id === 'loitering' ? 34 : id === 'heli' ? 16 : 24;
 }

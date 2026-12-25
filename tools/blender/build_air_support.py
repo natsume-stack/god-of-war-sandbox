@@ -321,200 +321,338 @@ def sandbags(root,x0,x1,y,z0,rows=3):
             x=x0+i*(x1-x0)/max(1,n-1)+(0.18 if row%2 else 0)
             sphere("sandbag",(x,y,z0+row*0.30),(0.30,0.20,0.17),M['sand'],root,seg=12,subdiv=0,jitter=0.02)
 
+
+# ---------- hand-authored loft helpers (explicit station tables) ----------
+def loft(name,stations,m,parent=None,seg=36,bottom_flat=0.82):
+    """Fuselage loft. stations: [(y, rx, rz, zc)] nose +Y. Capped ends, flattened belly."""
+    verts=[]; faces=[]
+    for (y,rx,rz,zc) in stations:
+        for i in range(seg):
+            a=i/seg*2*math.pi; s=math.sin(a)
+            verts.append((math.cos(a)*rx, y, zc+s*rz*(bottom_flat if s<0 else 1.0)))
+    for j in range(len(stations)-1):
+        for i in range(seg):
+            a=j*seg+i; b=j*seg+(i+1)%seg; c=(j+1)*seg+(i+1)%seg; d=(j+1)*seg+i
+            faces.append((a,d,c,b))
+    # end caps (fans to station centers)
+    y0,_,_,zc0=stations[0]; c0=len(verts); verts.append((0,y0,zc0))
+    for i in range(seg): faces.append((c0,(i+1)%seg,i))
+    y1,_,_,zc1=stations[-1]; c1=len(verts); verts.append((0,y1,zc1)); base=(len(stations)-1)*seg
+    for i in range(seg): faces.append((c1,base+i,base+(i+1)%seg))
+    me=bpy.data.meshes.new(name); me.from_pydata(verts,[],faces); me.update()
+    o=bpy.data.objects.new(name,me); bpy.context.collection.objects.link(o)
+    bpy.context.view_layer.objects.active=o; o.select_set(True)
+    bpy.ops.object.shade_smooth(); o.select_set(False)
+    return finish(o,m,parent)
+
+def _airfoil_pts(chord,thick):
+    """Closed cambered airfoil loop in (y,z): LE at y=0 going back -Y. 14 pts."""
+    ts=[0,0.06,0.15,0.3,0.5,0.7,0.88,1.0]
+    def yt(t): return 5*thick*(0.2969*math.sqrt(max(t,1e-6))-0.126*t-0.3516*t*t+0.2843*t**3-0.1036*t**4)
+    def cam(t): return 0.018*chord*math.sin(math.pi*t)
+    upper=[(-t*chord, cam(t)+yt(t)*chord) for t in ts]
+    lower=[(-t*chord, cam(t)-yt(t)*chord) for t in reversed(ts[1:-1])]
+    return upper+lower
+
+def wing2(name,stations,m,parent=None,side=1):
+    """Airfoil wing loft. stations: [(x_abs, y_le, chord, z, thick_ratio)] root->tip."""
+    loops=[_airfoil_pts(c,t) for (_,_,c,_,t) in stations]
+    n=len(loops[0]); verts=[]; faces=[]
+    for (x,yle,c,z,t),loop in zip(stations,loops):
+        for (dy,dz) in loop: verts.append((side*x, yle+dy, z+dz))
+    for j in range(len(stations)-1):
+        for i in range(n):
+            a=j*n+i; b=j*n+(i+1)%n; cc=(j+1)*n+(i+1)%n; d=(j+1)*n+i
+            faces.append((a,b,cc,d) if side>0 else (a,d,cc,b))
+    for j,flip in ((0,side>0),(len(stations)-1,side<0)):
+        faces.append(tuple(j*n+i for i in (range(n-1,-1,-1) if flip else range(n))))
+    me=bpy.data.meshes.new(name); me.from_pydata(verts,[],faces); me.update()
+    o=bpy.data.objects.new(name,me); bpy.context.collection.objects.link(o)
+    bpy.context.view_layer.objects.active=o; o.select_set(True)
+    bpy.ops.object.shade_smooth(); o.select_set(False)
+    return finish(o,m,parent)
+
+def fin2(name,stations,m,parent=None):
+    """Vertical fin loft. stations: [(z, y_le, chord, x_off, thick_ratio)] root->tip."""
+    loops=[_airfoil_pts(c,t) for (_,_,c,_,t) in stations]
+    n=len(loops[0]); verts=[]; faces=[]
+    for (z,yle,c,xo,t),loop in zip(stations,loops):
+        for (dy,dx) in loop: verts.append((xo+dx, yle+dy, z))
+    for j in range(len(stations)-1):
+        for i in range(n):
+            a=j*n+i; b=j*n+(i+1)%n; cc=(j+1)*n+(i+1)%n; d=(j+1)*n+i
+            faces.append((a,d,cc,b))
+    faces.append(tuple(range(n)))
+    base=(len(stations)-1)*n
+    faces.append(tuple(base+i for i in range(n-1,-1,-1)))
+    me=bpy.data.meshes.new(name); me.from_pydata(verts,[],faces); me.update()
+    o=bpy.data.objects.new(name,me); bpy.context.collection.objects.link(o)
+    bpy.context.view_layer.objects.active=o; o.select_set(True)
+    bpy.ops.object.shade_smooth(); o.select_set(False)
+    return finish(o,m,parent)
+
+def nozzle(x,y,z,r,parent):
+    """Twin-engine nozzle: outer shroud, recessed dark turbine face, center plug, petal ring."""
+    cone("nozzle_shroud",(x,y,z),r*0.86,r,0.95,M['airframe_d'],rot=(-math.pi/2,0,0),verts=26,parent=parent)
+    cyl("turbine_face",(x,y-0.30,z),r*0.74,0.08,M['rubber'],rot=(math.pi/2,0,0),verts=26,parent=parent)
+    cone("center_plug",(x,y-0.52,z),0.02,r*0.34,0.5,M['steel'],rot=(-math.pi/2,0,0),verts=18,parent=parent)
+    for k in range(16):
+        a=k*math.pi/8
+        box("nozzle_petal",(x+math.cos(a)*r*0.80,y-0.40,z+math.sin(a)*r*0.80),(r*0.30,0.48,0.03),
+            M['steel'],rot=(a,0,0),bevel=0.008,parent=parent)
+
+def intake(x,y,z,w,h,length,parent,side=1):
+    """Box intake hugging fuselage: splitter plate gap, lip frame, dark duct recess."""
+    box("intake_body",(x,y,z),(w,length,h),M['airframe'],bevel=0.09,parent=parent)
+    box("splitter",(x-side*(w/2+0.05),y+length*0.18,z),(0.05,length*0.55,h*0.92),M['airframe_d'],parent=parent)
+    box("duct_dark",(x,y+length/2+0.015,z),(w*0.82,0.05,h*0.8),M['rubber'],parent=parent)
+    box("lip_top",(x,y+length/2+0.03,z+h*0.46),(w*0.98,0.09,0.1),M['airframe_d'],parent=parent)
+    box("lip_bot",(x,y+length/2+0.03,z-h*0.46),(w*0.98,0.09,0.1),M['airframe_d'],parent=parent)
+    for sd in (-1,1):
+        box("lip_side",(x+sd*w*0.46,y+length/2+0.03,z),(0.1,0.09,h*0.98),M['airframe_d'],parent=parent)
+
 # ---------- aircraft ----------
 def fighter():
     clear(); root=empty("fighter",(0,0,0))
-    body=empty("Body",(0,0,1.55),root)
-    lathe("fuselage",[(-7.2,0.62,0.05),(-6.4,0.85,0.05),(-4.5,1.0,0.08),(-1.5,1.05,0.1),
-                      (1.5,0.95,0.12),(3.8,0.78,0.18),(5.6,0.52,0.22),(6.9,0.26,0.2),(7.7,0.03,0.16)],
-          M['airframe'],body,seg=32,zscale=0.88)
-    sphere("canopy",(0,4.15,0.78),(0.52,1.55,0.5),M['glass'],body,seg=26,subdiv=2)
-    box("canopy_frame",(0,4.15,1.22),(0.08,2.6,0.08),M['airframe_d'],rot=(math.radians(4),0,0),parent=body)
-    box("spine",(0,0.6,0.92),(0.55,5.6,0.3),M['airframe'],bevel=0.1,parent=body)
-    cyl("pitot",(0,8.15,0.16),0.022,0.95,M['steel'],rot=(math.pi/2,0,0),verts=8,parent=body)
-    box("radome_band",(0,6.55,0.2),(0.62,0.16,0.55),M['team'],bevel=0.05,parent=body)
+    body=empty("Body",(0,0,1.62),root)
+    # Su-35-class loft: wide flat lifting body aft, slender nose. (y,rx,rz,zc)
+    loft("fuselage",[
+        (-7.55,0.78,0.52,0.02),(-7.0,1.02,0.60,0.04),(-5.6,1.18,0.66,0.06),
+        (-3.6,1.24,0.70,0.08),(-1.2,1.18,0.72,0.10),(0.8,1.02,0.70,0.14),
+        (2.6,0.80,0.64,0.20),(4.2,0.60,0.56,0.26),(5.6,0.44,0.46,0.28),
+        (6.7,0.30,0.36,0.26),(7.6,0.16,0.22,0.20),(8.25,0.015,0.03,0.15)],
+        M['airframe'],body,seg=40)
+    # bubble canopy teardrop blended into spine (embedded 40%)
+    loft("canopy",[(2.55,0.06,0.05,0.72),(3.1,0.40,0.34,0.74),(3.95,0.50,0.46,0.76),
+                   (4.85,0.46,0.42,0.74),(5.6,0.30,0.28,0.68),(6.15,0.05,0.05,0.60)],
+         M['glass'],body,seg=28,bottom_flat=0.35)
+    box("canopy_bow",(0,5.05,1.06),(0.07,0.1,0.42),M['airframe_d'],rot=(math.radians(24),0,0),parent=body)
+    box("hud",(0,5.35,0.92),(0.3,0.05,0.26),M['glass'],rot=(math.radians(-18),0,0),parent=body)
+    sphere("irst",(0,6.28,0.66),(0.17,0.22,0.17),M['dark'],body,seg=18,subdiv=1)
+    sphere("irst_lens",(0,6.46,0.66),(0.09,0.06,0.09),M['glass'],body,seg=14,subdiv=1)
+    cyl("pitot",(0,8.62,0.15),0.018,0.8,M['steel'],rot=(math.pi/2,0,0),verts=8,parent=body)
+    cyl("aoa_vane",(0.34,6.9,0.3),0.014,0.34,M['steel'],rot=(0,math.pi/2,0),verts=8,parent=body)
+    # spine fairing + drag chute housing between nozzles
+    box("spine",(0,-0.4,0.80),(0.52,6.4,0.26),M['airframe'],bevel=0.11,parent=body)
+    cone("chute_housing",(0,-7.35,0.42),0.05,0.24,1.15,M['airframe_d'],rot=(-math.pi/2,0,0),verts=16,parent=body)
+    # gun port left root + vents
+    box("gun_port",(-0.78,3.15,0.42),(0.34,0.85,0.26),M['dark'],bevel=0.05,parent=body)
+    cyl("gun_muzzle",(-0.82,3.62,0.42),0.045,0.22,M['steel'],rot=(math.pi/2,0,0),verts=10,parent=body)
     for s in (-1,1):
-        # intake
-        box("intake",(1.02*s,1.15,-0.28),(0.62,2.7,0.95),M['airframe'],bevel=0.12,parent=body)
-        box("intake_mouth",(1.02*s,2.52,-0.28),(0.5,0.07,0.78),M['rubber'],parent=body)
-        # main wing + control surfaces
-        wing("wing",(0.55*s,-0.7,-0.18),4.5,4.6,1.7,0.17,2.5,M['airframe'],body,side=s,dihedral=math.radians(2))
-        wing("aileron",(3.1*s,-2.55,-0.05),1.85,0.85,0.6,0.09,0.55,M['airframe_d'],body,side=s,dihedral=math.radians(2))
-        wing("flap",(0.7*s,-2.85,-0.16),2.3,0.95,0.8,0.1,0.5,M['airframe_d'],body,side=s)
-        box("wingtip_rail",(5.08*s,-1.85,-0.02),(0.14,1.9,0.14),M['dark'],bevel=0.03,parent=body)
-        missile(5.08*s,-1.75,-0.32,2.9,0.11,body)
-        box("pylon_in",(2.2*s,-1.15,-0.62),(0.16,1.7,0.5),M['airframe_d'],parent=body)
-        missile(2.2*s,-1.05,-1.0,3.6,0.14,body)
-        box("pylon_out",(3.7*s,-1.7,-0.5),(0.15,1.4,0.42),M['airframe_d'],parent=body)
-        missile(3.7*s,-1.6,-0.85,3.1,0.12,body)
-        # twin canted tails + stabilators
-        fin("vtail",(0.95*s,-5.9,0.55),2.7,2.35,0.16,1.35,M['airframe'],body,cant=s*math.radians(18))
-        box("vtail_tip",(1.68*s,-6.65,2.92),(0.2,1.15,0.16),M['team'],rot=(0,s*math.radians(18),0),bevel=0.03,parent=body)
-        wing("stabilator",(0.6*s,-6.15,-0.02),2.35,2.1,1.05,0.13,1.15,M['airframe'],body,side=s,dihedral=math.radians(-3))
-        # nozzle
-        cyl("nozzle",(0.48*s,-7.45,0.05),0.42,0.85,M['dark'],rot=(math.pi/2,0,0),verts=22,parent=body)
-        cyl("nozzle_inner",(0.48*s,-7.9,0.05),0.33,0.12,M['rubber'],rot=(math.pi/2,0,0),verts=22,parent=body)
-        for k in range(12):
-            a=k*math.pi/6
-            box("nozzle_petal",(0.48*s+math.cos(a)*0.4,-7.75,0.05+math.sin(a)*0.4),(0.16,0.5,0.05),
-                M['steel'],rot=(a,0,0),bevel=0.01,parent=body)
-        # gear
-        cyl("gear_strut",(1.15*s,-0.7,-1.05),0.07,0.95,M['steel'],verts=10,parent=body)
-        wheel(1.15*s,-0.7,-1.55+0.42,0.42,0.26,body,M['airframe_d'])
-        box("gear_door",(0.95*s,-0.7,-0.95),(0.05,1.0,0.75),M['airframe_d'],parent=body)
-        box("nav_light",(5.12*s,-0.6,0.05),(0.1,0.3,0.1),M['red'] if s<0 else M['team'],parent=body)
-        # panel detail + formation lights
-        for i in range(5):
-            box("panel_line",(0.98*s,2.6-i*1.5,0.35),(0.04,0.05,0.9),M['airframe_d'],parent=body)
-        box("formation_light",(1.06*s,0.2,0.42),(0.05,1.15,0.16),M['team'],parent=body)
-    cyl("nose_gear",(0,4.6,-1.05),0.06,0.95,M['steel'],verts=10,parent=body)
-    wheel(0,4.6,-1.55+0.32,0.32,0.2,body,M['airframe_d'])
-    box("gun_port",(-0.72,3.3,0.55),(0.3,0.7,0.22),M['dark'],bevel=0.04,parent=body)
-    box("irst",(0,5.55,0.72),(0.34,0.5,0.3),M['dark'],bevel=0.08,parent=body)
-    sphere("irst_lens",(0,5.82,0.72),(0.13,0.1,0.13),M['glass'],body,seg=14,subdiv=1)
-    cyl("drop_tank",(0,-0.9,-1.18),0.42,4.4,M['airframe'],rot=(math.pi/2,0,0),verts=22,parent=body)
-    cone("tank_nose",(0,1.55,-1.18),0.42,0.05,0.7,M['airframe'],rot=(math.pi/2,0,0),verts=22,parent=body)
-    box("tail_hook",(0,-6.6,-0.55),(0.1,1.5,0.12),M['steel'],rot=(math.radians(16),0,0),parent=body)
-    antenna(0,-1.8,1.15,0.55,body)
+        # LERX strake blending nose into wing root
+        wing2("lerx",[(0.42,4.35,2.5,0.30,0.05),(0.95,2.7,3.1,0.24,0.045),(1.55,1.15,3.4,0.14,0.04)],
+              M['airframe'],body,side=s)
+        intake(1.08*s,0.55,-0.34,0.66,0.92,3.3,body,side=s)
+        # main wing airfoil loft, swept, slight dihedral; flap/aileron as separate lofts aft
+        wing2("wing",[(0.85,1.15,4.35,-0.10,0.055),(2.4,-0.05,3.55,-0.02,0.05),
+                      (4.0,-1.25,2.6,0.07,0.045),(5.35,-2.35,1.55,0.15,0.04)],
+              M['airframe'],body,side=s)
+        wing2("flaperon",[(1.0,-2.95,1.05,-0.10,0.035),(2.9,-3.15,0.9,-0.01,0.032),(4.9,-3.55,0.7,0.12,0.03)],
+              M['airframe_d'],body,side=s)
+        # wingtip rail + missile exactly on rail axis
+        box("wingtip_rail",(5.42*s,-2.95,0.10),(0.13,2.0,0.13),M['dark'],bevel=0.03,parent=body)
+        missile(5.42*s,-2.85,-0.16,2.9,0.105,body)
+        # underwing pylons aligned to wing underside (z from wing station interp)
+        for px,py,pz,ml,mr in ((2.25,-1.15,-0.52,3.6,0.14),(3.85,-1.95,-0.38,3.1,0.12)):
+            box("pylon",(px*s,py,pz+0.22),(0.15,1.65,0.46),M['airframe_d'],bevel=0.03,parent=body)
+            missile(px*s,py+0.05,pz-0.18,ml,mr,body)
+        # canard foreplanes (Su-35)
+        wing2("canard",[(0.62,3.05,1.25,0.34,0.04),(1.55,2.55,0.95,0.38,0.035)],
+              M['airframe'],body,side=s)
+        # twin canted fins + rudders, stabilators
+        fin2("vtail",[(0.45,-4.55,3.0,0.92*s,0.055),(1.7,-5.25,2.35,1.22*s,0.05),(2.85,-5.95,1.55,1.52*s,0.045)],
+             M['airframe'],body)
+        fin2("rudder",[(0.55,-7.15,0.95,0.98*s,0.04),(2.7,-7.25,0.8,1.5*s,0.035)],
+             M['airframe_d'],body)
+        box("vtail_tip",(1.55*s,-6.55,2.92),(0.16,1.25,0.15),M['team'],rot=(0,s*math.radians(15),0),bevel=0.03,parent=body)
+        wing2("stabilator",[(0.75,-5.55,2.35,-0.12,0.045),(2.1,-6.35,1.7,-0.20,0.04),(3.15,-7.0,1.15,-0.26,0.035)],
+              M['airframe'],body,side=s)
+        nozzle(0.52*s,-7.75,0.02,0.46,body)
+        # ventral fin
+        fin2("ventral",[(-0.40,-5.75,1.45,0.72*s,0.04),(-0.92,-6.2,1.0,0.84*s,0.035)],
+             M['airframe_d'],body)
+        # main gear: strut from intake side, wheel bottom exactly z=-1.62 (ground)
+        cyl_between("gear_strut",(1.02*s,-0.55,-0.62),(1.28*s,-0.55,-1.28),0.065,M['steel'],body,verts=12)
+        cyl_between("gear_drag",(1.02*s,0.15,-0.62),(1.28*s,-0.55,-1.2),0.04,M['steel'],body,verts=10)
+        wheel(1.28*s,-0.55,-1.62+0.44,0.44,0.27,body,M['airframe_d'])
+        box("gear_door",(1.06*s,-0.55,-1.0),(0.05,1.05,0.8),M['airframe_d'],parent=body)
+        box("nav_light",(5.4*s,-2.15,0.2),(0.1,0.32,0.1),M['red'] if s<0 else M['team'],parent=body)
+        box("formation_light",(1.24*s,-0.4,0.38),(0.05,1.2,0.15),M['team'],parent=body)
+        for i in range(4):
+            box("vent",(1.2*s,-3.4-i*0.55,0.42),(0.05,0.34,0.12),M['dark'],parent=body)
+    # nose gear twin wheel
+    cyl_between("nose_strut",(0,4.75,-0.35),(0,4.9,-1.3),0.055,M['steel'],body,verts=12)
+    wheel(-0.16,4.9,-1.62+0.33,0.33,0.17,body,M['airframe_d'])
+    wheel(0.16,4.9,-1.62+0.33,0.33,0.17,body,M['airframe_d'])
+    box("nose_door",(0.2,4.85,-0.82),(0.04,0.8,0.62),M['airframe_d'],parent=body)
+    # centerline drop tank on pylon
+    box("tank_pylon",(0,-0.7,-0.78),(0.16,1.9,0.4),M['airframe_d'],parent=body)
+    loft("drop_tank",[(-3.1,0.05,0.05,-1.28),(-2.5,0.4,0.4,-1.28),(0.6,0.44,0.44,-1.28),
+                      (1.7,0.34,0.34,-1.28),(2.35,0.03,0.03,-1.28)],M['airframe'],body,seg=24)
+    antenna(0,-2.3,0.95,0.5,body)
     return root
 
 def bomber():
     clear(); root=empty("bomber",(0,0,0))
-    body=empty("Body",(0,0,2.6),root)
-    lathe("fuselage",[(-11.5,0.85,0.55),(-10,1.35,0.35),(-6,1.75,0.1),(-1,1.9,0),
-                      (4,1.85,0),(8,1.6,0.05),(10.5,1.15,0.15),(12,0.55,0.1),(12.7,0.08,0.05)],
-          M['airframe'],body,seg=36,zscale=0.94)
-    sphere("cockpit",(0,10.1,0.95),(0.95,1.5,0.62),M['glass'],body,seg=26,subdiv=2)
-    for i in range(5):
-        box("cockpit_pane",(-0.72+i*0.36,11.15,0.95),(0.3,0.06,0.55),M['glass'],rot=(math.radians(-18),0,0),parent=body)
-    box("radome",(0,11.7,-0.55),(1.15,1.7,0.75),M['airframe_d'],bevel=0.22,parent=body)
-    box("nose_stripe",(0,10.9,0.35),(2.35,0.35,0.5),M['team'],bevel=0.08,parent=body)
-    # bomb bay doors + visible bombs in open bay
+    body=empty("Body",(0,0,2.75),root)
+    # Tu-160/B-52 class: long slender loft, upswept tail cone
+    loft("fuselage",[
+        (-12.3,0.30,0.42,0.72),(-11.4,0.85,0.85,0.55),(-9.5,1.42,1.30,0.32),
+        (-6.0,1.78,1.62,0.12),(-2.0,1.92,1.78,0.02),(2.5,1.90,1.80,0.0),
+        (6.5,1.78,1.72,0.04),(9.5,1.52,1.52,0.14),(11.4,1.08,1.16,0.26),
+        (12.6,0.58,0.72,0.30),(13.25,0.10,0.18,0.28)],
+        M['airframe'],body,seg=40)
+    # cockpit hump + glazed nose panes following loft curvature
+    loft("cockpit",[(9.2,0.5,0.3,1.28),(10.2,0.88,0.55,1.34),(11.3,0.82,0.52,1.3),(12.1,0.4,0.3,1.14)],
+         M['glass'],body,seg=24,bottom_flat=0.3)
+    for i,ang in enumerate((-38,-19,0,19,38)):
+        a=math.radians(ang)
+        box("cockpit_pane",(math.sin(a)*0.95,11.62,1.02+math.cos(a)*0.34),(0.34,0.07,0.52),
+            M['glass'],rot=(math.radians(-22),a,0),parent=body)
+    box("radome",(0,12.35,-0.42),(1.05,1.65,0.8),M['airframe_d'],bevel=0.26,parent=body)
+    cyl("pitot",(0.55,12.9,0.55),0.02,0.9,M['steel'],rot=(math.pi/2,0,0),verts=8,parent=body)
+    box("nose_stripe",(0,10.55,0.42),(2.7,0.34,0.55),M['team'],bevel=0.1,parent=body)
+    # bomb bay: closed doors with center seam + hinge lines (clean underside)
     for s in (-1,1):
-        box("bay_door",(1.05*s,-0.6,-1.85),(1.15,6.4,0.1),M['airframe_d'],rot=(0,s*math.radians(24),0),bevel=0.03,parent=body)
-    box("bay_cavity",(0,-0.6,-1.72),(1.9,6.2,0.3),M['rubber'],parent=body)
-    for i in range(4):
-        for s in (-1,1):
-            y=1.9-i*1.65
-            cyl("bomb",(0.48*s,y,-1.95),0.27,1.35,M['armor'],rot=(math.pi/2,0,0),verts=18,parent=body)
-            cone("bomb_nose",(0.48*s,y+0.85,-1.95),0.27,0.03,0.4,M['dark'],rot=(math.pi/2,0,0),verts=18,parent=body)
-            for f in range(4):
-                a=f*math.pi/2
-                box("bomb_fin",(0.48*s+math.cos(a)*0.3,y-0.62,-1.95+math.sin(a)*0.3),(0.04,0.34,0.34),
-                    M['dark'],rot=(a,0,0),parent=body)
+        box("bay_door",(0.62*s,-0.8,-1.74),(1.2,6.6,0.12),M['airframe_d'],bevel=0.03,parent=body)
+        for i in range(5):
+            box("bay_hinge",(1.18*s,1.9-i*1.35,-1.8),(0.1,0.3,0.06),M['dark'],parent=body)
+    box("bay_seam",(0,-0.8,-1.82),(0.07,6.6,0.05),M['dark'],parent=body)
     for s in (-1,1):
-        wing("wing",(0.9*s,1.6,0.55),13.2,6.2,2.0,0.34,6.4,M['airframe'],body,side=s,dihedral=math.radians(4))
-        wing("aileron",(9.6*s,-3.35,1.55),4.2,1.15,0.85,0.16,1.5,M['airframe_d'],body,side=s,dihedral=math.radians(4))
-        wing("flap",(1.4*s,-1.75,0.62),7.6,1.35,1.1,0.18,2.6,M['airframe_d'],body,side=s,dihedral=math.radians(4))
-        box("wingtip",(14.15*s,-4.15,1.85),(0.28,1.9,0.42),M['airframe_d'],bevel=0.06,parent=body)
-        # two engines per wing in pods
-        for ex,ey,ez in ((4.6,2.35,0.05),(8.6,0.45,0.55)):
-            cyl("engine_pod",(ex*s,ey,ez),0.78,3.9,M['airframe'],rot=(math.pi/2,0,0),verts=26,parent=body)
-            cyl("fan_face",(ex*s,ey+1.98,ez),0.66,0.1,M['rubber'],rot=(math.pi/2,0,0),verts=26,parent=body)
-            for k in range(14):
-                a=k*math.pi/7
-                box("fan_blade",(ex*s+math.cos(a)*0.36,ey+2.04,ez+math.sin(a)*0.36),(0.16,0.04,0.55),
-                    M['steel'],rot=(a+0.5,0,0),bevel=0.01,parent=body)
-            cone("spinner",(ex*s,ey+2.2,ez),0.2,0.02,0.45,M['steel'],rot=(math.pi/2,0,0),verts=16,parent=body)
-            cyl("exhaust",(ex*s,ey-2.05,ez),0.55,0.5,M['dark'],rot=(math.pi/2,0,0),verts=22,parent=body)
-            box("pylon",(ex*s,ey+0.3,ez+0.95),(0.22,2.2,0.75),M['airframe_d'],parent=body)
-        # cruise missiles under wing
-        box("missile_rack",(6.6*s,1.1,-0.75),(0.3,3.4,0.35),M['dark'],parent=body)
-        missile(6.6*s,1.15,-1.25,4.6,0.26,body,M['airframe'])
-        # gear bogies
-        cyl("gear_strut",(2.1*s,0.6,-1.95),0.11,1.25,M['steel'],verts=12,parent=body)
-        box("bogie",(2.1*s,0.6,-2.6),(0.3,1.9,0.22),M['dark'],parent=body)
-        for dy in (-0.65,0.65):
-            wheel(2.1*s,0.6+dy,-2.6+0.52-0.52,0.52,0.34,body,M['airframe_d'])
-        box("gear_door",(1.75*s,0.6,-1.8),(0.06,2.0,1.1),M['airframe_d'],parent=body)
-        for i in range(7):  # fuselage windows / panel detail
-            box("window",(1.86*s,6.5-i*1.7,0.55),(0.05,0.42,0.34),M['glass'],parent=body)
-        box("formation_light",(1.92*s,-2.5,0.2),(0.05,1.6,0.2),M['team'],parent=body)
-    fin("vtail",(0,-10.2,1.15),4.4,4.3,0.28,2.2,M['airframe'],body)
-    box("vtail_tip",(0,-11.5,5.5),(0.34,2.0,0.3),M['team'],bevel=0.05,parent=body)
+        # swept wing, anhedral droop outboard (B-52) via station z
+        wing2("wing",[(1.2,2.9,6.6,0.62,0.075),(4.5,1.35,5.3,0.52,0.065),
+                      (8.5,-0.75,3.9,0.30,0.055),(12.5,-2.9,2.6,0.02,0.05),(14.6,-4.05,1.8,-0.16,0.045)],
+              M['airframe'],body,side=s)
+        wing2("flap",[(1.6,-3.15,1.5,0.58,0.04),(6.5,-3.6,1.25,0.4,0.038),(10.5,-4.35,1.0,0.14,0.035)],
+              M['airframe_d'],body,side=s)
+        wing2("aileron",[(10.8,-4.5,0.95,0.1,0.032),(14.3,-5.35,0.75,-0.18,0.03)],
+              M['airframe_d'],body,side=s)
+        for i in range(5):  # spoiler panels on upper wing
+            sx=3.2+i*1.9
+            box("spoiler",(sx*s,-1.85-i*0.62,0.80-i*0.1),(1.45,0.8,0.025),M['airframe_d'],
+                rot=(0,0,s*math.radians(-18)),parent=body)
+        # twin pods per wing, pylons faired into leading edge, fan faces recessed
+        for ex,ey,ez in ((4.7,2.5,-0.28),(8.8,0.55,-0.42)):
+            cyl("engine_pod",(ex*s,ey,ez),0.82,4.3,M['airframe'],rot=(math.pi/2,0,0),verts=28,parent=body)
+            cone("pod_tail",(ex*s,ey-2.55,ez),0.82,0.5,0.85,M['airframe'],rot=(-math.pi/2,0,0),verts=28,parent=body)
+            cyl("intake_lip",(ex*s,ey+2.18,ez),0.8,0.22,M['airframe_d'],rot=(math.pi/2,0,0),verts=28,parent=body)
+            cyl("fan_face",(ex*s,ey+2.05,ez),0.68,0.08,M['rubber'],rot=(math.pi/2,0,0),verts=28,parent=body)
+            for k in range(16):
+                a=k*math.pi/8
+                box("fan_blade",(ex*s+math.cos(a)*0.38,ey+2.1,ez+math.sin(a)*0.38),(0.15,0.035,0.52),
+                    M['steel'],rot=(a+0.55,0,0),bevel=0.008,parent=body)
+            cone("spinner",(ex*s,ey+2.28,ez),0.19,0.02,0.42,M['steel'],rot=(math.pi/2,0,0),verts=16,parent=body)
+            nozzle(ex*s,ey-3.05,ez,0.52,body)
+            box("pylon",(ex*s,ey+0.55,ez+0.95),(0.2,2.6,0.85),M['airframe_d'],bevel=0.05,parent=body)
+        # cruise missile rack between pods
+        box("missile_rack",(6.7*s,1.35,-0.62),(0.3,3.6,0.4),M['dark'],parent=body)
+        missile(6.7*s,1.4,-1.18,4.8,0.26,body,M['airframe'])
+        # tandem bogie gear, wheels bottom at ground (body z 2.75)
+        cyl_between("gear_strut",(2.05*s,0.7,-1.55),(2.05*s,0.7,-2.35),0.11,M['steel'],body,verts=12)
+        box("bogie",(2.05*s,0.7,-2.42),(0.3,2.0,0.2),M['dark'],parent=body)
+        for dy in (-0.68,0.68):
+            wheel(2.05*s,0.7+dy,-2.75+0.55,0.55,0.36,body,M['airframe_d'])
+        box("gear_door",(1.72*s,0.7,-1.85),(0.06,2.1,1.15),M['airframe_d'],parent=body)
+        # outrigger gear near tip
+        cyl_between("outrigger",(11.8*s,-3.3,-0.15),(11.8*s,-3.3,-2.45),0.075,M['steel'],body,verts=10)
+        box("outrigger_fairing",(11.8*s,-3.3,-0.55),(0.22,0.7,0.9),M['airframe_d'],bevel=0.05,parent=body)
+        wheel(11.8*s,-3.3,-2.75+0.3,0.3,0.18,body,M['airframe_d'])
+        for i in range(6):
+            box("window",(1.9*s,6.8-i*1.85,0.62),(0.05,0.44,0.36),M['glass'],parent=body)
+        box("formation_light",(1.95*s,-3.2,0.25),(0.05,1.7,0.2),M['team'],parent=body)
+    fin2("vtail",[(1.05,-8.6,4.6,0,0.06),(3.4,-9.9,3.5,0,0.055),(5.35,-11.0,2.3,0,0.05)],
+         M['airframe'],body)
+    fin2("rudder",[(1.2,-12.35,1.15,0,0.045),(5.1,-12.45,0.95,0,0.04)],M['airframe_d'],body)
+    box("vtail_tip",(0,-11.95,5.42),(0.3,2.1,0.28),M['team'],bevel=0.05,parent=body)
     for s in (-1,1):
-        wing("stabilizer",(0.5*s,-10.5,0.95),4.6,3.0,1.4,0.2,1.9,M['airframe'],body,side=s,dihedral=math.radians(3))
-        box("tail_gun_mount",(0.35*s,-11.75,0.55),(0.3,0.5,0.4),M['dark'],parent=body)
-        cyl("tail_gun",(0.35*s,-12.5,0.55),0.045,1.15,M['steel'],rot=(math.pi/2,0,0),verts=10,parent=body)
-    cyl("nose_gear",(0,8.6,-1.95),0.09,1.3,M['steel'],verts=12,parent=body)
-    wheel(-0.28,8.6,-2.6+0.45-0.45,0.45,0.3,body,M['airframe_d'])
-    wheel(0.28,8.6,-2.6,0.45,0.3,body,M['airframe_d'])
-    antenna(0,-4.5,1.95,0.8,body); antenna(0,5.5,1.95,0.65,body)
-    sphere("dorsal_dome",(0,-6.8,1.78),(0.5,0.8,0.3),M['airframe_d'],body,seg=20,subdiv=2)
+        wing2("stabilizer",[(0.6,-9.7,3.2,1.05,0.05),(2.8,-10.75,2.3,1.18,0.045),(4.9,-11.7,1.5,1.3,0.04)],
+              M['airframe'],body,side=s)
+        cyl("tail_gun",(0.32*s,-12.85,0.78),0.04,1.2,M['steel'],rot=(math.pi/2,0,0),verts=10,parent=body)
+    box("tail_gun_mount",(0,-12.35,0.78),(0.85,0.55,0.55),M['dark'],bevel=0.08,parent=body)
+    cyl_between("nose_strut",(0,8.7,-1.5),(0,8.7,-2.35),0.09,M['steel'],body,verts=12)
+    wheel(-0.3,8.7,-2.75+0.47,0.47,0.3,body,M['airframe_d'])
+    wheel(0.3,8.7,-2.75+0.47,0.47,0.3,body,M['airframe_d'])
+    sphere("dorsal_dome",(0,-6.6,1.72),(0.52,0.85,0.34),M['airframe_d'],body,seg=20,subdiv=1)
+    antenna(0,-4.2,1.85,0.85,body); antenna(0,5.2,1.88,0.7,body)
     return root
 
 def drone():
     clear(); root=empty("drone",(0,0,0))
-    body=empty("Body",(0,0,1.05),root)
-    lathe("fuselage",[(-3.9,0.34,0.12),(-3.2,0.48,0.08),(-1.2,0.58,0.02),(1.2,0.6,0),
-                      (2.8,0.55,0.05),(3.9,0.62,0.22),(4.55,0.4,0.28),(4.9,0.05,0.24)],
-          M['airframe'],body,seg=28,zscale=0.92)
-    sphere("satcom_dome",(0,3.95,0.55),(0.58,0.95,0.5),M['white'],body,seg=24,subdiv=2)
-    box("nose_stripe",(0,3.15,0.1),(1.14,0.3,0.6),M['team'],bevel=0.1,parent=body)
-    # EO/IR ball under chin
-    cyl("eo_mount",(0,3.35,-0.55),0.2,0.4,M['dark'],verts=14,parent=body)
-    sphere("eo_ball",(0,3.45,-0.88),(0.34,0.34,0.34),M['white'],body,seg=22,subdiv=2)
-    sphere("eo_lens",(0,3.72,-0.95),(0.16,0.12,0.16),M['glass'],body,seg=16,subdiv=1)
-    sphere("eo_lens2",(0.18,3.62,-1.05),(0.09,0.08,0.09),M['glass'],body,seg=12,subdiv=1)
-    box("chin_radar",(0,2.2,-0.62),(0.55,1.15,0.3),M['airframe_d'],bevel=0.1,parent=body)
+    body=empty("Body",(0,0,1.12),root)
+    # Wing Loong/Reaper: slender loft, satcom hump integrated in stations
+    loft("fuselage",[
+        (-4.15,0.30,0.34,0.16),(-3.4,0.46,0.48,0.10),(-1.4,0.56,0.56,0.04),
+        (0.8,0.58,0.58,0.02),(2.4,0.56,0.60,0.08),(3.5,0.60,0.72,0.26),
+        (4.35,0.52,0.66,0.34),(4.95,0.30,0.42,0.32),(5.3,0.04,0.08,0.26)],
+        M['airframe'],body,seg=32)
+    loft("satcom_hump",[(2.7,0.2,0.14,0.62),(3.5,0.52,0.42,0.66),(4.4,0.46,0.38,0.62),(5.0,0.14,0.1,0.5)],
+         M['white'],body,seg=24,bottom_flat=0.3)
+    box("nose_stripe",(0,2.95,0.12),(1.16,0.3,0.62),M['team'],bevel=0.1,parent=body)
+    # EO/IR ball on chin mount, lenses forward-down
+    cyl_between("eo_mount",(0,3.55,-0.42),(0,3.62,-0.78),0.16,M['dark'],body,verts=14)
+    sphere("eo_ball",(0,3.66,-0.92),(0.33,0.33,0.33),M['white'],body,seg=24,subdiv=1)
+    sphere("eo_lens",(0,3.94,-1.0),(0.15,0.1,0.15),M['glass'],body,seg=16,subdiv=1)
+    sphere("eo_lens2",(0.19,3.86,-1.12),(0.085,0.07,0.085),M['glass'],body,seg=12,subdiv=1)
+    box("chin_radar",(0,2.15,-0.6),(0.56,1.2,0.3),M['airframe_d'],bevel=0.1,parent=body)
     for s in (-1,1):
-        wing("wing",(0.35*s,0.55,0.42),6.6,1.55,0.95,0.13,0.35,M['airframe'],body,side=s,dihedral=math.radians(3))
-        wing("aileron",(4.9*s,-0.18,0.78),1.95,0.5,0.42,0.07,0.12,M['airframe_d'],body,side=s,dihedral=math.radians(3))
-        box("wingtip",(6.98*s,0.32,0.82),(0.16,0.95,0.34),M['team'],bevel=0.04,parent=body)
-        box("pylon",(2.3*s,0.5,-0.05),(0.14,1.1,0.45),M['airframe_d'],parent=body)
-        missile(2.3*s,0.55,-0.48,2.6,0.13,body)
-        box("pylon2",(3.9*s,0.42,0.12),(0.13,0.95,0.4),M['airframe_d'],parent=body)
-        missile(3.9*s,0.45,-0.28,2.3,0.12,body)
-        # inverted-V tail
-        fin("vtail",(0.28*s,-3.55,0.25),1.5,1.55,0.11,0.55,M['airframe'],body,cant=s*math.radians(-38))
-        cyl("gear_strut",(0.85*s,0.1,-0.72),0.05,0.7,M['steel'],rot=(0,s*math.radians(14),0),verts=10,parent=body)
-        wheel(0.98*s,0.1,-1.05+0.3,0.3,0.18,body,M['airframe_d'])
-        box("intake_scoop",(0.55*s,-2.4,0.42),(0.3,0.7,0.3),M['airframe_d'],bevel=0.06,parent=body)
-        for i in range(4):
-            box("panel_line",(0.6*s,2.2-i*1.35,0.15),(0.04,0.05,0.6),M['airframe_d'],parent=body)
-    fin("ventral_fin",(0,-3.55,-0.15),1.4,1.25,0.11,0.5,M['airframe'],body,cant=math.radians(180))
-    # pusher propeller
-    rot=empty("Rotor",(0,-4.15,0.18),body)
-    cone("spinner",(0,-0.18,0),0.17,0.03,0.42,M['dark'],rot=(-math.pi/2,0,0),verts=16,parent=rot)
-    cyl("prop_hub",(0,0,0),0.15,0.22,M['dark'],rot=(math.pi/2,0,0),verts=14,parent=rot)
-    for k in range(3):
-        a=k*math.pi*2/3
-        box("prop_blade",(math.cos(a)*0.85,0,math.sin(a)*0.85),(1.55,0.05,0.24),M['dark'],
-            rot=(0,-a,math.radians(18)),bevel=0.02,parent=rot)
-        box("prop_tip",(math.cos(a)*1.55,0,math.sin(a)*1.55),(0.28,0.055,0.25),M['white'],
-            rot=(0,-a,math.radians(18)),parent=rot)
-    cyl("nose_gear",(0,3.1,-0.72),0.045,0.7,M['steel'],verts=10,parent=body)
-    wheel(0,3.1,-1.05+0.24,0.24,0.15,body,M['airframe_d'])
-    antenna(0,-0.9,0.68,0.5,body)
-    box("gps_dome",(0,1.15,0.66),(0.4,0.65,0.22),M['white'],bevel=0.08,parent=body)
+        # high aspect-ratio straight wing, airfoil loft, slight dihedral
+        wing2("wing",[(0.3,1.25,1.6,0.44,0.09),(2.6,1.18,1.42,0.56,0.08),
+                      (5.0,1.08,1.2,0.7,0.07),(7.15,0.98,0.95,0.84,0.06)],
+              M['airframe'],body,side=s)
+        wing2("aileron",[(4.6,0.02,0.52,0.68,0.05),(7.05,0.14,0.42,0.83,0.045)],
+              M['airframe_d'],body,side=s)
+        fin2("winglet",[(0.82,0.92,0.85,7.18*s,0.05),(1.32,0.74,0.6,7.28*s,0.04)],
+             M['team'],body)
+        for px,py,pz,ml in ((2.35,0.62,-0.02,2.6),(3.95,0.55,0.1,2.3)):
+            box("pylon",(px*s,py,pz+0.2),(0.13,1.05,0.42),M['airframe_d'],bevel=0.02,parent=body)
+            missile(px*s,py+0.03,pz-0.22,ml,0.125,body)
+        # inverted-V tail surfaces (downward canted), ventral fin center
+        fin2("vtail",[(0.32,-3.05,1.55,0.3*s,0.06),(-0.75,-3.55,1.15,1.05*s,0.05)],
+             M['airframe'],body)
+        cyl_between("gear_strut",(0.55*s,0.15,-0.45),(0.95*s,0.15,-0.85),0.045,M['steel'],body,verts=10)
+        wheel(0.98*s,0.15,-1.12+0.3,0.3,0.18,body,M['airframe_d'])
+        box("intake_scoop",(0.5*s,-2.55,0.48),(0.32,0.75,0.3),M['airframe_d'],bevel=0.07,parent=body)
+        box("exhaust",(0.42*s,-3.7,0.32),(0.2,0.55,0.2),M['dark'],bevel=0.05,parent=body)
+    fin2("ventral_fin",[(-0.2,-3.1,1.45,0,0.055),(-1.25,-3.6,1.05,0,0.045)],
+         M['airframe'],body)
+    # pusher prop: 3 tapered blades via radial panels + spinner
+    rot=empty("Rotor",(0,-4.38,0.18),body)
+    cyl("prop_hub",(0,0,0),0.15,0.24,M['dark'],rot=(math.pi/2,0,0),verts=16,parent=rot)
+    cone("spinner",(0,-0.3,0),0.15,0.02,0.42,M['dark'],rot=(-math.pi/2,0,0),verts=16,parent=rot)
+    for ang in (90,210,330):
+        panel_radial("prop_blade",ang,0.12,1.62,0,0.3,0.045,M['dark'],rot)
+        panel_radial("prop_tip",ang,1.38,1.64,0,0.3,0.05,M['white'],rot)
+    cyl_between("nose_strut",(0,3.25,-0.5),(0,3.35,-0.9),0.04,M['steel'],body,verts=10)
+    wheel(0,3.35,-1.12+0.24,0.24,0.15,body,M['airframe_d'])
+    antenna(0,-0.9,0.62,0.5,body)
+    box("gps_dome",(0,1.2,0.62),(0.4,0.66,0.2),M['white'],bevel=0.08,parent=body)
+    cyl("pitot",(0.42,4.35,-0.1),0.016,0.7,M['steel'],rot=(math.pi/2,0,0),verts=8,parent=body)
     return root
 
 def loitering():
     clear(); root=empty("loitering",(0,0,0))
     body=empty("Body",(0,0,0.55),root)
-    # slim fuselage, nose +Y
-    lathe("fuselage",[(-1.35,0.15,0),(-0.9,0.21,0),(0.2,0.24,0),(0.95,0.22,0),(1.3,0.16,0),(1.52,0.04,0)],
-          M['airframe'],body,seg=24,zscale=0.95)
-    # optical head embedded in nose underside
-    sphere("eo_head",(0,1.22,-0.10),(0.17,0.20,0.17),M['dark'],body,seg=20,subdiv=2)
-    sphere("eo_lens",(0,1.40,-0.13),(0.085,0.06,0.085),M['glass'],body,seg=14,subdiv=1)
-    cyl("warhead_band",(0,0.78,0),0.235,0.16,M['team'],rot=(math.pi/2,0,0),verts=24,parent=body)
-    cyl("body_band",(0,-0.38,0),0.25,0.09,M['airframe_d'],rot=(math.pi/2,0,0),verts=24,parent=body)
-    # X wings: panels computed in place, root embedded in fuselage (r0=0.05 < body radius)
+    loft("fuselage",[(-1.42,0.13,0.13,0),(-0.95,0.2,0.2,0),(0.15,0.235,0.235,0),
+                     (0.9,0.22,0.22,0),(1.28,0.16,0.16,-0.02),(1.55,0.03,0.03,-0.03)],
+         M['airframe'],body,seg=28)
+    sphere("eo_head",(0,1.24,-0.1),(0.165,0.2,0.165),M['dark'],body,seg=20,subdiv=1)
+    sphere("eo_lens",(0,1.42,-0.13),(0.082,0.06,0.082),M['glass'],body,seg=14,subdiv=1)
+    cyl("warhead_band",(0,0.78,0),0.232,0.16,M['team'],rot=(math.pi/2,0,0),verts=28,parent=body)
+    cyl("body_band",(0,-0.4,0),0.245,0.09,M['airframe_d'],rot=(math.pi/2,0,0),verts=28,parent=body)
+    # X wings: tapered airfoil-ish panels, root embedded, elevons aft, team tips
     for ang in (45,135,225,315):
-        panel_radial("x_wing",ang,0.05,1.45,0.08,0.58,0.05,M['airframe'],body)
-        panel_radial("x_elevon",ang,0.75,1.42,-0.32,0.24,0.04,M['airframe_d'],body)
-        panel_radial("x_tip",ang,1.28,1.47,0.08,0.58,0.065,M['team'],body)
-    # rear cruciform fins, same construction
+        panel_radial("x_wing",ang,0.04,1.48,0.1,0.6,0.05,M['airframe'],body)
+        panel_radial("x_elevon",ang,0.78,1.45,-0.33,0.25,0.04,M['airframe_d'],body)
+        panel_radial("x_tip",ang,1.3,1.5,0.1,0.6,0.066,M['team'],body)
     for ang in (0,90,180,270):
-        panel_radial("rear_fin",ang,0.05,0.62,-1.02,0.5,0.04,M['airframe_d'],body)
-    # pusher propeller at tail
-    rot=empty("Rotor",(0,-1.48,0),body)
+        panel_radial("rear_fin",ang,0.04,0.64,-1.04,0.52,0.04,M['airframe_d'],body)
+    rot=empty("Rotor",(0,-1.56,0),body)
     cyl("prop_hub",(0,0,0),0.09,0.18,M['dark'],rot=(math.pi/2,0,0),verts=14,parent=rot)
-    cone("spinner",(0,-0.16,0),0.09,0.015,0.24,M['dark'],rot=(-math.pi/2,0,0),verts=14,parent=rot)
+    cone("spinner",(0,-0.17,0),0.09,0.015,0.25,M['dark'],rot=(-math.pi/2,0,0),verts=14,parent=rot)
     for ang in (20,200):
-        panel_radial("prop_blade",ang,0.06,0.78,0,0.16,0.035,M['dark'],rot)
-    antenna(0,-0.72,0.22,0.3,body)
+        panel_radial("prop_blade",ang,0.06,0.8,0,0.17,0.035,M['dark'],rot)
+        panel_radial("prop_tip",ang,0.66,0.82,0,0.17,0.04,M['white'],rot)
+    antenna(0,-0.72,0.2,0.3,body)
     return root
 
 # ---------- ground support ----------
