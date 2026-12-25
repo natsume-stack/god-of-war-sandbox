@@ -81,6 +81,44 @@ export class Unit {
   burnTick = Math.random() * 0.4;
   dustTick = Math.random() * 0.2;
   speedNow = 0;                 // 实测移动速度（轮转/扬尘/倾斜用）
+  lastFiredAt = -99;            // 最近开火时刻（开火暴露：林木/城镇遮蔽失效，Combat 维护）
+  reverseGear = false;          // 倒车状态（Combat 机动物理维护）
+
+  /** 行走机构：履带爬坡/泥泞优于轮式，步兵最灵活，空中不受地表影响 */
+  driveType(): 'tracked' | 'wheeled' | 'foot' | 'air' | 'static' {
+    if (this.def.air) return 'air';
+    if (this.def.speed <= 0) return 'static';
+    if (this.def.category === 'infantry' || this.def.id === 'engineer') return 'foot';
+    return ['apc','recon','supply_truck','mlrs','missile_launcher'].includes(this.def.id) ? 'wheeled' : 'tracked';
+  }
+  /** 战斗全重估算（吨）：决定加速度/刹车/转向惯性 */
+  massTons(): number {
+    const m: Record<string, number> = {
+      tank_heavy: 68, tank_mbt: 55, artillery: 42, tos: 46, ifv: 28, tank_light: 21,
+      aa_vehicle: 24, minelayer: 30, command: 26, ew_vehicle: 24, mlrs: 32,
+      missile_launcher: 36, apc: 16, recon: 9, supply_truck: 12,
+      heli: 11, fighter: 19, bomber: 42, drone: 0.4, loitering: 0.05,
+    };
+    return m[this.def.id] ?? (this.def.category === 'infantry' ? 0.9 : 18);
+  }
+  /** 纵向加速度 m/s²：重坦慢启、侦察车灵敏、步兵起步快但极速低 */
+  accelRate(): number {
+    const d = this.driveType();
+    if (d === 'foot') return 3.4;
+    if (d === 'air') return this.def.id === 'heli' ? 5.5 : 9;
+    return THREE.MathUtils.clamp(34 / this.massTons(), 0.55, 3.6);
+  }
+  /** 制动减速度 m/s²（履带原地制动强于轮式） */
+  brakeRate(): number {
+    return this.accelRate() * (this.driveType() === 'tracked' ? 2.3 : 1.8);
+  }
+  /** 基础转向角速度 rad/s（静止/低速）；高速时由 Combat/Unit 按转弯半径衰减 */
+  turnRateBase(): number {
+    const d = this.driveType();
+    if (d === 'foot') return 4.2;
+    if (d === 'air') return this.def.id === 'heli' ? 1.5 : 0.85;
+    return THREE.MathUtils.clamp(16 / this.massTons(), 0.42, 1.7);
+  }
   private hullPitch = 0;
   private hullRoll = 0;
   private kickT = 0;            // 开火车体后坐震动
@@ -230,7 +268,9 @@ export class Unit {
     let diff = desired - this.group.rotation.y;
     while (diff > Math.PI) diff -= Math.PI * 2;
     while (diff < -Math.PI) diff += Math.PI * 2;
-    const turnRate = this.def.air ? 2.6 : (this.def.category === 'vehicle' || this.def.category === 'support') ? 1.5 : 4.2;
+    // 转弯半径随速度增大：高速时角速度衰减（重车更明显），低速可原地/小半径转向
+    const speedK = this.def.category === 'infantry' ? 1 : 1 / (1 + this.speedNow * (this.driveType() === 'tracked' ? 0.055 : 0.085));
+    const turnRate = Math.max(0.32, this.turnRateBase() * speedK * (this.def.air ? 1.7 : 1));
     this.group.rotation.y += THREE.MathUtils.clamp(diff, -turnRate * dt, turnRate * dt);
   }
 

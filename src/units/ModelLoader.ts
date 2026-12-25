@@ -19,21 +19,34 @@ import { Team, TEAM_COLOR } from './types';
 import { MODEL_PARTS } from './modelParts';
 
 export type ModelName =
-  | 'tank_mbt' | 'ifv' | 'artillery' | 'heli' | 'bunker'
+  | 'tank_mbt' | 'tank_light' | 'tank_heavy' | 'apc' | 'ifv' | 'recon'
+  | 'artillery' | 'mlrs' | 'tos' | 'aa_vehicle' | 'ew_vehicle' | 'missile_launcher'
+  | 'heli' | 'fighter' | 'bomber' | 'drone' | 'loitering'
+  | 'supply_truck' | 'command' | 'minelayer'
+  | 'bunker' | 'radar' | 'hq' | 'soldier' | 'mortar_team'
   | 'building_ruin' | 'tree_pine' | 'tree_broad';
 
-/** 单位兵种 id → GLB 模型名（其余兵种继续程序化） */
+/** 单位兵种 id → GLB 模型名（全兵种覆盖；步兵类共用 soldier，迫击炮组专用） */
 export const UNIT_MODEL_MAP: Record<string, ModelName> = {
-  tank_mbt: 'tank_mbt',
-  ifv: 'ifv',
-  artillery: 'artillery',
-  heli: 'heli',
-  bunker: 'bunker',
+  rifle: 'soldier', smg: 'soldier', sniper: 'soldier',
+  at: 'soldier', aa_inf: 'soldier', engineer: 'soldier',
+  mortar: 'mortar_team',
+  apc: 'apc', tank_light: 'tank_light', ifv: 'ifv', recon: 'recon',
+  tank_mbt: 'tank_mbt', tank_heavy: 'tank_heavy',
+  artillery: 'artillery', mlrs: 'mlrs', tos: 'tos',
+  aa_vehicle: 'aa_vehicle', ew_vehicle: 'ew_vehicle',
+  missile_launcher: 'missile_launcher',
+  heli: 'heli', fighter: 'fighter', bomber: 'bomber',
+  drone: 'drone', loitering: 'loitering',
+  supply_truck: 'supply_truck', command: 'command', minelayer: 'minelayer',
+  bunker: 'bunker', radar: 'radar', hq: 'hq',
 };
 
 export interface ModelTransform {
   /** 归一化目标：水平最大边长（本地单位，与程序化模型同尺度，之后还会乘 def.scale） */
   targetLength: number;
+  /** 若设置则按包围盒高度归一（步兵：单兵/班组水平占地差异大，身高恒定更稳） */
+  targetHeight?: number;
   /** 归一化之上的微调倍率，默认 1 */
   scale?: number;
   /** 朝向修正（弧度），默认 0；Blender 前方若为 -Z 填 Math.PI，+X 填 -Math.PI/2，-X 填 Math.PI/2 */
@@ -52,13 +65,38 @@ export interface ModelTransform {
 // 默认值按现有程序化模型本地尺寸量取（坦克含炮管总长≈9.4，任务口径约 9.5m）：
 // tank_mbt 9.5 / ifv 含机关炮≈7.0 / artillery 含炮管≈6.6 / heli 旋翼直径≈7.7 / bunker 7.0
 export const MODEL_TRANSFORMS: Record<ModelName, ModelTransform> = {
+  // —— 装甲车辆（targetLength 按程序化模型本地包围盒估：车体+炮管/发射架全长）——
   tank_mbt: { targetLength: 9.5, rotationY: Math.PI },
+  tank_light: { targetLength: 8.1, rotationY: Math.PI },   // 程序化坦克×0.86
+  tank_heavy: { targetLength: 11.3, rotationY: Math.PI },  // 程序化坦克×1.2
+  apc: { targetLength: 6.2, rotationY: Math.PI },          // 车体 5.2+楔形车头
   ifv: { targetLength: 7.0, rotationY: Math.PI },
+  recon: { targetLength: 5.3, rotationY: Math.PI },
+  // —— 火力/防空/电子战（履带底盘 4.9 + 发射架/面板外伸）——
   artillery: { targetLength: 6.6, rotationY: Math.PI, gunBaseRotX: 0 },
-  // 程序化直升机原点在机身中心（滑橇 y≈-1.4）；GLB 原点在地面，
-  // 不贴地、整体下移 1.4，使机身高度与程序化版一致（飞行高度由 Unit 控制）
+  mlrs: { targetLength: 5.6, rotationY: Math.PI },
+  tos: { targetLength: 5.6, rotationY: Math.PI },
+  aa_vehicle: { targetLength: 5.4, rotationY: Math.PI },
+  ew_vehicle: { targetLength: 5.2, rotationY: Math.PI },
+  missile_launcher: { targetLength: 5.8, rotationY: Math.PI },
+  // —— 空军（飞行高度由 Unit 控制：air 单位 group.y=+16；GLB 原点在地面，
+  //    groundAlign=false + offset 下移使机身中心对齐程序化原点）——
   heli: { targetLength: 7.7, rotationY: Math.PI, groundAlign: false, offset: [0, -1.4, 0], teamStripeY: 0.62, teamStripeZ: -0.34 },
+  fighter: { targetLength: 10, rotationY: Math.PI, groundAlign: false, offset: [0, -0.6, 0], teamStripeY: 0.55, teamStripeZ: -0.2 }, // 翼展 10 为水平最大边
+  bomber: { targetLength: 13, rotationY: Math.PI, groundAlign: false, offset: [0, -0.8, 0], teamStripeY: 0.55, teamStripeZ: -0.2 },  // 翼展 13
+  drone: { targetLength: 5.8, rotationY: Math.PI, groundAlign: false, offset: [0, -0.3, 0], teamStripeY: 0.6, teamStripeZ: 0 },
+  loitering: { targetLength: 4.5, rotationY: Math.PI, groundAlign: false, offset: [0, -0.2, 0], teamStripeY: 0.6, teamStripeZ: 0 },
+  // —— 支援卡车（车架 6.2 + 保险杠/尾部物资 ≈6.7）——
+  supply_truck: { targetLength: 6.7, rotationY: Math.PI },
+  command: { targetLength: 6.7, rotationY: Math.PI },
+  minelayer: { targetLength: 6.7, rotationY: Math.PI },
+  // —— 工事/建筑 ——
   bunker: { targetLength: 7.0, rotationY: Math.PI, teamStripeY: 0.99, teamStripeZ: 0.3 },
+  radar: { targetLength: 4.6, rotationY: Math.PI, teamStripeY: 0.35, teamStripeZ: 0.3 },
+  hq: { targetLength: 11, rotationY: Math.PI, teamStripeY: 0.5, teamStripeZ: 0.35 },
+  // —— 步兵（按身高归一：程序化士兵高约 2.35，单兵/班组 GLB 都稳）——
+  soldier: { targetLength: 4.4, targetHeight: 2.35, rotationY: Math.PI, teamStripeY: 0.78, teamStripeZ: -0.1 },
+  mortar_team: { targetLength: 4.4, targetHeight: 2.35, rotationY: Math.PI, teamStripeY: 0.78, teamStripeZ: -0.1 },
   // 场景模型按 GLB 世界包围盒换算（归一按水平最大边，非高度）：
   // building_ruin 本体 12×9m/檐高 9.6m，但含散落瓦砾的包围盒为 14.91×13.33m、高 13.05m（含天线）；
   //   targetLength 14 → 缩放 0.94，本体约 11.3×8.5m、檐高约 9.0m、全高约 12.3m（旧值 12 会把本体压到 9.7m 宽）。
@@ -76,6 +114,7 @@ export interface ClonedModel {
   barrel?: THREE.Object3D;
   rotor?: THREE.Object3D;
   tailRotor?: THREE.Object3D;
+  radar?: THREE.Object3D;
   /** 归一化后包围盒（本地单位） */
   size: THREE.Vector3;
 }
@@ -143,7 +182,7 @@ function mergeStatic(root: THREE.Group): void {
   try {
     root.updateMatrixWorld(true);
     const parts: THREE.Object3D[] = [root];
-    for (const n of ['Turret', 'Barrel', 'Rotor', 'TailRotor']) {
+    for (const n of ['Turret', 'Barrel', 'Rotor', 'TailRotor', 'Radar']) {
       const node = findNode(root, n);
       if (node && node !== root) parts.push(node);
     }
@@ -274,10 +313,10 @@ function loadOne(name: ModelName): Promise<boolean> {
 /**
  * 预加载 GLB 模板。父级在开局前调用：await preloadModels()。
  * 带超时兜底：超时未到的模型本局先用程序化版，后台加载完后下一局/新部署单位自动用 GLB。
- * 永不 reject。默认只加载 5 个单位模型；传 names 可含场景模型。
+ * 永不 reject。默认并行加载全部单位模型（去重后 24 个）；传 names 可含场景模型。
  */
-export function preloadModels(timeoutMs = 8000, names?: ModelName[]): Promise<void> {
-  const list = names ?? (Object.values(UNIT_MODEL_MAP) as ModelName[]);
+export function preloadModels(timeoutMs = 25000, names?: ModelName[]): Promise<void> {
+  const list = [...new Set(names ?? (Object.values(UNIT_MODEL_MAP) as ModelName[]))];
   const all = Promise.allSettled(list.map((n) => loadOne(n))).then(() => undefined);
   if (!isFinite(timeoutMs) || timeoutMs <= 0) return all;
   return Promise.race([
@@ -319,6 +358,58 @@ function wrapPivot(node: THREE.Object3D): THREE.Object3D {
   return pivot;
 }
 
+
+// ===== 双方皮肤差异 =====
+// 蓝方：北约深绿/多地形迷彩（色相拉向深绿、明度压低、饱和微升）+ 蓝色标识
+// 红方：俄式橄榄绿偏黄/沙漠褐迷彩（色相拉向黄褐、明度微升、饱和微降）+ 红色标识
+// 只动涂装/迷彩/制服/混凝土类材质；玻璃/履带/轮胎/皮肤/裸金属/近黑件不动，
+// 避免荧光卡通。克隆材质每队一份缓存共享，模板材质本身不改。
+export const TEAM_SKIN = {
+  blue: { hueTarget: 0.35, huePull: 0.46, satMul: 1.12, lightMul: 0.82, mapTint: 0xaec6b4 },
+  red: { hueTarget: 0.115, huePull: 0.5, satMul: 0.94, lightMul: 1.1, mapTint: 0xf4e0b4 },
+} as const;
+const SKIN_SKIP_RE = /glass|optic|lens|window|track|tire|tyre|rubber|skin|face|hair|light|lamp|black|chrome|steel|exhaust/i;
+function isSkinMaterial(m: THREE.Material): boolean {
+  const std = m as THREE.MeshStandardMaterial;
+  if (!std.isMeshStandardMaterial && !(std as any).isMeshPhysicalMaterial) return false;
+  if (!std.color || SKIN_SKIP_RE.test(m.name || '')) return false;
+  const hsl = { h: 0, s: 0, l: 0 };
+  std.color.getHSL(hsl);
+  if (hsl.l < 0.1) return false;                       // 近黑件（轮胎/阴影件）
+  if ((std.metalness ?? 0) > 0.6 && hsl.s < 0.18) return false; // 裸金属灰
+  return true;
+}
+const skinMatCache = new Map<string, THREE.Material>();
+function skinMaterial(src: THREE.Material, team: Team): THREE.Material {
+  const key = `${src.uuid}_${team}`;
+  let m = skinMatCache.get(key);
+  if (m) return m;
+  m = src.clone();
+  const std = m as THREE.MeshStandardMaterial;
+  const skin = TEAM_SKIN[team];
+  const isConcrete = /concrete|cement|stone/i.test(src.name || '');
+  const pull = isConcrete ? skin.huePull * 0.45 : skin.huePull; // 混凝土只轻微冷/暖偏
+  const hsl = { h: 0, s: 0, l: 0 };
+  std.color.getHSL(hsl);
+  if (std.map && hsl.l > 0.82 && hsl.s < 0.2) {
+    // 迷彩贴图 + 近白 color：直接用队伍色调乘子染贴图（最常见情况）
+    std.color.setHex(skin.mapTint);
+  } else if (hsl.s < 0.08 && hsl.l > 0.6) {
+    // 无贴图浅灰/米白涂装（飞机蒙皮/混凝土）：轻染队伍倾向
+    std.color.setHex(skin.mapTint).lerp(new THREE.Color().setHSL(hsl.h, hsl.s, hsl.l), 0.45);
+  } else {
+    // 有色涂装/制服：色相拉向队伍基准 + 饱和/明度偏移
+    let dh = skin.hueTarget - hsl.h;
+    if (dh > 0.5) dh -= 1; else if (dh < -0.5) dh += 1;
+    hsl.h = (hsl.h + dh * pull + 1) % 1;
+    hsl.s = THREE.MathUtils.clamp(hsl.s * skin.satMul, 0, 0.62);
+    hsl.l = THREE.MathUtils.clamp(hsl.l * (isConcrete ? (1 + (skin.lightMul - 1) * 0.4) : skin.lightMul), 0.06, 0.85);
+    std.color.setHSL(hsl.h, hsl.s, hsl.l);
+  }
+  skinMatCache.set(key, m);
+  return m;
+}
+
 // 队伍色材质克隆缓存：同一模板材质每队只克隆一份，克隆体间共享
 const teamMatCache = new Map<string, THREE.Material>();
 function teamMaterial(src: THREE.Material, team: Team): THREE.Material {
@@ -346,16 +437,16 @@ export function cloneModel(name: ModelName, team?: Team): ClonedModel | null {
     const t = MODEL_TRANSFORMS[name];
     const inner = e.template.clone(true) as THREE.Group;
 
-    // 队伍色：克隆体共享模板材质，只替换队伍色材质为每队克隆份
+    // 皮肤差异 + 队伍色：标识材质染队色，涂装/迷彩/制服按队色调变换，
+    // 其余材质与模板共享；变换后的克隆材质每队一份缓存共享
     if (team) {
+      const swap = (m: THREE.Material) =>
+        isTeamMaterial(m) ? teamMaterial(m, team)
+        : isSkinMaterial(m) ? skinMaterial(m, team) : m;
       inner.traverse((node) => {
         const mesh = node as THREE.Mesh;
-        if (!mesh.isMesh) return;
-        if (Array.isArray(mesh.material)) {
-          mesh.material = mesh.material.map((m) => (isTeamMaterial(m) ? teamMaterial(m, team) : m));
-        } else if (mesh.material && isTeamMaterial(mesh.material)) {
-          mesh.material = teamMaterial(mesh.material, team);
-        }
+        if (!mesh.isMesh || !mesh.material) return;
+        mesh.material = Array.isArray(mesh.material) ? mesh.material.map(swap) : swap(mesh.material);
       });
     }
 
@@ -377,6 +468,8 @@ export function cloneModel(name: ModelName, team?: Team): ClonedModel | null {
     const barrel = barrelNode ? wrapPivot(barrelNode) : undefined;
     const rotor = rotorNode && rotorNode !== tailRotorNode ? wrapPivot(rotorNode) : undefined;
     const tailRotor = tailRotorNode ? wrapPivot(tailRotorNode) : undefined;
+    const radarNode = findNode(inner, 'Radar');
+    const radar = radarNode ? wrapPivot(radarNode) : undefined;
     if (barrel && t.gunBaseRotX) barrel.rotation.x = t.gunBaseRotX;
 
     // 尺寸归一：按水平最大边缩放到 targetLength（旋转不改变最大边，先量后转）
@@ -384,7 +477,9 @@ export function cloneModel(name: ModelName, team?: Team): ClonedModel | null {
     const raw = box.getSize(new THREE.Vector3());
     const horiz = Math.max(raw.x, raw.z);
     if (!isFinite(horiz) || horiz < 1e-4) return null;
-    const s = (t.targetLength / horiz) * (t.scale ?? 1);
+    const s = (t.targetHeight && raw.y > 1e-4
+      ? t.targetHeight / raw.y
+      : t.targetLength / horiz) * (t.scale ?? 1);
     if (!isFinite(s) || s <= 0) return null;
 
     const group = new THREE.Group();
@@ -408,7 +503,7 @@ export function cloneModel(name: ModelName, team?: Team): ClonedModel | null {
         new THREE.BoxGeometry(size.x * 0.55, 0.07, Math.max(0.28, size.z * 0.07)),
         new THREE.MeshStandardMaterial({
           color: TEAM_COLOR[team], emissive: TEAM_COLOR[team],
-          emissiveIntensity: 0.55, roughness: 0.5, metalness: 0.1, envMapIntensity: 0.9,
+          emissiveIntensity: 0.42, roughness: 0.5, metalness: 0.1, envMapIntensity: 0.9,
         }),
       );
       stripe.name = 'team_stripe_auto';
@@ -422,7 +517,7 @@ export function cloneModel(name: ModelName, team?: Team): ClonedModel | null {
       group.add(stripe);
     }
 
-    return { group, turret, barrel, rotor, tailRotor, size };
+    return { group, turret, barrel, rotor, tailRotor, radar, size };
   } catch (err) {
     console.warn(`[ModelLoader] ${name} 克隆失败，回退程序化模型`, err);
     return null;

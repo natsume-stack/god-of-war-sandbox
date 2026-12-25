@@ -1,0 +1,1035 @@
+"""Air + support + infantry GLB assets. Same conventions as build_models.py:
+Blender Z-up, forward +Y (exports glTF Y-up, forward -Z), origin ground center,
+Turret/Barrel/Rotor node names, team_stripe material for team tint."""
+import bpy, math, os, random, sys
+from mathutils import Vector
+random.seed(7)
+OUT = os.path.expanduser("~/workspace/war-game/public/models")
+os.makedirs(OUT, exist_ok=True)
+
+def clear():
+    bpy.ops.object.select_all(action='SELECT'); bpy.ops.object.delete()
+
+# ---------- materials (same palette as build_models.py + extras) ----------
+def camo_image(name, colors, scale=26):
+    if name in bpy.data.images: return bpy.data.images[name]
+    S=512; img=bpy.data.images.new(name,S,S)
+    px=[0.0]*(S*S*4)
+    blobs=[(random.random()*S,random.random()*S,random.uniform(30,90),random.choice(colors)) for _ in range(scale*6)]
+    base=colors[0]
+    for y in range(S):
+        for x in range(S):
+            c=base
+            for bx,by,r,col in blobs:
+                dx=min(abs(x-bx),S-abs(x-bx)); dy=min(abs(y-by),S-abs(y-by))
+                if dx*dx+dy*dy<r*r*(0.7+0.3*math.sin(x*0.11+y*0.07)): c=col
+            n=0.92+0.08*random.random(); i=(y*S+x)*4
+            px[i],px[i+1],px[i+2],px[i+3]=c[0]*n,c[1]*n,c[2]*n,1
+    img.pixels=px; img.pack(); return img
+
+def mat(name,color,rough=0.6,metal=0.2,camo=None):
+    m=bpy.data.materials.get(name)
+    if m: return m
+    m=bpy.data.materials.new(name); m.use_nodes=True
+    bs=m.node_tree.nodes["Principled BSDF"]
+    bs.inputs["Base Color"].default_value=(*color,1)
+    bs.inputs["Roughness"].default_value=rough
+    bs.inputs["Metallic"].default_value=metal
+    if camo:
+        tex=m.node_tree.nodes.new("ShaderNodeTexImage"); tex.image=camo
+        tc=m.node_tree.nodes.new("ShaderNodeTexCoord")
+        mp=m.node_tree.nodes.new("ShaderNodeMapping"); mp.inputs["Scale"].default_value=(2.2,2.2,2.2)
+        m.node_tree.links.new(tc.outputs["Generated"],mp.inputs["Vector"])
+        m.node_tree.links.new(mp.outputs["Vector"],tex.inputs["Vector"])
+        m.node_tree.links.new(tex.outputs["Color"],bs.inputs["Base Color"])
+    return m
+
+CAMO=camo_image("camo_green",[(0.16,0.20,0.11),(0.10,0.13,0.07),(0.25,0.27,0.16),(0.13,0.11,0.08)])
+CAMO2=camo_image("camo_desert",[(0.45,0.38,0.24),(0.36,0.30,0.18),(0.52,0.46,0.32),(0.28,0.24,0.16)])
+CAMO3=camo_image("camo_grey",[(0.34,0.37,0.40),(0.26,0.29,0.33),(0.42,0.45,0.47),(0.20,0.23,0.27)])
+M={}
+def mats():
+    M['armor']=mat("armor_camo",(0.16,0.2,0.11),0.52,0.35,CAMO)
+    M['armor2']=mat("armor_desert",(0.45,0.38,0.24),0.55,0.3,CAMO2)
+    M['airframe']=mat("airframe_grey",(0.34,0.37,0.40),0.42,0.55,CAMO3)
+    M['airframe_d']=mat("airframe_dark",(0.20,0.22,0.25),0.48,0.55)
+    M['dark']=mat("dark_metal",(0.07,0.07,0.07),0.45,0.8)
+    M['steel']=mat("steel",(0.32,0.34,0.36),0.38,0.9)
+    M['track']=mat("track",(0.10,0.09,0.08),0.62,0.7)
+    M['rubber']=mat("rubber",(0.03,0.03,0.03),0.92,0.0)
+    M['glass']=mat("glass",(0.05,0.16,0.22),0.08,0.4)
+    M['concrete']=mat("concrete",(0.42,0.41,0.38),0.9,0.0)
+    M['concrete_d']=mat("concrete_dark",(0.26,0.25,0.23),0.95,0.0)
+    M['brick']=mat("brick",(0.38,0.18,0.12),0.9,0.0)
+    M['wood']=mat("wood",(0.30,0.20,0.11),0.85,0.0)
+    M['sand']=mat("sandbag",(0.40,0.34,0.22),0.95,0.0)
+    M['rust']=mat("rust",(0.30,0.16,0.08),0.8,0.4)
+    M['red']=mat("red_light",(0.6,0.02,0.02),0.3,0.1)
+    M['white']=mat("paint_white",(0.75,0.75,0.72),0.6,0.1)
+    M['team']=mat("team_stripe",(0.55,0.55,0.55),0.45,0.2)
+    M['canvas']=mat("canvas",(0.24,0.27,0.17),0.95,0.0,CAMO)
+    M['uniform']=mat("uniform_camo",(0.18,0.21,0.12),0.92,0.0,CAMO)
+    M['skin']=mat("skin",(0.62,0.44,0.32),0.75,0.0)
+    M['boot']=mat("boot_leather",(0.12,0.09,0.06),0.85,0.0)
+    M['webbing']=mat("webbing",(0.20,0.22,0.14),0.95,0.0)
+
+# ---------- primitives ----------
+def finish(o,m,parent=None,bevel=0.0,subdiv=0):
+    if m: o.data.materials.append(m)
+    if bevel>0:
+        mod=o.modifiers.new("bev",'BEVEL'); mod.width=bevel; mod.segments=1
+    if subdiv:
+        mod=o.modifiers.new("sub",'SUBSURF'); mod.levels=subdiv; mod.render_levels=subdiv
+    if parent: o.parent=parent
+    return o
+
+def box(name,loc,dims,m,rot=(0,0,0),bevel=0.02,parent=None):
+    bpy.ops.mesh.primitive_cube_add(location=loc,rotation=rot)
+    o=bpy.context.object; o.name=name; o.dimensions=dims
+    bpy.ops.object.transform_apply(location=False,rotation=False,scale=True)
+    return finish(o,m,parent,bevel)
+
+def cyl(name,loc,r,depth,m,rot=(0,0,0),verts=24,parent=None,bevel=0.0):
+    bpy.ops.mesh.primitive_cylinder_add(vertices=verts,radius=r,depth=depth,location=loc,rotation=rot)
+    o=bpy.context.object; o.name=name
+    bpy.ops.object.shade_smooth()
+    return finish(o,m,parent,bevel)
+
+def cone(name,loc,r1,r2,depth,m,rot=(0,0,0),verts=20,parent=None):
+    bpy.ops.mesh.primitive_cone_add(vertices=verts,radius1=r1,radius2=r2,depth=depth,location=loc,rotation=rot)
+    o=bpy.context.object; o.name=name; bpy.ops.object.shade_smooth()
+    return finish(o,m,parent)
+
+def sphere(name,loc,scale,m,parent=None,seg=20,subdiv=1,jitter=0.0):
+    bpy.ops.mesh.primitive_uv_sphere_add(segments=seg,ring_count=max(8,seg//2),location=loc)
+    o=bpy.context.object; o.name=name; o.scale=scale
+    bpy.ops.object.transform_apply(location=False,rotation=False,scale=True)
+    if jitter:
+        for v in o.data.vertices:
+            v.co+=Vector((random.uniform(-jitter,jitter) for _ in range(3)))
+    bpy.ops.object.shade_smooth()
+    return finish(o,m,parent,0,min(subdiv,1))
+
+def wedge(name,loc,w,l,h_front,h_back,m,parent=None,rot_z=0):
+    x,y=w/2,l/2
+    verts=[(-x,-y,0),(x,-y,0),(x,y,0),(-x,y,0),(-x,-y,h_back),(x,-y,h_back),(x,y,h_front),(-x,y,h_front)]
+    faces=[(0,1,2,3),(4,7,6,5),(0,4,5,1),(1,5,6,2),(2,6,7,3),(3,7,4,0)]
+    me=bpy.data.meshes.new(name); me.from_pydata(verts,[],faces); me.update()
+    o=bpy.data.objects.new(name,me); bpy.context.collection.objects.link(o)
+    o.location=loc; o.rotation_euler=(0,0,rot_z)
+    return finish(o,m,parent,0.015)
+
+def empty(name,loc,parent=None):
+    o=bpy.data.objects.new(name,None); bpy.context.collection.objects.link(o)
+    o.location=loc
+    if parent: o.parent=parent
+    return o
+
+def antenna(x,y,z,h,parent):
+    cyl("antenna",(x,y,z+h/2),0.012,h,M['dark'],verts=6,parent=parent)
+    cyl("antenna_base",(x,y,z+0.09),0.05,0.18,M['dark'],verts=10,parent=parent)
+
+def lathe(name,profile,m,parent=None,seg=28,zscale=1.0):
+    """profile: [(y, radius, z_center)] rings along +Y, elliptical z."""
+    verts=[]; faces=[]
+    for (y,r,zc) in profile:
+        for i in range(seg):
+            a=i/seg*2*math.pi
+            verts.append((math.cos(a)*r, y, zc+math.sin(a)*r*zscale))
+    for j in range(len(profile)-1):
+        for i in range(seg):
+            a=j*seg+i; b=j*seg+(i+1)%seg; c=(j+1)*seg+(i+1)%seg; d=(j+1)*seg+i
+            faces.append((a,b,c,d))
+    me=bpy.data.meshes.new(name); me.from_pydata(verts,[],faces); me.update()
+    o=bpy.data.objects.new(name,me); bpy.context.collection.objects.link(o)
+    bpy.context.view_layer.objects.active=o; o.select_set(True)
+    bpy.ops.object.shade_smooth(); o.select_set(False)
+    return finish(o,m,parent,0,1)
+
+def wing(name,loc,span_half,root_chord,tip_chord,thick,sweep,m,parent=None,side=1,dihedral=0.0):
+    """Tapered swept wing extending +X*side, leading edge sweeps back (-Y)."""
+    x0,x1=0.0,span_half*side
+    yl0,yt0=root_chord/2,-root_chord/2
+    yl1=root_chord/2-sweep; yt1=yl1-tip_chord
+    z1=math.tan(dihedral)*span_half
+    t=thick/2
+    verts=[(x0,yl0,t),(x0,yt0,t),(x1,yt1,z1+t*0.6),(x1,yl1,z1+t*0.6),
+           (x0,yl0,-t),(x0,yt0,-t),(x1,yt1,z1-t*0.6),(x1,yl1,z1-t*0.6)]
+    faces=[(0,1,2,3),(7,6,5,4),(0,3,7,4),(1,5,6,2),(3,2,6,7),(0,4,5,1)]
+    if side<0: faces=[tuple(reversed(f)) for f in faces]
+    me=bpy.data.meshes.new(name); me.from_pydata(verts,[],faces); me.update()
+    o=bpy.data.objects.new(name,me); bpy.context.collection.objects.link(o)
+    o.location=loc
+    return finish(o,m,parent,0.015)
+
+def fin(name,loc,chord,height,thick,sweep,m,parent=None,cant=0.0):
+    """Vertical fin: chord along Y, height +Z, sweep back at top."""
+    yl,yt=chord/2,-chord/2; t=thick/2; dx=math.tan(cant)*height
+    verts=[(-t,yl,0),(-t,yt,0),(-t+dx,yt+sweep*0.3,height),(-t+dx,yl-sweep,height),
+           (t,yl,0),(t,yt,0),(t+dx,yt+sweep*0.3,height),(t+dx,yl-sweep,height)]
+    faces=[(0,1,2,3),(7,6,5,4),(0,3,7,4),(1,5,6,2),(3,2,6,7),(0,4,5,1)]
+    me=bpy.data.meshes.new(name); me.from_pydata(verts,[],faces); me.update()
+    o=bpy.data.objects.new(name,me); bpy.context.collection.objects.link(o)
+    o.location=loc
+    return finish(o,m,parent,0.015)
+
+def missile(x,y,z,length,r,parent,m_body=None):
+    m_body=m_body or M['white']
+    cyl("missile",(x,y,z),r,length,m_body,rot=(math.pi/2,0,0),verts=18,parent=parent)
+    cone("missile_nose",(x,y+length/2+0.22,z),r,0.01,0.45,M['dark'],rot=(math.pi/2,0,0),verts=18,parent=parent)
+    cyl("missile_band",(x,y+length*0.28,z),r*1.04,0.12,M['team'],rot=(math.pi/2,0,0),verts=18,parent=parent)
+    for f in range(4):
+        a=f*math.pi/2+math.pi/4
+        box("missile_fin",(x+math.cos(a)*(r+0.09),y-length/2+0.22,z+math.sin(a)*(r+0.09)),
+            (0.03,0.42,0.30),M['dark'],rot=(a,0,0),bevel=0.01,parent=parent)
+        box("missile_canard",(x+math.cos(a)*(r+0.06),y+length*0.30,z+math.sin(a)*(r+0.06)),
+            (0.025,0.26,0.20),M['dark'],rot=(a,0,0),bevel=0.01,parent=parent)
+
+def wheel(x,y,z,r,w,parent,hub_m=None):
+    cyl("tire",(x,y,z),r,w,M['rubber'],rot=(0,math.pi/2,0),verts=28,parent=parent)
+    cyl("rim",(x,y,z),r*0.58,w*1.06,hub_m or M['armor'],rot=(0,math.pi/2,0),verts=20,parent=parent)
+    cyl("hub",(x,y,z),r*0.22,w*1.18,M['dark'],rot=(0,math.pi/2,0),verts=14,parent=parent)
+    for k in range(8):
+        a=k*math.pi/4
+        cyl("lug",(x+(w*0.56 if x>=0 else -w*0.56),y+math.cos(a)*r*0.4,z+math.sin(a)*r*0.4),
+            r*0.07,0.05,M['steel'],rot=(0,math.pi/2,0),verts=8,parent=parent)
+    for k in range(16):  # tread blocks
+        a=k*math.pi/8
+        box("tread",(x,y+math.cos(a)*r*0.99,z+math.sin(a)*r*0.99),(w*0.92,r*0.22,r*0.16),
+            M['rubber'],rot=(-a,0,0),bevel=0.01,parent=parent)
+
+def truck_cab(root,y,z_floor=0.85,w=2.3,armored=False):
+    m=M['armor'] if armored else M['armor']
+    box("chassis",(0,y-1.2,z_floor-0.28),(1.7,7.6,0.32),M['dark'],bevel=0.03,parent=root)
+    wedge("cab",(0,y,z_floor),w,1.9,1.55,1.75,m,root)
+    box("cab_roof",(0,y-0.15,z_floor+1.78),(w-0.1,1.7,0.12),m,bevel=0.04,parent=root)
+    box("windshield",(0,y+0.88,z_floor+1.28),(w-0.45,0.07,0.72),M['glass'],rot=(math.radians(-14),0,0),parent=root)
+    box("windshield_bar",(0,y+0.93,z_floor+1.28),(0.07,0.07,0.74),M['dark'],rot=(math.radians(-14),0,0),parent=root)
+    for s in (-1,1):
+        box("side_window",(s*(w/2+0.01),y+0.35,z_floor+1.3),(0.05,0.85,0.6),M['glass'],parent=root)
+        box("door",(s*(w/2+0.015),y+0.1,z_floor+0.72),(0.04,1.05,1.15),m,bevel=0.02,parent=root)
+        box("door_handle",(s*(w/2+0.06),y-0.25,z_floor+0.95),(0.05,0.22,0.05),M['dark'],parent=root)
+        cyl("mirror_arm",(s*(w/2+0.22),y+0.85,z_floor+1.45),0.025,0.45,M['dark'],rot=(0,math.pi/2,0),verts=8,parent=root)
+        box("mirror",(s*(w/2+0.45),y+0.85,z_floor+1.38),(0.05,0.24,0.42),M['dark'],bevel=0.02,parent=root)
+        box("step",(s*(w/2+0.12),y+0.15,z_floor-0.32),(0.42,0.8,0.08),M['steel'],parent=root)
+        cyl("headlight",(s*(w/2-0.32),y+1.02,z_floor+0.42),0.13,0.1,M['glass'],rot=(math.pi/2,0,0),verts=14,parent=root)
+        box("indicator",(s*(w/2-0.32),y+1.03,z_floor+0.68),(0.2,0.06,0.12),M['red'],parent=root)
+        box("mudflap",(s*(w/2-0.25),y-1.15,0.42),(0.55,0.06,0.7),M['rubber'],parent=root)
+    box("grille",(0,y+1.0,z_floor+0.45),(1.35,0.08,0.62),M['dark'],bevel=0.02,parent=root)
+    for i in range(6):
+        box("grille_slat",(-0.55+i*0.22,y+1.05,z_floor+0.45),(0.1,0.04,0.55),M['steel'],parent=root)
+    box("bumper",(0,y+1.12,z_floor-0.05),(w+0.15,0.22,0.34),M['dark'],bevel=0.04,parent=root)
+    box("team_stripe_cab",(0,y+0.55,z_floor+1.86),(w-0.3,0.5,0.05),M['team'],parent=root)
+    cyl("exhaust_stack",(w/2-0.18,y-1.05,z_floor+1.15),0.07,2.1,M['dark'],verts=12,parent=root)
+    cyl("fuel_tank",(-(w/2-0.1),y-1.5,0.62),0.34,1.5,M['steel'],rot=(math.pi/2,0,0),verts=18,parent=root)
+    box("battery_box",(w/2-0.15,y-1.6,0.6),(0.55,0.9,0.55),M['dark'],bevel=0.03,parent=root)
+
+def sandbags(root,x0,x1,y,z0,rows=3):
+    n=max(2,int((x1-x0)/0.46))
+    for row in range(rows):
+        for i in range(n):
+            x=x0+i*(x1-x0)/max(1,n-1)+(0.18 if row%2 else 0)
+            sphere("sandbag",(x,y,z0+row*0.30),(0.30,0.20,0.17),M['sand'],root,seg=12,subdiv=0,jitter=0.02)
+
+# ---------- aircraft ----------
+def fighter():
+    clear(); root=empty("fighter",(0,0,0))
+    body=empty("Body",(0,0,1.55),root)
+    lathe("fuselage",[(-7.2,0.62,0.05),(-6.4,0.85,0.05),(-4.5,1.0,0.08),(-1.5,1.05,0.1),
+                      (1.5,0.95,0.12),(3.8,0.78,0.18),(5.6,0.52,0.22),(6.9,0.26,0.2),(7.7,0.03,0.16)],
+          M['airframe'],body,seg=32,zscale=0.88)
+    sphere("canopy",(0,4.15,0.78),(0.52,1.55,0.5),M['glass'],body,seg=26,subdiv=2)
+    box("canopy_frame",(0,4.15,1.22),(0.08,2.6,0.08),M['airframe_d'],rot=(math.radians(4),0,0),parent=body)
+    box("spine",(0,0.6,0.92),(0.55,5.6,0.3),M['airframe'],bevel=0.1,parent=body)
+    cyl("pitot",(0,8.15,0.16),0.022,0.95,M['steel'],rot=(math.pi/2,0,0),verts=8,parent=body)
+    box("radome_band",(0,6.55,0.2),(0.62,0.16,0.55),M['team'],bevel=0.05,parent=body)
+    for s in (-1,1):
+        # intake
+        box("intake",(1.02*s,1.15,-0.28),(0.62,2.7,0.95),M['airframe'],bevel=0.12,parent=body)
+        box("intake_mouth",(1.02*s,2.52,-0.28),(0.5,0.07,0.78),M['rubber'],parent=body)
+        # main wing + control surfaces
+        wing("wing",(0.55*s,-0.7,-0.18),4.5,4.6,1.7,0.17,2.5,M['airframe'],body,side=s,dihedral=math.radians(2))
+        wing("aileron",(3.1*s,-2.55,-0.05),1.85,0.85,0.6,0.09,0.55,M['airframe_d'],body,side=s,dihedral=math.radians(2))
+        wing("flap",(0.7*s,-2.85,-0.16),2.3,0.95,0.8,0.1,0.5,M['airframe_d'],body,side=s)
+        box("wingtip_rail",(5.08*s,-1.85,-0.02),(0.14,1.9,0.14),M['dark'],bevel=0.03,parent=body)
+        missile(5.08*s,-1.75,-0.32,2.9,0.11,body)
+        box("pylon_in",(2.2*s,-1.15,-0.62),(0.16,1.7,0.5),M['airframe_d'],parent=body)
+        missile(2.2*s,-1.05,-1.0,3.6,0.14,body)
+        box("pylon_out",(3.7*s,-1.7,-0.5),(0.15,1.4,0.42),M['airframe_d'],parent=body)
+        missile(3.7*s,-1.6,-0.85,3.1,0.12,body)
+        # twin canted tails + stabilators
+        fin("vtail",(0.95*s,-5.9,0.55),2.7,2.35,0.16,1.35,M['airframe'],body,cant=s*math.radians(18))
+        box("vtail_tip",(1.68*s,-6.65,2.92),(0.2,1.15,0.16),M['team'],rot=(0,s*math.radians(18),0),bevel=0.03,parent=body)
+        wing("stabilator",(0.6*s,-6.15,-0.02),2.35,2.1,1.05,0.13,1.15,M['airframe'],body,side=s,dihedral=math.radians(-3))
+        # nozzle
+        cyl("nozzle",(0.48*s,-7.45,0.05),0.42,0.85,M['dark'],rot=(math.pi/2,0,0),verts=22,parent=body)
+        cyl("nozzle_inner",(0.48*s,-7.9,0.05),0.33,0.12,M['rubber'],rot=(math.pi/2,0,0),verts=22,parent=body)
+        for k in range(12):
+            a=k*math.pi/6
+            box("nozzle_petal",(0.48*s+math.cos(a)*0.4,-7.75,0.05+math.sin(a)*0.4),(0.16,0.5,0.05),
+                M['steel'],rot=(a,0,0),bevel=0.01,parent=body)
+        # gear
+        cyl("gear_strut",(1.15*s,-0.7,-1.05),0.07,0.95,M['steel'],verts=10,parent=body)
+        wheel(1.15*s,-0.7,-1.55+0.42,0.42,0.26,body,M['airframe_d'])
+        box("gear_door",(0.95*s,-0.7,-0.95),(0.05,1.0,0.75),M['airframe_d'],parent=body)
+        box("nav_light",(5.12*s,-0.6,0.05),(0.1,0.3,0.1),M['red'] if s<0 else M['team'],parent=body)
+        # panel detail + formation lights
+        for i in range(5):
+            box("panel_line",(0.98*s,2.6-i*1.5,0.35),(0.04,0.05,0.9),M['airframe_d'],parent=body)
+        box("formation_light",(1.06*s,0.2,0.42),(0.05,1.15,0.16),M['team'],parent=body)
+    cyl("nose_gear",(0,4.6,-1.05),0.06,0.95,M['steel'],verts=10,parent=body)
+    wheel(0,4.6,-1.55+0.32,0.32,0.2,body,M['airframe_d'])
+    box("gun_port",(-0.72,3.3,0.55),(0.3,0.7,0.22),M['dark'],bevel=0.04,parent=body)
+    box("irst",(0,5.55,0.72),(0.34,0.5,0.3),M['dark'],bevel=0.08,parent=body)
+    sphere("irst_lens",(0,5.82,0.72),(0.13,0.1,0.13),M['glass'],body,seg=14,subdiv=1)
+    cyl("drop_tank",(0,-0.9,-1.18),0.42,4.4,M['airframe'],rot=(math.pi/2,0,0),verts=22,parent=body)
+    cone("tank_nose",(0,1.55,-1.18),0.42,0.05,0.7,M['airframe'],rot=(math.pi/2,0,0),verts=22,parent=body)
+    box("tail_hook",(0,-6.6,-0.55),(0.1,1.5,0.12),M['steel'],rot=(math.radians(16),0,0),parent=body)
+    antenna(0,-1.8,1.15,0.55,body)
+    return root
+
+def bomber():
+    clear(); root=empty("bomber",(0,0,0))
+    body=empty("Body",(0,0,2.6),root)
+    lathe("fuselage",[(-11.5,0.85,0.55),(-10,1.35,0.35),(-6,1.75,0.1),(-1,1.9,0),
+                      (4,1.85,0),(8,1.6,0.05),(10.5,1.15,0.15),(12,0.55,0.1),(12.7,0.08,0.05)],
+          M['airframe'],body,seg=36,zscale=0.94)
+    sphere("cockpit",(0,10.1,0.95),(0.95,1.5,0.62),M['glass'],body,seg=26,subdiv=2)
+    for i in range(5):
+        box("cockpit_pane",(-0.72+i*0.36,11.15,0.95),(0.3,0.06,0.55),M['glass'],rot=(math.radians(-18),0,0),parent=body)
+    box("radome",(0,11.7,-0.55),(1.15,1.7,0.75),M['airframe_d'],bevel=0.22,parent=body)
+    box("nose_stripe",(0,10.9,0.35),(2.35,0.35,0.5),M['team'],bevel=0.08,parent=body)
+    # bomb bay doors + visible bombs in open bay
+    for s in (-1,1):
+        box("bay_door",(1.05*s,-0.6,-1.85),(1.15,6.4,0.1),M['airframe_d'],rot=(0,s*math.radians(24),0),bevel=0.03,parent=body)
+    box("bay_cavity",(0,-0.6,-1.72),(1.9,6.2,0.3),M['rubber'],parent=body)
+    for i in range(4):
+        for s in (-1,1):
+            y=1.9-i*1.65
+            cyl("bomb",(0.48*s,y,-1.95),0.27,1.35,M['armor'],rot=(math.pi/2,0,0),verts=18,parent=body)
+            cone("bomb_nose",(0.48*s,y+0.85,-1.95),0.27,0.03,0.4,M['dark'],rot=(math.pi/2,0,0),verts=18,parent=body)
+            for f in range(4):
+                a=f*math.pi/2
+                box("bomb_fin",(0.48*s+math.cos(a)*0.3,y-0.62,-1.95+math.sin(a)*0.3),(0.04,0.34,0.34),
+                    M['dark'],rot=(a,0,0),parent=body)
+    for s in (-1,1):
+        wing("wing",(0.9*s,1.6,0.55),13.2,6.2,2.0,0.34,6.4,M['airframe'],body,side=s,dihedral=math.radians(4))
+        wing("aileron",(9.6*s,-3.35,1.55),4.2,1.15,0.85,0.16,1.5,M['airframe_d'],body,side=s,dihedral=math.radians(4))
+        wing("flap",(1.4*s,-1.75,0.62),7.6,1.35,1.1,0.18,2.6,M['airframe_d'],body,side=s,dihedral=math.radians(4))
+        box("wingtip",(14.15*s,-4.15,1.85),(0.3,2.0,0.5),M['team'],bevel=0.06,parent=body)
+        # two engines per wing in pods
+        for ex,ey,ez in ((4.6,2.35,0.05),(8.6,0.45,0.55)):
+            cyl("engine_pod",(ex*s,ey,ez),0.78,3.9,M['airframe'],rot=(math.pi/2,0,0),verts=26,parent=body)
+            cyl("fan_face",(ex*s,ey+1.98,ez),0.66,0.1,M['rubber'],rot=(math.pi/2,0,0),verts=26,parent=body)
+            for k in range(14):
+                a=k*math.pi/7
+                box("fan_blade",(ex*s+math.cos(a)*0.36,ey+2.04,ez+math.sin(a)*0.36),(0.16,0.04,0.55),
+                    M['steel'],rot=(a+0.5,0,0),bevel=0.01,parent=body)
+            cone("spinner",(ex*s,ey+2.2,ez),0.2,0.02,0.45,M['steel'],rot=(math.pi/2,0,0),verts=16,parent=body)
+            cyl("exhaust",(ex*s,ey-2.05,ez),0.55,0.5,M['dark'],rot=(math.pi/2,0,0),verts=22,parent=body)
+            box("pylon",(ex*s,ey+0.3,ez+0.95),(0.22,2.2,0.75),M['airframe_d'],parent=body)
+        # cruise missiles under wing
+        box("missile_rack",(6.6*s,1.1,-0.75),(0.3,3.4,0.35),M['dark'],parent=body)
+        missile(6.6*s,1.15,-1.25,4.6,0.26,body,M['airframe'])
+        # gear bogies
+        cyl("gear_strut",(2.1*s,0.6,-1.95),0.11,1.25,M['steel'],verts=12,parent=body)
+        box("bogie",(2.1*s,0.6,-2.6),(0.3,1.9,0.22),M['dark'],parent=body)
+        for dy in (-0.65,0.65):
+            wheel(2.1*s,0.6+dy,-2.6+0.52-0.52,0.52,0.34,body,M['airframe_d'])
+        box("gear_door",(1.75*s,0.6,-1.8),(0.06,2.0,1.1),M['airframe_d'],parent=body)
+        for i in range(7):  # fuselage windows / panel detail
+            box("window",(1.86*s,6.5-i*1.7,0.55),(0.05,0.42,0.34),M['glass'],parent=body)
+        box("formation_light",(1.92*s,-2.5,0.2),(0.05,1.6,0.2),M['team'],parent=body)
+    fin("vtail",(0,-10.2,1.15),4.4,4.3,0.28,2.2,M['airframe'],body)
+    box("vtail_tip",(0,-11.5,5.5),(0.34,2.0,0.3),M['team'],bevel=0.05,parent=body)
+    for s in (-1,1):
+        wing("stabilizer",(0.5*s,-10.5,0.95),4.6,3.0,1.4,0.2,1.9,M['airframe'],body,side=s,dihedral=math.radians(3))
+        box("tail_gun_mount",(0.35*s,-11.75,0.55),(0.3,0.5,0.4),M['dark'],parent=body)
+        cyl("tail_gun",(0.35*s,-12.5,0.55),0.045,1.15,M['steel'],rot=(math.pi/2,0,0),verts=10,parent=body)
+    cyl("nose_gear",(0,8.6,-1.95),0.09,1.3,M['steel'],verts=12,parent=body)
+    wheel(-0.28,8.6,-2.6+0.45-0.45,0.45,0.3,body,M['airframe_d'])
+    wheel(0.28,8.6,-2.6,0.45,0.3,body,M['airframe_d'])
+    antenna(0,-4.5,1.95,0.8,body); antenna(0,5.5,1.95,0.65,body)
+    sphere("dorsal_dome",(0,-6.8,1.85),(0.55,0.85,0.42),M['white'],body,seg=20,subdiv=2)
+    return root
+
+def drone():
+    clear(); root=empty("drone",(0,0,0))
+    body=empty("Body",(0,0,1.05),root)
+    lathe("fuselage",[(-3.9,0.34,0.12),(-3.2,0.48,0.08),(-1.2,0.58,0.02),(1.2,0.6,0),
+                      (2.8,0.55,0.05),(3.9,0.62,0.22),(4.55,0.4,0.28),(4.9,0.05,0.24)],
+          M['airframe'],body,seg=28,zscale=0.92)
+    sphere("satcom_dome",(0,3.95,0.55),(0.58,0.95,0.5),M['white'],body,seg=24,subdiv=2)
+    box("nose_stripe",(0,3.15,0.1),(1.14,0.3,0.6),M['team'],bevel=0.1,parent=body)
+    # EO/IR ball under chin
+    cyl("eo_mount",(0,3.35,-0.55),0.2,0.4,M['dark'],verts=14,parent=body)
+    sphere("eo_ball",(0,3.45,-0.88),(0.34,0.34,0.34),M['white'],body,seg=22,subdiv=2)
+    sphere("eo_lens",(0,3.72,-0.95),(0.16,0.12,0.16),M['glass'],body,seg=16,subdiv=1)
+    sphere("eo_lens2",(0.18,3.62,-1.05),(0.09,0.08,0.09),M['glass'],body,seg=12,subdiv=1)
+    box("chin_radar",(0,2.2,-0.62),(0.55,1.15,0.3),M['airframe_d'],bevel=0.1,parent=body)
+    for s in (-1,1):
+        wing("wing",(0.35*s,0.55,0.42),6.6,1.55,0.95,0.13,0.35,M['airframe'],body,side=s,dihedral=math.radians(3))
+        wing("aileron",(4.9*s,-0.18,0.78),1.95,0.5,0.42,0.07,0.12,M['airframe_d'],body,side=s,dihedral=math.radians(3))
+        box("wingtip",(6.98*s,0.32,0.82),(0.16,0.95,0.34),M['team'],bevel=0.04,parent=body)
+        box("pylon",(2.3*s,0.5,-0.05),(0.14,1.1,0.45),M['airframe_d'],parent=body)
+        missile(2.3*s,0.55,-0.48,2.6,0.13,body)
+        box("pylon2",(3.9*s,0.42,0.12),(0.13,0.95,0.4),M['airframe_d'],parent=body)
+        missile(3.9*s,0.45,-0.28,2.3,0.12,body)
+        # inverted-V tail
+        fin("vtail",(0.28*s,-3.55,0.25),1.5,1.55,0.11,0.55,M['airframe'],body,cant=s*math.radians(-38))
+        cyl("gear_strut",(0.85*s,0.1,-0.72),0.05,0.7,M['steel'],rot=(0,s*math.radians(14),0),verts=10,parent=body)
+        wheel(0.98*s,0.1,-1.05+0.3,0.3,0.18,body,M['airframe_d'])
+        box("intake_scoop",(0.55*s,-2.4,0.42),(0.3,0.7,0.3),M['airframe_d'],bevel=0.06,parent=body)
+        for i in range(4):
+            box("panel_line",(0.6*s,2.2-i*1.35,0.15),(0.04,0.05,0.6),M['airframe_d'],parent=body)
+    fin("ventral_fin",(0,-3.55,-0.15),1.4,1.25,0.11,0.5,M['airframe'],body,cant=math.radians(180))
+    # pusher propeller
+    rot=empty("Rotor",(0,-4.15,0.18),body)
+    cone("spinner",(0,-0.18,0),0.17,0.03,0.42,M['dark'],rot=(-math.pi/2,0,0),verts=16,parent=rot)
+    cyl("prop_hub",(0,0,0),0.15,0.22,M['dark'],rot=(math.pi/2,0,0),verts=14,parent=rot)
+    for k in range(3):
+        a=k*math.pi*2/3
+        box("prop_blade",(math.cos(a)*0.85,0,math.sin(a)*0.85),(1.55,0.05,0.24),M['dark'],
+            rot=(0,-a,math.radians(18)),bevel=0.02,parent=rot)
+        box("prop_tip",(math.cos(a)*1.55,0,math.sin(a)*1.55),(0.28,0.055,0.25),M['white'],
+            rot=(0,-a,math.radians(18)),parent=rot)
+    cyl("nose_gear",(0,3.1,-0.72),0.045,0.7,M['steel'],verts=10,parent=body)
+    wheel(0,3.1,-1.05+0.24,0.24,0.15,body,M['airframe_d'])
+    antenna(0,-0.9,0.68,0.5,body)
+    box("gps_dome",(0,1.15,0.66),(0.4,0.65,0.22),M['white'],bevel=0.08,parent=body)
+    return root
+
+def loitering():
+    clear(); root=empty("loitering",(0,0,0))
+    body=empty("Body",(0,0,0.55),root)
+    lathe("fuselage",[(-1.35,0.16,0),(-0.9,0.23,0),(0.2,0.26,0),(0.95,0.24,0),(1.35,0.17,0),(1.55,0.05,0)],
+          M['airframe'],body,seg=24,zscale=0.95)
+    sphere("eo_head",(0,1.28,-0.14),(0.2,0.24,0.2),M['dark'],body,seg=20,subdiv=2)
+    sphere("eo_lens",(0,1.48,-0.18),(0.1,0.07,0.1),M['glass'],body,seg=14,subdiv=1)
+    cyl("warhead_band",(0,0.82,0),0.255,0.18,M['team'],rot=(math.pi/2,0,0),verts=24,parent=body)
+    cyl("body_band",(0,-0.35,0),0.27,0.1,M['airframe_d'],rot=(math.pi/2,0,0),verts=24,parent=body)
+    # X wings: two wing pairs at 45 deg
+    for ang in (45,135,225,315):
+        a=math.radians(ang)
+        dx,dz=math.cos(a),math.sin(a)
+        w=box("x_wing",(dx*0.85,0.05,dz*0.85),(1.55,0.62,0.055),M['airframe'],
+              rot=(0,0,0),bevel=0.02,parent=body)
+        w.rotation_euler=(0,0,a)
+        # tip + control surface
+        tip=box("x_tip",(dx*1.58,-0.08,dz*1.58),(0.34,0.5,0.07),M['team'],bevel=0.02,parent=body)
+        tip.rotation_euler=(0,0,a)
+        cs=box("x_elevon",(dx*1.15,-0.38,dz*1.15),(0.75,0.3,0.045),M['airframe_d'],bevel=0.015,parent=body)
+        cs.rotation_euler=(0,0,a)
+    for ang in (0,90,180,270):  # rear fins
+        a=math.radians(ang); dx,dz=math.cos(a),math.sin(a)
+        f=box("rear_fin",(dx*0.42,-1.05,dz*0.42),(0.72,0.55,0.045),M['airframe_d'],bevel=0.015,parent=body)
+        f.rotation_euler=(0,0,a)
+    rot=empty("Rotor",(0,-1.5,0),body)
+    cone("spinner",(0,-0.12,0),0.11,0.02,0.28,M['dark'],rot=(-math.pi/2,0,0),verts=14,parent=rot)
+    for k in range(2):
+        a=k*math.pi+0.5
+        box("prop_blade",(math.cos(a)*0.48,0,math.sin(a)*0.48),(0.9,0.04,0.15),M['dark'],
+            rot=(0,-a,math.radians(20)),bevel=0.015,parent=rot)
+    # launch rail / stand hint under body
+    box("launch_rail",(0,-0.1,-0.52),(0.16,2.1,0.12),M['dark'],bevel=0.03,parent=root)
+    for dy in (-0.8,0.7):
+        box("rail_leg",(0,dy,-0.28),(0.5,0.1,0.5),M['dark'],parent=root)
+    antenna(0,-0.75,0.26,0.34,body)
+    return root
+
+# ---------- ground support ----------
+def supply_truck():
+    clear(); root=empty("supply_truck",(0,0,0))
+    truck_cab(root,2.55)
+    # cargo bed + canvas tilt with hoops
+    box("bed",(0,-1.55,1.02),(2.45,4.9,0.18),M['wood'],bevel=0.03,parent=root)
+    for s in (-1,1):
+        box("bed_side",(1.2*s,-1.55,1.32),(0.07,4.9,0.5),M['armor'],bevel=0.02,parent=root)
+        for i in range(6):
+            box("bed_stake",(1.22*s,0.65-i*0.88,1.55),(0.07,0.09,0.95),M['dark'],parent=root)
+    box("tailgate",(0,-4.02,1.35),(2.45,0.08,0.62),M['armor'],bevel=0.02,parent=root)
+    # canvas: arched profile via lathe-like segments
+    for i in range(9):
+        y=0.72-i*0.56
+        sphere("canvas_arch",(0,y,1.95),(1.24,0.34,0.85),M['canvas'],root,seg=22,subdiv=1)
+    box("canvas_back",(0,-3.95,2.15),(2.3,0.1,1.55),M['canvas'],bevel=0.06,parent=root)
+    box("canvas_flap",(0,-4.06,2.5),(1.1,0.06,0.9),M['canvas'],rot=(math.radians(10),0,0),parent=root)
+    for i in range(7):  # rope ties
+        y=0.55-i*0.72
+        for s in (-1,1):
+            cyl("rope",(1.26*s,y,1.75),0.022,0.75,M['webbing'],rot=(0,s*math.radians(18),0),verts=6,parent=root)
+    # visible cargo at rear: crates + drums + jerry cans
+    for i,(x,y,z) in enumerate([(-0.65,-3.55,1.45),(0.15,-3.6,1.45),(0.8,-3.5,1.4),(-0.3,-3.55,2.05)]):
+        box("crate",(x,y,z),(0.72,0.62,0.55),M['wood'],rot=(0,0,random.uniform(-0.08,0.08)),bevel=0.03,parent=root)
+        box("crate_strap",(x,y,z),(0.76,0.1,0.59),M['dark'],parent=root)
+    for x in (-0.85,0.85):
+        cyl("drum",(x,-2.75,1.5),0.3,0.85,M['armor'],verts=20,parent=root)
+        cyl("drum_rib",(x,-2.75,1.5),0.315,0.08,M['dark'],verts=20,parent=root)
+        cyl("drum_rib2",(x,-2.75,1.78),0.315,0.08,M['dark'],verts=20,parent=root)
+    for i in range(4):
+        box("jerry_can",(-1.0+i*0.34,0.35,1.35),(0.3,0.16,0.46),M['armor'],bevel=0.03,parent=root)
+        box("jerry_handle",(-1.0+i*0.34,0.35,1.62),(0.2,0.08,0.07),M['dark'],parent=root)
+    # red-cross / supply marking panels (team_stripe frame + white cross)
+    for s in (-1,1):
+        box("marking_panel",(1.3*s,-1.55,2.25),(0.05,1.25,1.0),M['white'],bevel=0.02,parent=root)
+        box("cross_v",(1.34*s,-1.55,2.25),(0.04,0.28,0.8),M['team'],parent=root)
+        box("cross_h",(1.34*s,-1.55,2.25),(0.04,0.8,0.28),M['team'],parent=root)
+    box("marking_rear",(0,-4.1,2.15),(1.0,0.05,0.85),M['white'],parent=root)
+    box("cross_rear_v",(0,-4.14,2.15),(0.24,0.04,0.68),M['team'],parent=root)
+    box("cross_rear_h",(0,-4.14,2.15),(0.68,0.04,0.24),M['team'],parent=root)
+    for s in (-1,1):
+        wheel(1.08*s,2.55,0.56,0.56,0.4,root)
+        wheel(1.08*s,-1.7,0.56,0.56,0.42,root)
+        wheel(1.08*s,-3.05,0.56,0.56,0.42,root)
+        box("side_guard",(1.28*s,-0.1,0.72),(0.06,2.2,0.34),M['dark'],parent=root)
+    cyl("spare_wheel",(0,-4.25,1.05),0.52,0.3,M['rubber'],rot=(math.pi/2,0,0),verts=24,parent=root)
+    cyl("spare_rim",(0,-4.42,1.05),0.3,0.06,M['armor'],rot=(math.pi/2,0,0),verts=18,parent=root)
+    antenna(1.0,1.75,2.6,1.6,root)
+    return root
+
+def command():
+    clear(); root=empty("command",(0,0,0))
+    truck_cab(root,2.45,armored=True)
+    # armored shelter box
+    box("shelter",(0,-1.5,1.95),(2.5,4.7,2.05),M['armor'],bevel=0.07,parent=root)
+    box("shelter_roof",(0,-1.5,3.02),(2.6,4.8,0.14),M['armor'],bevel=0.04,parent=root)
+    for s in (-1,1):
+        for i in range(4):  # armor panel seams + rivets
+            box("panel_seam",(1.26*s,0.55-i*1.35,1.95),(0.04,0.06,1.9),M['dark'],parent=root)
+            for j in range(5):
+                cyl("rivet",(1.28*s,0.55-i*1.35,1.25+j*0.36),0.028,0.04,M['steel'],rot=(0,math.pi/2,0),verts=8,parent=root)
+        box("shelter_window",(1.27*s,0.35,2.45),(0.05,0.85,0.5),M['glass'],parent=root)
+        box("window_frame",(1.26*s,0.35,2.45),(0.04,0.98,0.62),M['dark'],parent=root)
+        box("vent_louver",(1.27*s,-2.9,2.35),(0.05,0.9,0.7),M['dark'],parent=root)
+        for j in range(5):
+            box("louver",(1.3*s,-2.9,2.1+j*0.13),(0.04,0.82,0.06),M['steel'],rot=(0,s*math.radians(20),0),parent=root)
+        box("team_stripe_side",(1.27*s,-1.5,1.22),(0.05,4.3,0.3),M['team'],parent=root)
+        box("storage_locker",(1.18*s,-0.6,0.78),(0.5,1.7,0.62),M['armor'],bevel=0.03,parent=root)
+    box("rear_door",(0,-3.88,1.95),(1.15,0.09,1.85),M['armor'],bevel=0.03,parent=root)
+    box("rear_window",(0,-3.94,2.5),(0.7,0.05,0.45),M['glass'],parent=root)
+    for i in range(4):
+        box("ladder_rung",(0.85,-3.95,0.75+i*0.45),(0.55,0.06,0.07),M['steel'],parent=root)
+    for s in (-1,1):
+        cyl("ladder_rail",(0.85+0.28*s,-3.95,1.45),0.03,1.9,M['steel'],verts=8,parent=root)
+    # roof: satcom dish, AC, mast with antennas
+    box("ac_unit",(-0.65,0.35,3.32),(1.05,1.25,0.48),M['white'],bevel=0.05,parent=root)
+    for i in range(5):
+        box("ac_fin",(-1.05+i*0.2,0.35,3.58),(0.1,1.1,0.05),M['dark'],parent=root)
+    cyl("dish_pedestal",(0.68,-0.75,3.3),0.16,0.45,M['dark'],verts=14,parent=root)
+    dish=sphere("sat_dish",(0.68,-0.95,3.85),(0.72,0.72,0.3),M['white'],root,seg=26,subdiv=2)
+    dish.rotation_euler=(math.radians(-52),0,0)
+    cyl("dish_feed",(0.68,-0.45,4.05),0.03,0.85,M['dark'],rot=(math.radians(52),0,0),verts=8,parent=root)
+    sphere("dish_lnb",(0.68,-0.18,4.28),(0.09,0.09,0.09),M['dark'],root,seg=12,subdiv=1)
+    cyl("mast",(0,-3.35,4.6),0.055,3.3,M['steel'],verts=10,parent=root)
+    for i,h in enumerate((5.6,6.05)):
+        box("mast_cross",(0,-3.35,h),(1.15-i*0.3,0.06,0.06),M['steel'],parent=root)
+        for s in (-1,1):
+            cyl("mast_element",((0.5-i*0.13)*s,-3.35,h+0.18),0.018,0.4,M['dark'],verts=6,parent=root)
+    sphere("mast_light",(0,-3.35,6.32),(0.07,0.07,0.07),M['red'],root,seg=10,subdiv=1)
+    antenna(1.05,0.75,3.05,2.6,root); antenna(-1.05,-2.2,3.05,3.1,root); antenna(1.05,-2.6,3.05,2.2,root)
+    box("gps_puck",(0.55,0.9,3.16),(0.42,0.42,0.14),M['white'],bevel=0.05,parent=root)
+    # generator trailer hint at rear
+    box("generator",(0,-5.15,0.78),(1.7,1.5,1.05),M['armor2'],bevel=0.06,parent=root)
+    for i in range(5):
+        box("gen_vent",(-0.6+i*0.3,-5.92,0.85),(0.18,0.05,0.7),M['dark'],parent=root)
+    cyl("gen_exhaust",(0.6,-5.5,1.55),0.06,0.55,M['dark'],verts=10,parent=root)
+    box("tow_bar",(0,-4.35,0.55),(0.14,1.15,0.14),M['steel'],rot=(math.radians(8),0,0),parent=root)
+    wheel(-0.95,-5.15,0.42,0.42,0.3,root); wheel(0.95,-5.15,0.42,0.42,0.3,root)
+    cyl("cable_reel",(-1.05,-4.6,0.95),0.34,0.3,M['dark'],rot=(0,math.pi/2,0),verts=18,parent=root)
+    for s in (-1,1):
+        wheel(1.08*s,2.45,0.56,0.56,0.4,root)
+        wheel(1.08*s,-1.85,0.56,0.56,0.42,root)
+        wheel(1.08*s,-3.15,0.56,0.56,0.42,root)
+    return root
+
+def minelayer():
+    clear(); root=empty("minelayer",(0,0,0))
+    wedge("hull",(0,0.3,0.55),2.9,6.4,0.95,1.1,M['armor'],root)
+    wedge("nose",(0,3.25,0.8),2.85,1.0,0.4,0.95,M['armor'],root)
+    box("deck",(0,-0.2,1.72),(2.85,5.4,0.2),M['armor'],bevel=0.04,parent=root)
+    for s in (-1,1):
+        # wheels 8x8
+        for y in (2.45,1.05,-1.35,-2.65):
+            wheel(1.32*s,y,0.58,0.58,0.42,root)
+        box("fender",(1.45*s,-0.1,1.32),(0.55,6.6,0.08),M['armor'],bevel=0.02,parent=root)
+        box("side_skirt",(1.58*s,-0.1,0.95),(0.06,6.2,0.5),M['armor'],bevel=0.02,parent=root)
+        box("headlight",(1.05*s,3.62,1.3),0.12,0.1,M['glass'],rot=(math.pi/2.3,0,0),verts=12,parent=root) if False else \
+            cyl("headlight",(1.05*s,3.62,1.3),0.12,0.1,M['glass'],rot=(math.pi/2.3,0,0),verts=12,parent=root)
+        box("team_stripe_side",(1.5*s,0.9,1.52),(0.05,2.6,0.28),M['team'],parent=root)
+    box("cab",(0,2.15,2.05),(2.35,1.7,0.85),M['armor'],bevel=0.06,parent=root)
+    box("cab_glass",(0,2.95,2.2),(1.95,0.07,0.52),M['glass'],rot=(math.radians(-12),0,0),parent=root)
+    for s in (-1,1):
+        box("cab_side_glass",(1.19*s,2.35,2.22),(0.05,0.95,0.48),M['glass'],parent=root)
+        box("mirror",(1.45*s,2.9,2.25),(0.05,0.22,0.4),M['dark'],bevel=0.02,parent=root)
+    box("roof_mg_mount",(0.6,1.85,2.62),(0.1,0.1,0.3),M['dark'],parent=root)
+    box("roof_mg",(0.6,2.2,2.8),(0.11,0.8,0.16),M['dark'],bevel=0.02,parent=root)
+    cyl("roof_mg_barrel",(0.6,2.95,2.82),0.028,0.8,M['steel'],rot=(math.pi/2,0,0),verts=10,parent=root)
+    # mine dispenser: hopper + chute at rear
+    wedge("hopper",(0,-1.55,1.82),2.5,2.6,0.85,0.55,M['armor'],root)
+    box("hopper_lid",(0,-1.55,2.78),(2.35,2.45,0.12),M['armor'],bevel=0.04,parent=root)
+    for i in range(4):
+        box("lid_rib",(-0.85+i*0.57,-1.55,2.87),(0.14,2.3,0.07),M['dark'],parent=root)
+    chute=box("mine_chute",(0,-3.75,1.05),(1.7,1.9,0.14),M['steel'],rot=(math.radians(32),0,0),bevel=0.03,parent=root)
+    for s in (-1,1):
+        box("chute_rail",(0.88*s,-3.75,1.2),(0.09,1.9,0.42),M['dark'],rot=(math.radians(32),0,0),parent=root)
+        cyl("hydraulic",(1.05*s,-3.15,1.45),0.07,1.15,M['steel'],rot=(math.radians(48),0,0),verts=10,parent=root)
+    # mines on chute + deck array
+    def mine(x,y,z,parent):
+        cyl("mine",(x,y,z),0.34,0.16,M['armor2'],verts=22,parent=parent)
+        cyl("mine_top",(x,y,z+0.11),0.2,0.08,M['dark'],verts=18,parent=parent)
+        cyl("mine_fuze",(x,y,z+0.18),0.07,0.09,M['steel'],verts=10,parent=parent)
+        for k in range(8):
+            a=k*math.pi/4
+            box("mine_grip",(x+math.cos(a)*0.3,y+math.sin(a)*0.3,z),(0.1,0.1,0.1),M['dark'],rot=(0,0,a),parent=parent)
+    for i in range(3):
+        mine(-0.42+(i%2)*0.84,-3.35-i*0.52,1.42-i*0.33,root)
+    for i in range(4):
+        for j in range(2):
+            mine(-0.55+j*1.1,0.55-i*0.02,1.95,root) if i==0 else None
+    for x in (-0.85,0,0.85):
+        mine(x,0.75,1.92,root)
+    box("warning_panel",(0,-4.62,0.85),(1.5,0.06,0.5),M['team'],parent=root)
+    antenna(-1.05,1.15,1.85,2.0,root)
+    box("toolbox",(1.25,-0.4,1.5),(0.45,1.3,0.5),M['armor'],bevel=0.03,parent=root)
+    cyl("spare_wheel",(-1.35,0.9,1.35),0.55,0.32,M['rubber'],rot=(0,math.pi/2,0),verts=24,parent=root)
+    return root
+
+def ew_vehicle():
+    clear(); root=empty("ew_vehicle",(0,0,0))
+    truck_cab(root,2.7)
+    box("shelter",(0,-1.35,1.9),(2.5,4.6,1.95),M['armor'],bevel=0.07,parent=root)
+    box("shelter_roof",(0,-1.35,2.92),(2.6,4.7,0.13),M['armor'],bevel=0.04,parent=root)
+    for s in (-1,1):
+        box("team_stripe_side",(1.27*s,-1.35,1.18),(0.05,4.2,0.3),M['team'],parent=root)
+        for i in range(3):
+            box("vent_louver",(1.27*s,0.35-i*1.5,2.3),(0.05,1.0,0.75),M['dark'],parent=root)
+            for j in range(5):
+                box("louver",(1.3*s,0.35-i*1.5,2.05+j*0.13),(0.04,0.92,0.06),M['steel'],rot=(0,s*math.radians(20),0),parent=root)
+        box("cable_door",(1.27*s,-3.2,1.75),(0.05,0.75,1.15),M['armor'],bevel=0.02,parent=root)
+        cyl("cable_reel",(1.35*s,-3.2,1.75),0.3,0.18,M['dark'],rot=(0,math.pi/2,0),verts=18,parent=root)
+    box("rear_door",(0,-3.68,1.9),(1.1,0.09,1.8),M['armor'],bevel=0.03,parent=root)
+    box("rear_window",(0,-3.74,2.45),(0.65,0.05,0.42),M['glass'],parent=root)
+    # phased-array panel on rotating Turret
+    cyl("turret_base",(0,-0.55,3.12),0.55,0.3,M['dark'],verts=20,parent=root)
+    tur=empty("Turret",(0,-0.55,3.28),root)
+    box("array_yoke",(0,-0.28,0.32),(0.5,0.5,0.75),M['dark'],bevel=0.05,parent=tur)
+    panel=box("array_panel",(0,0.12,0.95),(2.7,0.22,1.85),M['armor'],rot=(math.radians(-14),0,0),bevel=0.05,parent=tur)
+    for i in range(8):
+        for j in range(5):
+            x=-1.17+i*0.335; z=0.32+j*0.335
+            y=0.26+ (z-0.95)*math.tan(math.radians(14))
+            cyl("array_element",(x,y,z),0.085,0.09,M['glass'],rot=(math.pi/2-math.radians(14),0,0),verts=12,parent=tur)
+    box("array_frame_top",(0,-0.08,1.92),(2.78,0.26,0.14),M['team'],rot=(math.radians(-14),0,0),parent=tur)
+    for s in (-1,1):
+        cyl("actuator",(0.85*s,-0.45,0.55),0.06,0.95,M['steel'],rot=(math.radians(38),0,0),verts=10,parent=tur)
+    # telescopic mast with dipole array
+    cyl("mast_base",(0.95,-3.15,3.35),0.14,0.85,M['dark'],verts=12,parent=root)
+    for i in range(4):
+        cyl("mast_section",(0.95,-3.15,4.3+i*1.05),0.075-i*0.012,1.1,M['steel'],verts=10,parent=root)
+    for i in range(5):
+        z=6.1+i*0.42
+        box("dipole",(0.95,-3.15,z),(1.25-i*0.16,0.05,0.05),M['dark'],parent=root)
+        for s in (-1,1):
+            cyl("dipole_tip",(0.95+(0.6-i*0.08)*s,-3.15,z),0.02,0.3,M['dark'],verts=6,parent=root)
+    sphere("mast_light",(0.95,-3.15,8.05),(0.07,0.07,0.07),M['red'],root,seg=10,subdiv=1)
+    # whip antennas + GPS + AC
+    antenna(-1.05,0.55,2.95,3.4,root); antenna(1.05,0.55,2.95,2.7,root); antenna(-1.05,-2.5,2.95,2.3,root)
+    box("ac_unit",(-0.7,0.75,3.22),(1.0,1.1,0.45),M['white'],bevel=0.05,parent=root)
+    box("gps_puck",(0.6,0.85,3.06),(0.4,0.4,0.13),M['white'],bevel=0.05,parent=root)
+    # outriggers
+    for s in (-1,1):
+        for y in (0.45,-3.1):
+            box("outrigger",(1.65*s,y,0.75),(1.15,0.16,0.16),M['steel'],parent=root)
+            cyl("jack",(2.15*s,y,0.42),0.06,0.85,M['steel'],verts=10,parent=root)
+            cyl("jack_pad",(2.15*s,y,0.05),0.26,0.09,M['dark'],verts=14,parent=root)
+        wheel(1.08*s,2.7,0.56,0.56,0.4,root)
+        wheel(1.08*s,-1.75,0.56,0.56,0.42,root)
+        wheel(1.08*s,-3.05,0.56,0.56,0.42,root)
+    return root
+
+def radar():
+    clear(); root=empty("radar",(0,0,0))
+    # trailer chassis + shelter cabin + generator
+    box("chassis",(0,-0.4,0.72),(2.1,7.4,0.3),M['dark'],bevel=0.03,parent=root)
+    box("shelter",(0,-2.35,1.95),(2.5,3.1,2.05),M['armor'],bevel=0.07,parent=root)
+    box("shelter_roof",(0,-2.35,3.02),(2.6,3.2,0.13),M['armor'],bevel=0.04,parent=root)
+    for s in (-1,1):
+        box("team_stripe_side",(1.27*s,-2.35,1.2),(0.05,2.8,0.3),M['team'],parent=root)
+        box("shelter_window",(1.27*s,-1.65,2.45),(0.05,0.85,0.5),M['glass'],parent=root)
+        box("vent_louver",(1.27*s,-3.15,2.3),(0.05,0.85,0.75),M['dark'],parent=root)
+        for j in range(5):
+            box("louver",(1.3*s,-3.15,2.05+j*0.13),(0.04,0.78,0.06),M['steel'],rot=(0,s*math.radians(20),0),parent=root)
+        wheel(1.12*s,-1.55,0.56,0.56,0.42,root)
+        wheel(1.12*s,-2.95,0.56,0.56,0.42,root)
+        box("mudguard",(1.2*s,-2.25,1.22),(0.5,2.5,0.08),M['armor'],bevel=0.02,parent=root)
+    box("rear_door",(0,-3.93,1.95),(1.1,0.09,1.85),M['armor'],bevel=0.03,parent=root)
+    box("ac_unit",(0,-3.3,3.3),(1.15,1.0,0.45),M['white'],bevel=0.05,parent=root)
+    antenna(-1.05,-3.6,3.05,2.8,root)
+    # generator block front
+    box("generator",(0,2.85,1.25),(2.15,1.9,1.25),M['armor2'],bevel=0.06,parent=root)
+    for i in range(6):
+        box("gen_vent",(-0.8+i*0.32,3.83,1.3),(0.19,0.05,0.85),M['dark'],parent=root)
+    cyl("gen_exhaust",(0.75,2.4,2.1),0.065,0.6,M['dark'],verts=10,parent=root)
+    box("fuel_tank",(0,1.55,0.95),(1.6,0.75,0.65),M['steel'],bevel=0.08,parent=root)
+    box("tow_bar",(0,4.35,0.62),(0.16,1.5,0.16),M['steel'],rot=(math.radians(-6),0,0),parent=root)
+    cyl("tow_eye",(0,5.12,0.55),0.14,0.09,M['dark'],rot=(math.pi/2,0,0),verts=14,parent=root)
+    cyl("jockey_wheel",(0.45,4.55,0.32),0.3,0.16,M['rubber'],rot=(0,math.pi/2,0),verts=18,parent=root)
+    # rotating radar dish on pedestal (Turret)
+    cyl("pedestal",(0,0.55,1.35),0.62,1.15,M['dark'],verts=20,parent=root)
+    cyl("pedestal_ring",(0,0.55,1.98),0.72,0.18,M['steel'],verts=20,parent=root)
+    tur=empty("Turret",(0,0.55,2.05),root)
+    box("yoke",(0,-0.25,0.55),(0.65,0.6,1.15),M['dark'],bevel=0.06,parent=tur)
+    dish=sphere("radar_dish",(0,0.35,1.55),(2.35,0.55,1.45),M['white'],tur,seg=32,subdiv=2)
+    dish.rotation_euler=(math.radians(-38),0,0)
+    # dish grid ribs
+    for i in range(9):
+        x=-2.0+i*0.5
+        rib=box("dish_rib",(x,0.62,1.55),(0.07,0.1,2.55),M['steel'],bevel=0.02,parent=tur)
+        rib.rotation_euler=(math.radians(-38),0,0)
+    for j in range(5):
+        z=0.55+j*0.52; y=0.35+(z-1.55)*math.tan(math.radians(38))+0.28
+        rib=box("dish_rib_h",(0,y,z),(4.35-j*0.25,0.09,0.07),M['steel'],bevel=0.02,parent=tur)
+        rib.rotation_euler=(math.radians(-38),0,0)
+    box("dish_stripe",(0,0.95,2.72),(3.4,0.14,0.3),M['team'],rot=(math.radians(-38),0,0),parent=tur)
+    # feed arm + horn
+    cyl("feed_arm",(0,1.55,2.15),0.045,1.9,M['steel'],rot=(math.radians(52),0,0),verts=10,parent=tur)
+    cone("feed_horn",(0,2.25,2.72),0.3,0.1,0.55,M['dark'],rot=(math.radians(128),0,0),verts=18,parent=tur)
+    for s in (-1,1):
+        cyl("feed_strut",(1.35*s,1.35,1.95),0.03,2.3,M['steel'],rot=(math.radians(58),0,s*math.radians(38)),verts=8,parent=tur)
+        cyl("actuator",(0.7*s,-0.55,0.7),0.07,1.25,M['steel'],rot=(math.radians(42),0,0),verts=10,parent=tur)
+    box("iff_array",(0,0.15,0.42),(1.7,0.18,0.42),M['armor'],bevel=0.04,parent=tur)
+    for i in range(6):
+        cyl("iff_element",(-0.7+i*0.28,0.27,0.42),0.06,0.08,M['glass'],rot=(math.pi/2,0,0),verts=10,parent=tur)
+    # outriggers + cable drums
+    for s in (-1,1):
+        for y in (1.15,-3.55):
+            box("outrigger",(1.7*s,y,0.72),(1.3,0.16,0.16),M['steel'],parent=root)
+            cyl("jack",(2.28*s,y,0.4),0.06,0.82,M['steel'],verts=10,parent=root)
+            cyl("jack_pad",(2.28*s,y,0.05),0.27,0.09,M['dark'],verts=14,parent=root)
+    cyl("cable_drum",(-1.45,0.9,0.85),0.42,0.35,M['dark'],rot=(0,math.pi/2,0),verts=20,parent=root)
+    cyl("cable_drum2",(1.45,0.9,0.85),0.42,0.35,M['dark'],rot=(0,math.pi/2,0),verts=20,parent=root)
+    return root
+
+def hq():
+    clear(); root=empty("hq",(0,0,0))
+    box("slab",(0,0,0.18),(17,13,0.36),M['concrete_d'],bevel=0.05,parent=root)
+    # main HQ building 2 floors
+    box("main_block",(-1.5,-1.2,2.9),(11,7.5,5.1),M['concrete'],bevel=0.09,parent=root)
+    box("main_roof",(-1.5,-1.2,5.62),(11.7,8.2,0.42),M['concrete_d'],bevel=0.06,parent=root)
+    box("roof_parapet_f",(-1.5,2.72,6.05),(11.7,0.3,0.55),M['concrete'],parent=root)
+    box("roof_parapet_b",(-1.5,-5.12,6.05),(11.7,0.3,0.55),M['concrete'],parent=root)
+    for s in (-1,1):
+        box("roof_parapet_s",(-1.5+5.7*s,-1.2,6.05),(0.3,8.2,0.55),M['concrete'],parent=root)
+    # windows front/back two floors, some lit glass, frames + AC
+    for f,z in enumerate((1.95,4.15)):
+        for i in range(6):
+            x=-6.1+i*1.85
+            box("window_frame",(x,2.58,z),(1.15,0.14,1.25),M['dark'],parent=root)
+            box("window",(x,2.66,z),(1.0,0.07,1.1),M['glass'],parent=root)
+            box("window_bar",(x,2.7,z),(0.07,0.06,1.1),M['dark'],parent=root)
+            if (i+f)%2==0:
+                box("ac_unit",(x+0.55,2.85,z-0.95),(0.8,0.42,0.55),M['white'],bevel=0.04,parent=root)
+            box("window_back",(x,-5.02,z),(1.0,0.07,1.1),M['glass'],parent=root)
+    for s in (-1,1):
+        for i in range(3):
+            box("side_window",(-1.5+5.53*s,-3.4+i*2.2,3.0),(0.07,1.0,1.1),M['glass'],parent=root)
+    # entrance portico + steps + team stripe band
+    box("stripe_band",(-1.5,2.6,3.18),(11.05,0.12,0.5),M['team'],parent=root)
+    box("portico_roof",(-1.5,3.85,3.35),(4.4,2.3,0.22),M['concrete_d'],bevel=0.05,parent=root)
+    for dx in (-1.95,1.95):
+        cyl("portico_column",(-1.5+dx,4.75,1.85),0.19,3.0,M['concrete'],verts=16,parent=root)
+    box("entrance",(-1.5,2.6,1.55),(2.0,0.16,2.5),M['dark'],parent=root)
+    box("entrance_glass_l",(-2.05,2.7,1.7),(0.85,0.07,2.1),M['glass'],parent=root)
+    box("entrance_glass_r",(-0.95,2.7,1.7),(0.85,0.07,2.1),M['glass'],parent=root)
+    for i in range(3):
+        box("step",(-1.5,3.35+i*0.55,0.48-i*0.16),(3.6,0.6,0.32),M['concrete_d'],bevel=0.03,parent=root)
+    # annex block right
+    box("annex",(5.9,-2.4,1.75),(4.6,5.6,2.8),M['brick'],bevel=0.07,parent=root)
+    box("annex_roof",(5.9,-2.4,3.32),(5.1,6.1,0.34),M['concrete_d'],bevel=0.05,parent=root)
+    for i in range(3):
+        box("annex_window",(4.6+i*1.35,0.45,2.0),(0.9,0.08,1.0),M['glass'],parent=root)
+    box("annex_door",(7.2,0.45,1.25),(1.0,0.1,1.95),M['dark'],parent=root)
+    # comms tower (lattice) rear-left
+    tx,ty=-6.9,-4.6
+    for dx,dy in ((-0.65,-0.65),(0.65,-0.65),(-0.65,0.65),(0.65,0.65)):
+        cyl("tower_leg",(tx+dx*0.72,ty+dy*0.72,5.2),0.07,10.4,M['steel'],
+            rot=(dy*0.062,-dx*0.062,0),verts=8,parent=root)
+    for lvl in range(8):
+        z=0.9+lvl*1.28; wdt=1.3-(lvl*0.075)
+        for s in (-1,1):
+            box("tower_ring",(tx,ty+s*wdt/2,z),(wdt,0.07,0.07),M['steel'],parent=root)
+            box("tower_ring2",(tx+s*wdt/2,ty,z),(0.07,wdt,0.07),M['steel'],parent=root)
+            box("tower_diag",(tx,ty+s*wdt/2,z+0.62),(wdt*1.18,0.05,0.05),M['dark'],rot=(0,math.radians(38),0),parent=root)
+    box("tower_platform",(tx,ty,10.55),(1.7,1.7,0.16),M['dark'],bevel=0.03,parent=root)
+    cyl("tower_mast",(tx,ty,12.3),0.045,3.4,M['steel'],verts=8,parent=root)
+    sphere("tower_light",(tx,ty,14.05),(0.1,0.1,0.1),M['red'],root,seg=10,subdiv=1)
+    for i in range(3):
+        box("tower_dipole",(tx,ty,11.2+i*0.75),(1.5-i*0.3,0.05,0.05),M['dark'],parent=root)
+    dish=sphere("tower_dish",(tx+0.85,ty+0.4,9.3),(0.85,0.4,0.85),M['white'],root,seg=22,subdiv=2)
+    dish.rotation_euler=(math.radians(-48),0,math.radians(-30))
+    # flagpole + team flag front
+    cyl("flagpole",(3.6,4.6,4.4),0.055,8.8,M['steel'],verts=12,parent=root)
+    sphere("flag_finial",(3.6,4.6,8.9),(0.11,0.11,0.11),M['steel'],root,seg=12,subdiv=1)
+    box("flag_base",(3.6,4.6,0.45),(0.85,0.85,0.55),M['concrete_d'],bevel=0.05,parent=root)
+    for i in range(6):  # waving flag segments
+        box("flag",(3.68+0.31+i*0.62,4.6+math.sin(i*0.9)*0.14,8.25-math.sin(i*0.7)*0.1),
+            (0.64,0.045,1.05),M['team'],rot=(0,math.sin(i*0.9)*0.28,0),bevel=0.01,parent=root)
+    # sandbag ring + guard post + barriers
+    sandbags(root,-7.6,7.6,6.15,0.32,rows=3)
+    sandbags(root,-7.6,-7.6,6.15,0.32,rows=1)
+    box("guard_post",(6.9,4.9,1.35),(1.7,1.7,2.35),M['concrete'],bevel=0.06,parent=root)
+    box("guard_roof",(6.9,4.9,2.68),(2.05,2.05,0.2),M['concrete_d'],bevel=0.04,parent=root)
+    for s in (-1,1):
+        box("guard_window",(6.9+0.87*s,4.9,1.85),(0.06,0.95,0.7),M['glass'],parent=root)
+    box("guard_window_f",(6.9,5.78,1.85),(0.95,0.06,0.7),M['glass'],parent=root)
+    box("guard_stripe",(6.9,5.79,1.15),(1.72,0.05,0.34),M['team'],parent=root)
+    for x in (-4.6,-1.5,1.6):
+        box("barrier",(x,5.55,0.55),(2.2,0.55,0.85),M['concrete'],bevel=0.07,parent=root)
+        box("barrier_stripe",(x,5.85,0.72),(2.2,0.05,0.3),M['team'],parent=root)
+    # roof details: AC, vents, antennas, water tank
+    for x,y in ((-4.6,-3.2),(-0.5,-3.6),(1.8,-0.5)):
+        box("roof_ac",(x,y,6.25),(1.5,1.15,0.75),M['white'],bevel=0.05,parent=root)
+        cyl("roof_fan",(x,y,6.66),0.42,0.08,M['dark'],verts=20,parent=root)
+    cyl("water_tank",(3.4,-4.1,6.7),0.85,1.6,M['rust'],verts=20,parent=root)
+    cone("tank_roof",(3.4,-4.1,7.75),0.95,0.08,0.55,M['rust'],verts=20,parent=root)
+    antenna(-6.2,1.8,5.85,3.4,root); antenna(2.6,1.9,5.85,2.6,root)
+    # generator + fuel drums + crates side yard
+    box("generator",(6.3,-5.6,0.95),(2.6,1.6,1.25),M['armor2'],bevel=0.06,parent=root)
+    for i in range(6):
+        box("gen_vent",(5.25+i*0.42,-6.43,1.0),(0.26,0.05,0.85),M['dark'],parent=root)
+    cyl("gen_exhaust",(7.2,-5.9,1.85),0.07,0.65,M['dark'],verts=10,parent=root)
+    for i,(x,y) in enumerate([(4.3,-5.9),(4.95,-5.85),(4.6,-5.2),(-6.8,3.9),(-6.15,3.95)]):
+        cyl("drum",(x,y,0.72),0.31,0.9,M['armor'],verts=18,parent=root)
+        cyl("drum_rib",(x,y,0.72),0.325,0.08,M['dark'],verts=18,parent=root)
+    for i,(x,y,z) in enumerate([(-7.3,2.6,0.62),(-7.25,2.55,1.22),(7.6,1.6,0.62)]):
+        box("crate",(x,y,z),(0.95,0.8,0.6),M['wood'],rot=(0,0,random.uniform(-0.1,0.1)),bevel=0.03,parent=root)
+    # camo net poles over yard corner
+    for x,y in ((-8.0,5.9),(-4.9,5.9),(-8.0,3.2)):
+        cyl("net_pole",(x,y,1.6),0.04,3.2,M['dark'],verts=8,parent=root)
+    net=box("camo_net",(-6.45,4.55,3.05),(3.3,2.9,0.06),M['canvas'],rot=(math.radians(4),math.radians(-3),0),bevel=0.02,parent=root)
+    return root
+
+# ---------- infantry ----------
+def soldier_parts(root,ox=0.0,oy=0.0,scale=1.0,pose='stand',rifle=True):
+    """Full-kit soldier ~1.8m at offset, facing +Y. Returns rifle Barrel empty or None."""
+    g=empty("soldier",(ox,oy,0),root)
+    def B(name,loc,dims,m,rot=(0,0,0),bev=0.03):
+        return box(name,(loc[0]*scale,loc[1]*scale,loc[2]*scale),
+                   (dims[0]*scale,dims[1]*scale,dims[2]*scale),m,rot=rot,bevel=bev*scale,parent=g)
+    def S(name,loc,sc,m,seg=20,sub=2):
+        if scale<0.99: seg,sub=min(seg,14),0
+        return sphere(name,(loc[0]*scale,loc[1]*scale,loc[2]*scale),
+                      (sc[0]*scale,sc[1]*scale,sc[2]*scale),m,g,seg=seg,subdiv=sub)
+    def C(name,loc,r,d,m,rot=(0,0,0),verts=16):
+        return cyl(name,(loc[0]*scale,loc[1]*scale,loc[2]*scale),r*scale,d*scale,m,rot=rot,verts=verts,parent=g)
+    kneel = pose=='kneel'
+    hip_z = 0.62 if kneel else 0.98
+    # legs: boots, shins, knees, thighs (kneel: right knee down)
+    for s in (-1,1):
+        if kneel and s==1:
+            B("boot",(0.17*s,-0.42,0.09),(0.13,0.34,0.16),M['boot'],bev=0.04)
+            C("shin",(0.17*s,-0.18,0.16),0.085,0.52,M['uniform'],rot=(math.pi/2.25,0,0))
+            S("knee_pad",(0.17*s,0.12,0.13),(0.11,0.11,0.11),M['webbing'],seg=16)
+            C("thigh",(0.17*s,0.02,0.42),0.105,0.5,M['uniform'],rot=(math.radians(18),0,0))
+        else:
+            fwd = 0.16 if kneel else (0.05 if s<0 else -0.05)
+            B("boot",(0.16*s,fwd+0.05,0.08),(0.14,0.36,0.15),M['boot'],bev=0.04)
+            B("boot_toe",(0.16*s,fwd+0.2,0.06),(0.14,0.14,0.11),M['boot'],bev=0.04)
+            for i in range(3):
+                B("boot_lace",(0.16*s,fwd+0.02+i*0.07,0.17),(0.1,0.035,0.025),M['dark'],bev=0.008)
+            C("shin",(0.16*s,fwd,0.36),0.088,0.5,M['uniform'])
+            S("knee_pad",(0.16*s,fwd+0.07,0.58),(0.115,0.09,0.13),M['webbing'],seg=16)
+            C("thigh",(0.16*s,fwd*0.4,(hip_z+0.6)/2),0.11,abs(hip_z-0.58)+0.12,M['uniform'],
+              rot=(math.radians(-8 if kneel else 3*s),0,0))
+        B("cargo_pocket",(0.27*s,0.02,0.78 if not kneel else 0.55),(0.09,0.2,0.24),M['uniform'],bev=0.03)
+    B("pelvis",(0,0,hip_z+0.08),(0.4,0.27,0.26),M['uniform'],bev=0.07)
+    B("belt",(0,0,hip_z+0.22),(0.43,0.3,0.09),M['webbing'],bev=0.03)
+    for i in range(5):  # belt pouches
+        a=-0.9+i*0.45
+        B("belt_pouch",(math.sin(a)*0.24,math.cos(a)*0.17,hip_z+0.13),(0.13,0.09,0.17),M['webbing'],
+          rot=(0,0,-a),bev=0.03)
+    torso_z=hip_z+0.52
+    S("torso",(0,0,torso_z),(0.27,0.19,0.34),M['uniform'],seg=24)
+    # plate carrier front/back + MOLLE rows + mag pouches
+    B("plate_front",(0,0.19,torso_z+0.02),(0.42,0.1,0.52),M['webbing'],bev=0.05)
+    B("plate_back",(0,-0.2,torso_z+0.02),(0.42,0.1,0.52),M['webbing'],bev=0.05)
+    for r in range(4):
+        B("molle",(0,0.25,torso_z-0.18+r*0.13),(0.4,0.03,0.05),M['dark'],bev=0.01)
+    for i in range(3):
+        B("mag_pouch",(-0.14+i*0.14,0.28,torso_z-0.12),(0.12,0.09,0.24),M['webbing'],bev=0.03)
+        B("mag_top",(-0.14+i*0.14,0.28,torso_z+0.03),(0.09,0.06,0.09),M['dark'],bev=0.015)
+    B("team_patch",(0.13,0.26,torso_z+0.22),(0.16,0.03,0.1),M['team'],bev=0.01)
+    B("radio",(-0.17,0.24,torso_z+0.2),(0.11,0.08,0.2),M['dark'],bev=0.025)
+    C("radio_antenna",(-0.2,0.22,torso_z+0.55),0.012,0.55,M['dark'],verts=6)
+    # backpack + bedroll + canteen + entrenching tool
+    B("backpack",(0,-0.36,torso_z+0.05),(0.46,0.26,0.62),M['uniform'],bev=0.09)
+    for i in range(3):
+        B("pack_strap",(0,-0.5,torso_z-0.16+i*0.2),(0.48,0.03,0.06),M['webbing'],bev=0.01)
+    C("bedroll",(0,-0.38,torso_z+0.45),0.13,0.52,M['canvas'],rot=(0,math.pi/2,0),verts=16)
+    C("canteen",(0.3,-0.22,hip_z+0.18),0.075,0.2,M['armor'],verts=14)
+    B("etool",(-0.3,-0.24,hip_z+0.2),(0.16,0.06,0.34),M['dark'],bev=0.02)
+    # shoulders / arms holding rifle forward (or resting)
+    sh_z=torso_z+0.3
+    for s in (-1,1):
+        S("shoulder",(0.3*s,0,sh_z),(0.13,0.13,0.14),M['uniform'],seg=18)
+        B("arm_patch",(0.4*s,0.02,sh_z-0.05),(0.05,0.16,0.12),M['team'] if s>0 else M['webbing'],bev=0.015)
+        if rifle:
+            # upper arm down-forward, forearm forward to handguard/grip
+            C("upper_arm",(0.33*s,0.1,sh_z-0.22),0.085,0.42,M['uniform'],rot=(math.radians(38),0,s*math.radians(10)))
+            C("elbow_pad",(0.3*s,0.24,sh_z-0.42),0.09,0.14,M['webbing'],rot=(math.radians(38),0,0),verts=14)
+            hand_y = 0.62 if s<0 else 0.34   # left hand on handguard, right on grip
+            hand_z = sh_z-0.28
+            C("forearm",((0.3*s+0.06*s)/1.6, (0.24+hand_y)/2, (sh_z-0.42+hand_z)/2),0.072,0.42,M['uniform'],
+              rot=(math.radians(72),0,s*math.radians(16)))
+            S("glove",(0.07*s,hand_y,hand_z),(0.075,0.1,0.075),M['boot'],seg=14)
+        else:
+            C("upper_arm",(0.34*s,0,sh_z-0.24),0.085,0.44,M['uniform'],rot=(0,0,s*math.radians(8)))
+            C("forearm",(0.37*s,0.08,sh_z-0.62),0.072,0.4,M['uniform'],rot=(math.radians(24),0,s*math.radians(6)))
+            S("glove",(0.38*s,0.18,sh_z-0.82),(0.075,0.1,0.075),M['boot'],seg=14)
+    # neck + head + helmet + NVG + goggles + headset
+    head_z=sh_z+0.34
+    C("neck",(0,0,sh_z+0.14),0.07,0.16,M['skin'],verts=14)
+    S("head",(0,0.01,head_z),(0.125,0.135,0.155),M['skin'],seg=24)
+    S("jaw",(0,0.05,head_z-0.11),(0.1,0.1,0.09),M['skin'],seg=18)
+    B("nose",(0,0.145,head_z-0.01),(0.045,0.05,0.07),M['skin'],bev=0.02)
+    for s in (-1,1):
+        S("ear",(0.125*s,0,head_z),(0.03,0.045,0.06),M['skin'],seg=12)
+        B("headset_cup",(0.15*s,0,head_z+0.01),(0.06,0.13,0.15),M['dark'],bev=0.025)
+    B("goggles",(0,0.125,head_z+0.045),(0.24,0.06,0.09),M['glass'],bev=0.03)
+    B("goggle_strap",(0,-0.02,head_z+0.05),(0.28,0.24,0.05),M['dark'],bev=0.02)
+    helm=S("helmet",(0,-0.015,head_z+0.075),(0.165,0.18,0.155),M['uniform'],seg=26)
+    C("helmet_rim",(0,-0.01,head_z+0.035),0.175,0.055,M['uniform'],verts=26)
+    for i in range(6):  # helmet cover loops / rails
+        a=i*math.pi/3
+        B("helmet_loop",(math.cos(a)*0.16,math.sin(a)*0.17-0.01,head_z+0.1),(0.05,0.05,0.07),M['webbing'],bev=0.015)
+    B("nvg_mount",(0,0.17,head_z+0.13),(0.09,0.07,0.09),M['dark'],bev=0.02)
+    for s in (-1,1):
+        C("nvg_tube",(0.055*s,0.24,head_z+0.1),0.032,0.16,M['dark'],rot=(math.pi/2.15,0,0),verts=12)
+        C("nvg_lens",(0.055*s,0.315,head_z+0.075),0.026,0.03,M['glass'],rot=(math.pi/2.15,0,0),verts=12)
+    B("helmet_light",(0.17,0.08,head_z+0.12),(0.06,0.1,0.07),M['dark'],bev=0.02)
+    B("team_helmet_band",(0,-0.01,head_z+0.16),(0.345,0.37,0.05),M['team'],bev=0.02)
+    if not rifle:
+        return None
+    # rifle: Barrel empty at receiver, pointing +Y
+    bar=empty("Barrel",(0,0.34*scale,(sh_z-0.24)*scale),g)
+    def RB(name,loc,dims,m,rot=(0,0,0),bev=0.015):
+        return box(name,(loc[0]*scale,loc[1]*scale,loc[2]*scale),
+                   (dims[0]*scale,dims[1]*scale,dims[2]*scale),m,rot=rot,bevel=bev*scale,parent=bar)
+    def RC(name,loc,r,d,m,rot=(0,0,0),verts=14):
+        return cyl(name,(loc[0]*scale,loc[1]*scale,loc[2]*scale),r*scale,d*scale,m,rot=rot,verts=verts,parent=bar)
+    RB("receiver",(0,0,0),(0.075,0.52,0.13),M['dark'],bev=0.025)
+    RB("stock",(0,-0.42,-0.03),(0.065,0.36,0.15),M['dark'],rot=(math.radians(-6),0,0),bev=0.03)
+    RB("butt_pad",(0,-0.61,-0.05),(0.07,0.05,0.19),M['rubber'],bev=0.02)
+    RB("pistol_grip",(0,-0.14,-0.16),(0.06,0.09,0.2),M['dark'],rot=(math.radians(18),0,0),bev=0.025)
+    RB("trigger_guard",(0,0.02,-0.11),(0.04,0.2,0.05),M['dark'],bev=0.015)
+    RB("magazine",(0,0.14,-0.24),(0.06,0.13,0.3),M['steel'],rot=(math.radians(-10),0,0),bev=0.02)
+    for i in range(3):
+        RB("mag_rib",(0,0.11+i*0.035,-0.16-i*0.09),(0.07,0.14,0.03),M['dark'],rot=(math.radians(-10),0,0),bev=0.008)
+    RB("handguard",(0,0.48,0.01),(0.085,0.46,0.11),M['dark'],bev=0.03)
+    for i in range(5):
+        RB("rail_slot",(0,0.32+i*0.09,0.075),(0.09,0.045,0.03),M['steel'],bev=0.008)
+        RB("vent_hole",(0.045,0.32+i*0.09,0.01),(0.012,0.05,0.05),M['rubber'],bev=0.005)
+    RC("barrel_tube",(0,0.88,0.02),0.024,0.42,M['steel'],rot=(math.pi/2,0,0))
+    RC("muzzle_brake",(0,1.13,0.02),0.038,0.14,M['dark'],rot=(math.pi/2,0,0))
+    RC("bore",(0,1.21,0.02),0.02,0.02,M['rubber'],rot=(math.pi/2,0,0),verts=10)
+    RB("front_grip",(0,0.55,-0.13),(0.055,0.08,0.18),M['dark'],rot=(math.radians(10),0,0),bev=0.02)
+    # optic + laser + light
+    RB("optic_mount",(0,0.05,0.11),(0.07,0.22,0.06),M['dark'],bev=0.015)
+    RC("optic",(0,0.05,0.19),0.045,0.3,M['dark'],rot=(math.pi/2,0,0),verts=16)
+    RC("optic_lens",(0,0.21,0.19),0.038,0.02,M['glass'],rot=(math.pi/2,0,0),verts=14)
+    RC("optic_turret",(0,0.05,0.26),0.032,0.06,M['dark'],verts=12)
+    RB("laser_box",(0.075,0.42,0.06),(0.06,0.16,0.08),M['dark'],bev=0.02)
+    RB("weapon_light",(-0.075,0.55,0.02),(0.06,0.18,0.07),M['dark'],bev=0.02)
+    RC("light_lens",(-0.075,0.65,0.02),0.028,0.02,M['glass'],rot=(math.pi/2,0,0),verts=12)
+    RB("charging_handle",(0,-0.3,0.05),(0.11,0.07,0.04),M['steel'],bev=0.01)
+    RB("ejection_port",(0.042,-0.02,0.02),(0.012,0.16,0.07),M['steel'],bev=0.005)
+    # sling
+    C("sling",(0.16,0.25,sh_z-0.35),0.018,0.85,M['webbing'],rot=(math.radians(52),0,math.radians(24)),verts=8)
+    return bar
+
+def soldier():
+    clear(); root=empty("soldier",(0,0,0))
+    soldier_parts(root)
+    return root
+
+def mortar_team():
+    clear(); root=empty("mortar_team",(0,0,0))
+    # baseplate + bipod + tube (Barrel high elevation)
+    cyl("baseplate",(0,0.1,0.07),0.42,0.09,M['dark'],verts=26,parent=root)
+    for k in range(10):
+        a=k*math.pi/5
+        box("baseplate_rib",(math.cos(a)*0.3,0.1+math.sin(a)*0.3,0.13),(0.3,0.07,0.05),M['steel'],rot=(0,0,a),parent=root)
+    cyl("base_socket",(0,0.1,0.18),0.11,0.16,M['steel'],verts=14,parent=root)
+    bar=empty("Barrel",(0,0.1,0.24),root)
+    bar.rotation_euler=(math.radians(-58),0,0)  # high elevation, muzzle up-forward
+    cyl("mortar_tube",(0,0.62,0),0.075,1.35,M['armor'],rot=(math.pi/2,0,0),verts=20,parent=bar)
+    cyl("muzzle_ring",(0,1.32,0),0.09,0.1,M['dark'],rot=(math.pi/2,0,0),verts=18,parent=bar)
+    cyl("bore",(0,1.38,0),0.062,0.03,M['rubber'],rot=(math.pi/2,0,0),verts=16,parent=bar)
+    for i in range(4):
+        cyl("tube_ring",(0,0.25+i*0.3,0),0.083,0.05,M['dark'],rot=(math.pi/2,0,0),verts=18,parent=bar)
+    cyl("breech",(0,-0.08,0),0.1,0.22,M['dark'],rot=(math.pi/2,0,0),verts=16,parent=bar)
+    # bipod legs + traversing mechanism + sight
+    for s in (-1,1):
+        cyl("bipod_leg",(0.42*s,0.62,0.42),0.035,1.05,M['steel'],rot=(math.radians(24),0,s*math.radians(38)),verts=10,parent=root)
+        cyl("bipod_foot",(0.78*s,0.78,0.05),0.13,0.06,M['dark'],verts=14,parent=root)
+        cyl("leg_lock",(0.55*s,0.68,0.62),0.055,0.12,M['dark'],rot=(0,math.pi/2,0),verts=10,parent=root)
+    box("traverse",(0,0.52,0.78),(0.42,0.22,0.2),M['dark'],bevel=0.04,parent=root)
+    cyl("handwheel",(0.34,0.52,0.78),0.13,0.05,M['steel'],rot=(0,math.pi/2,0),verts=16,parent=root)
+    for k in range(4):
+        a=k*math.pi/2
+        box("handwheel_spoke",(0.37,0.52+math.cos(a)*0.09,0.78+math.sin(a)*0.09),(0.03,0.2,0.035),M['steel'],rot=(a,0,0),parent=root)
+    box("sight_unit",(-0.3,0.45,0.95),(0.16,0.22,0.2),M['dark'],bevel=0.03,parent=root)
+    cyl("sight_optic",(-0.3,0.58,1.02),0.04,0.16,M['glass'],rot=(math.pi/2,0,0),verts=12,parent=root)
+    box("team_stripe_tube",(0,0.35,0.32),(0.2,0.3,0.06),M['team'],rot=(math.radians(-58),0,0),parent=root)
+    # ammo: crates + bombs ready
+    for i,(x,y) in enumerate([(-1.05,-0.55),(-1.0,0.25),(1.1,-0.7)]):
+        box("ammo_crate",(x,y,0.28),(0.78,0.62,0.5),M['wood'],rot=(0,0,random.uniform(-0.12,0.12)),bevel=0.03,parent=root)
+        box("crate_lid",(x,y,0.56),(0.82,0.66,0.08),M['wood'],bevel=0.02,parent=root)
+        box("crate_strap",(x,y,0.32),(0.82,0.12,0.54),M['dark'],parent=root)
+    def bomb(x,y,z,tilt=0.0):
+        cyl("mortar_bomb",(x,y,z),0.062,0.34,M['armor2'],rot=(tilt,0,0),verts=16,parent=root)
+        cone("bomb_nose",(x,y+math.sin(tilt)*0.22,z+0.24),0.062,0.015,0.16,M['dark'],rot=(tilt,0,0),verts=16,parent=root)
+        cyl("bomb_fuze",(x,y+math.sin(tilt)*0.3,z+0.34),0.025,0.07,M['steel'],rot=(tilt,0,0),verts=10,parent=root)
+        for f in range(6):
+            a=f*math.pi/3
+            box("bomb_fin",(x+math.cos(a)*0.07,y+math.sin(a)*0.07,z-0.17),(0.02,0.09,0.13),M['dark'],rot=(0,0,a),parent=root)
+        cyl("bomb_band",(x,y,z+0.08),0.066,0.05,M['team'],rot=(tilt,0,0),verts=16,parent=root)
+    for i in range(5):
+        bomb(-0.75+i*0.24,-0.95,0.3)
+    bomb(0.72,0.15,0.32,tilt=0.35)
+    bomb(0.95,-0.15,0.3)
+    # two crew: gunner kneeling left, loader kneeling right holding bomb pose (rifle slung = no rifle)
+    soldier_parts(root,ox=-0.95,oy=-0.55,scale=0.97,pose='kneel',rifle=False)
+    soldier_parts(root,ox=0.95,oy=-0.62,scale=0.97,pose='kneel',rifle=False)
+    # sandbag arc front
+    for row in range(2):
+        for i in range(9):
+            a=math.radians(-55+i*13.75)
+            sphere("sandbag",(math.sin(a)*1.75,0.25+math.cos(a)*1.55,0.24+row*0.3),(0.3,0.2,0.17),
+                   M['sand'],root,seg=12,subdiv=0,jitter=0.02)
+    return root
+
+BUILDERS=[("fighter",fighter),("bomber",bomber),("drone",drone),("loitering",loitering),
+          ("supply_truck",supply_truck),("command",command),("minelayer",minelayer),
+          ("ew_vehicle",ew_vehicle),("radar",radar),("hq",hq),
+          ("soldier",soldier),("mortar_team",mortar_team)]
+
+def export(name):
+    bpy.ops.object.select_all(action='SELECT')
+    path=os.path.join(OUT,name+".glb")
+    bpy.ops.export_scene.gltf(filepath=path,export_format='GLB',export_apply=True,
+                              export_yup=True,export_materials='EXPORT')
+    dg=bpy.context.evaluated_depsgraph_get(); tris=0
+    for o in bpy.context.scene.objects:
+        if o.type=='MESH':
+            me=o.evaluated_get(dg).to_mesh()
+            me.calc_loop_triangles(); tris+=len(me.loop_triangles)
+    print(f"RESULT {name} tris={tris} size={os.path.getsize(path)}")
+    return tris
+
+mats()
+_only=sys.argv[sys.argv.index('--')+1:] if '--' in sys.argv else []
+for name,fn in BUILDERS:
+    if _only and name not in _only: continue
+    fn(); export(name)
+print("ALL_DONE")

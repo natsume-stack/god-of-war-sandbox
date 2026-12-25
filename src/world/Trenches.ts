@@ -354,4 +354,46 @@ export function buildTrenchVisuals(group: THREE.Group, heightAt: (x:number,z:num
     scopeMesh.instanceMatrix.needsUpdate = true;
     group.add(scopeMesh);
   }
+
+  // --- 壕内塌方土堆 + 排水集水坑（炮击震塌壕壁、雨水汇集的物理痕迹） ---
+  {
+    const slumpGeo = new THREE.IcosahedronGeometry(1, 1);
+    const slumpMat = pbrMaterial('mud', { seed: seed + 61, repeat: 1, color: 0x6a5c48, roughness: 0.82 });
+    slumpMat.envMapIntensity = 0.45; slumpMat.aoMapIntensity = 0.8;
+    const slumps: { x:number;y:number;z:number;ry:number;s:number }[] = [];
+    const sumps: { x:number;y:number;z:number;ry:number;s:number }[] = [];
+    for (const line of TRENCH_LINES) {
+      for (let x = -292; x <= 292; x += 7) {
+        const px = x + (rng() - 0.5) * 5;
+        const pz = lineZ(line, px) + (rng() - 0.5) * 2.2;
+        if (rng() < 0.34) slumps.push({ x: px, y: heightAt(px, pz) + 0.32, z: pz, ry: rng() * 6.28, s: 0.8 + rng() * 1.5 });
+        if (rng() < 0.16) sumps.push({ x: px, y: heightAt(px, pz) + 0.1, z: pz, ry: rng() * 6.28, s: 0.7 + rng() * 0.8 });
+      }
+    }
+    const slumpMesh = new THREE.InstancedMesh(slumpGeo, slumpMat, Math.max(1, slumps.length));
+    slumps.forEach((s, i) => {
+      dummy.position.set(s.x, s.y, s.z);
+      dummy.rotation.set(0, s.ry, 0);
+      dummy.scale.set(s.s * 1.5, s.s * 0.62, s.s);
+      dummy.updateMatrix(); slumpMesh.setMatrixAt(i, dummy.matrix);
+    });
+    slumpMesh.count = slumps.length;
+    slumpMesh.instanceMatrix.needsUpdate = true;
+    slumpMesh.receiveShadow = true;
+    group.add(slumpMesh);
+    // 集水坑：深色水面高反射，与壕底积水同源但更深更暗
+    const sumpGeo = new THREE.CircleGeometry(1, 14); sumpGeo.rotateX(-Math.PI / 2);
+    const sumpMat = new THREE.MeshStandardMaterial({ color: 0x222e33, roughness: 0.04, metalness: 0,
+      envMapIntensity: 1.9, transparent: true, opacity: 0.92, polygonOffset: true, polygonOffsetFactor: -2 });
+    const sumpMesh = new THREE.InstancedMesh(sumpGeo, sumpMat, Math.max(1, sumps.length));
+    sumps.forEach((s, i) => {
+      dummy.position.set(s.x, s.y, s.z);
+      dummy.rotation.set(0, s.ry, 0);
+      dummy.scale.set(1.9 * s.s, 1, 1.05 * s.s);
+      dummy.updateMatrix(); sumpMesh.setMatrixAt(i, dummy.matrix);
+    });
+    sumpMesh.count = sumps.length;
+    sumpMesh.instanceMatrix.needsUpdate = true;
+    group.add(sumpMesh);
+  }
 }

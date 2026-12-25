@@ -173,6 +173,30 @@ function cone(r: number, h: number, seg: number, m: THREE.Material, x=0, y=0, z=
 
 function accent(team: Team): number { return TEAM_COLOR[team]; }
 
+// ===== 双方皮肤（程序化模型，与 ModelLoader.TEAM_SKIN 同口径）=====
+// 蓝方北约深绿多地形迷彩 + 蓝标识；红方俄式橄榄黄/沙漠褐 + 红标识。
+// tint 乘在迷彩贴图上：蓝偏深绿灰、红偏暖沙黄，一眼分敌我但不荧光。
+const TEAM_SKIN_PROC = {
+  blue: {
+    camoKind: 'camoGreen' as MatKind, camoTint: 0xc9d8c8, camoTintDark: 0xaebfae,
+    uniform: 0x5d7156, uniformAlt: 0x4e6248, gear: 0x44523e,
+    patchA: 0x42523c, patchB: 0x5a6a4c,
+    concrete: 0xdde3e0, concreteDark: 0xa8b0aa, aircraft: 0x8ca0ac, aircraftAlt: 0x9aa8a2,
+  },
+  red: {
+    camoKind: 'camoDesert' as MatKind, camoTint: 0xf2e2bc, camoTintDark: 0xe4d0a2,
+    uniform: 0x8a7a52, uniformAlt: 0x7a6a44, gear: 0x6a5c3c,
+    patchA: 0x77663f, patchB: 0x97855c,
+    concrete: 0xe9dfca, concreteDark: 0xb8aa90, aircraft: 0xa9a184, aircraftAlt: 0xb2a88e,
+  },
+} as const;
+function skinOf(team: Team) { return TEAM_SKIN_PROC[team]; }
+/** 队伍迷彩材质（dark=重型/装甲版深一档） */
+function teamCamo(team: Team, dark = false, metalness = 0.28): THREE.MeshStandardMaterial {
+  const s = skinOf(team);
+  return material(s.camoKind, dark ? s.camoTintDark : s.camoTint, metalness);
+}
+
 // 真实履带：链节 + 负重轮 + 托带轮 + 驱动轮
 function addRealTracks(g: THREE.Group, halfW: number, len: number, y: number, p: Parts) {
   p.tracks = []; p.wheelSpin = [];
@@ -232,7 +256,7 @@ function buildTank(def: UnitDef, team: Team, p: Parts): THREE.Group {
   const heavy = def.id === 'tank_heavy', light = def.id === 'tank_light';
   const scale = heavy ? 1.2 : light ? 0.86 : 1;
   g.scale.setScalar(scale);
-  const camo = material(heavy ? 'camoGreen' : 'camoDesert', heavy ? 0xe4ead6 : 0xf2e6c6, 0.3);
+  const camo = teamCamo(team, heavy, 0.3);
   const dark = material('metal', 0x59615a, 0.65);
   const rust = material('rust', 0x8a7355, 0.35);
 
@@ -317,8 +341,8 @@ function buildTank(def: UnitDef, team: Team, p: Parts): THREE.Group {
     g.add(l); p.lights.push(l);
   }
   // 近看细节：迷彩斑块（薄贴片打破整块涂装）、泥浆磨损带、原木/油桶/备履带
-  const patchA = flat(heavy ? 0x5d6b4c : 0x9a8a62, 0.58, 0.22);
-  const patchB = flat(heavy ? 0x77694e : 0x6e7258, 0.6, 0.2);
+  const patchA = flat(skinOf(team).patchA, 0.58, 0.22);
+  const patchB = flat(skinOf(team).patchB, 0.6, 0.2);
   const mud = flat(0x5c4c36, 0.95, 0.02);
   for (const s of [-1, 1]) {
     g.add(box(0.05, 0.42, 1.25, patchA, s*1.97, 1.42, 1.15));
@@ -347,7 +371,7 @@ function buildTank(def: UnitDef, team: Team, p: Parts): THREE.Group {
 function buildAPC(team: Team, p: Parts): THREE.Group {
   const g = new THREE.Group();
   const a = accent(team);
-  const camo = material('camoDesert', 0xf2e6c6, 0.22);
+  const camo = teamCamo(team, false, 0.22);
   const dark = material('metal', 0x535c54, 0.65);
   const tire = flat(0x33352f, 0.9, 0.02);
 
@@ -390,8 +414,8 @@ function buildAPC(team: Team, p: Parts): THREE.Group {
 function buildSoldier(def: UnitDef, team: Team, p: Parts): THREE.Group {
   const g = new THREE.Group();
   const a = accent(team);
-  const uniform = material('fabric', def.id==='sniper'?0x74846a:def.id==='at'?0x93835f:0x8b946f, 0.03);
-  const gear = material('fabric', 0x666e52, 0.03);
+  const uniform = material('fabric', def.id==='sniper'||def.id==='at' ? skinOf(team).uniformAlt : skinOf(team).uniform, 0.03);
+  const gear = material('fabric', skinOf(team).gear, 0.03);
   const skin = flat(0xb89978, 0.9, 0);
   const metal = material('metal', 0x5c625e, 0.65);
 
@@ -531,7 +555,7 @@ function buildInfantry(def: UnitDef, team: Team, p: Parts): THREE.Group {
 function buildSupportVehicle(def: UnitDef, team: Team, p: Parts): THREE.Group {
   const g = new THREE.Group();
   const a = accent(team);
-  const camo = material('camoGreen', 0xe4ead6, 0.28);
+  const camo = teamCamo(team, false, 0.28);
   const dark = material('metal', 0x535c54, 0.65);
   const rust = material('rust', 0x7a6a52, 0.3);
 
@@ -647,7 +671,7 @@ function buildSupportVehicle(def: UnitDef, team: Team, p: Parts): THREE.Group {
 function buildIFV(team: Team, p: Parts): THREE.Group {
   const g = new THREE.Group();
   const a = accent(team);
-  const camo = material('camoGreen', 0xe4ead6, 0.3);
+  const camo = teamCamo(team, false, 0.3);
   const dark = material('metal', 0x535c54, 0.65);
   g.add(rbox(3.2, 0.95, 5.0, camo, 0, 1.3, 0, 2, 0.08));
   const glacis = rbox(3.0, 0.6, 1.4, camo, 0, 1.55, 2.15, 2, 0.08);
@@ -690,7 +714,7 @@ function buildIFV(team: Team, p: Parts): THREE.Group {
 function buildRecon(team: Team, p: Parts): THREE.Group {
   const g = new THREE.Group();
   const a = accent(team);
-  const camo = material('camoDesert', 0xf2e6c6, 0.24);
+  const camo = teamCamo(team, false, 0.24);
   const dark = material('metal', 0x535c54, 0.65);
   const tire = flat(0x33352f, 0.9, 0.02);
   const glass = flat(0x1d4e68, 0.1, 0.15);
@@ -735,7 +759,7 @@ function buildRecon(team: Team, p: Parts): THREE.Group {
 function truckBase(team: Team, p: Parts, armored: boolean): { g: THREE.Group; a: number; camo: THREE.Material; dark: THREE.Material } {
   const g = new THREE.Group();
   const a = accent(team);
-  const camo = material(armored ? 'camoGreen' : 'camoDesert', armored ? 0xe4ead6 : 0xf2e6c6, 0.26);
+  const camo = teamCamo(team, armored, 0.26);
   const dark = material('metal', 0x535c54, 0.65);
   const tire = flat(0x33352f, 0.9, 0.02);
   g.add(rbox(2.6, 0.5, 6.2, dark, 0, 1.0, 0, 2, 0.06)); // 车架
@@ -762,8 +786,8 @@ function truckBase(team: Team, p: Parts, armored: boolean): { g: THREE.Group; a:
 function buildSupplyTruck(team: Team, p: Parts): THREE.Group {
   const { g, a, camo, dark } = truckBase(team, p, false);
   // 篷布货厢（弧顶近似：盒体 + 顶部圆柱段）
-  g.add(rbox(2.7, 1.7, 3.9, material('fabric', 0x9aa37e, 0.03), 0, 2.15, -1.15, 3, 0.18));
-  const roof = cyl(1.35, 1.35, 3.9, 14, material('fabric', 0x878f6a, 0.03), 0, 2.95, -1.15);
+  g.add(rbox(2.7, 1.7, 3.9, material('fabric', skinOf(team).uniform, 0.03), 0, 2.15, -1.15, 3, 0.18));
+  const roof = cyl(1.35, 1.35, 3.9, 14, material('fabric', skinOf(team).gear, 0.03), 0, 2.95, -1.15);
   roof.rotation.x = Math.PI / 2; roof.scale.z = 0.38; g.add(roof); // 压扁成弧顶
   for (let i = 0; i < 4; i++) g.add(box(2.76, 0.08, 0.1, dark, 0, 2.5, -2.75 + i * 1.05)); // 篷布绑带
   // 尾部敞开的补给物资：板条箱 + 油桶
@@ -848,7 +872,7 @@ function buildMinelayer(team: Team, p: Parts): THREE.Group {
 function buildAircraft(def: UnitDef, team: Team, p: Parts): THREE.Group {
   const g = new THREE.Group();
   const a = accent(team);
-  const bodyMat = material('metal', def.id==='bomber'?0xb0ac96:0x93a5ae, 0.55);
+  const bodyMat = material('metal', def.id==='bomber' ? skinOf(team).aircraftAlt : skinOf(team).aircraft, 0.55);
   const dark = material('metal', 0x4d585e, 0.7);
   const glass = glassMat();
 
@@ -1023,8 +1047,8 @@ function buildAircraft(def: UnitDef, team: Team, p: Parts): THREE.Group {
 function buildStructure(def: UnitDef, team: Team, p: Parts): THREE.Group {
   const g = new THREE.Group();
   const a = accent(team);
-  const concrete = material('concrete', 0xe8e6da, 0.02);
-  const darkConcrete = material('concrete', 0xaeada2, 0.02);
+  const concrete = material('concrete', skinOf(team).concrete, 0.02);
+  const darkConcrete = material('concrete', skinOf(team).concreteDark, 0.02);
   const metal = material('metal', 0x7e8a86, 0.7);
   const rust = material('rust', 0x8a7355, 0.3);
 
@@ -1204,9 +1228,15 @@ export function buildModel(def: UnitDef, team: Team): BuiltModel {
       }
       if (cloned.rotor) p.rotor = cloned.rotor;
       if (cloned.tailRotor) p.tailRotor = cloned.tailRotor;
+      if (cloned.radar) p.radar = cloned.radar;
+      // 步兵 GLB 整组作班组根节点，卧倒/行进 bob 动画照常（成员相位差无从拆分，留空）
+      if (def.category === 'infantry' || def.id === 'engineer') p.squad = group;
       // GLB 不做静态合并（保留 Blender 材质/节点结构）；接触阴影与程序化版一致
       if (def.category !== 'aircraft') {
-        const [cw, cd] = def.category === 'structure' ? [9.5, 9.5] : [7.2, 8.6];
+        const [cw, cd] = def.id === 'hq' ? [14, 11]
+          : def.category === 'structure' ? [9.5, 9.5]
+          : def.category === 'infantry' || def.id === 'engineer' ? [5.2, 4.4]
+          : [7.2, 8.6];
         group.add(contactShadow(cw, cd, def.category === 'structure' ? 0.26 : 0.19));
       }
       return { group, parts: p };

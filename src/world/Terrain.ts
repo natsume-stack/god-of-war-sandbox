@@ -11,9 +11,17 @@ export const FIELD_SIZE = 640;
 // 256 段（2.5m 网格）配合预计算高度查表
 export const TERRAIN_SEG = 256; // AAA：网格加密，壕沟/河岸/道路轮廓更锐
 
+export type SurfaceKind = 'road' | 'mud' | 'water' | 'field' | 'forest' | 'urban' | 'grass';
+
 export interface TerrainData {
   mesh: THREE.Mesh;
   heightAt: (x: number, z: number) => number;
+  /** 地表物理查询（供移动减速/扬尘/履带痕接线）：按优先级判定，见 surfaceAt 规则 */
+  surfaceAt: (x: number, z: number) => SurfaceKind;
+  /** 坡度角（弧度，0=平地）；由 heightAt 梯度求得，含桥面 */
+  slopeAt: (x: number, z: number) => number;
+  /** 土壤湿度 0..1（河距/沼泽/低洼/噪声），泥泞与尘土分布的共同依据 */
+  moistureAt: (x: number, z: number) => number;
   group: THREE.Group;
   water: THREE.Mesh;
   /** 地标坐标（供小地图/任务标记接线，可选使用） */
@@ -61,6 +69,44 @@ function fieldLaneAt(x: number, z: number): number {
   return 1 - sstep(1.15, 3.1, d);
 }
 
+
+/** 土壤湿度场：近河/沼泽/低洼处湿，高地/焦土干；噪声打破等值线。y 可选（省一次高度查询） */
+export function moistureAt(x: number, z: number, seed: number, y?: number): number {
+  const dRiver = Math.abs(x - riverCenterX(z));
+  const bm = biomeAt(x, z, seed);
+  let m = 0.34
+    + (1 - sstep(12, 92, dRiver)) * 0.52
+    + bm.marsh * 0.34
+    + bm.field * 0.10
+    - bm.highland * 0.30
+    - bm.scorched * 0.16
+    - bm.urban * 0.08
+    + (fbm(x / 118 + 31, z / 118 + 14, seed + 911, 3) - 0.5) * 0.42
+    + (fbm(x / 34 + 7, z / 34 + 23, seed + 929, 2) - 0.5) * 0.20;
+  if (y !== undefined) m += (1 - sstep(-1.5, 4.5, y)) * 0.22 - sstep(7, 16, y) * 0.20;
+  return THREE.MathUtils.clamp(m, 0, 1);
+}
+
+/** 侵蚀冲沟掩码：fbm 等值线附近的蜿蜒沟道，坡地/高地/河谷侧壁最强，道路城镇麦田内抑制 */
+export function gullyAt(x: number, z: number, seed: number): number {
+  const bm = biomeAt(x, z, seed);
+  const n = fbm(x / 58 + 41, z / 58 + 19, seed + 941, 3);
+  const channel = Math.pow(1 - Math.abs(n * 2 - 1), 9);
+  const n2 = fbm(x / 23 + 13, z / 23 + 37, seed + 953, 2);
+  const branch = Math.pow(1 - Math.abs(n2 * 2 - 1), 14) * 0.6;
+  const dRiver = Math.abs(x - riverCenterX(z));
+  const slopeZone = Math.max(bm.highland, (1 - sstep(16, 46, dRiver)) * 0.8, bm.forest * 0.55);
+  const suppress = (1 - bm.urban * 0.92) * (1 - bm.field * 0.78) * sstep(3.2, 8, roadDistance(x, z));
+  return THREE.MathUtils.clamp(Math.max(channel, branch) * slopeZone * suppress * 1.6, 0, 1);
+}
+
+/** 麦田排水沟距离（田块边界沟渠线），供高度下切与沟内积水共用 */
+function ditchDistance(x: number, z: number): number {
+  let d = Infinity;
+  for (const lx of [126, 178, 216]) d = Math.min(d, Math.abs(x - lx));
+  for (const lz of [-170, -114, -58, 58, 114, 170]) d = Math.min(d, Math.abs(z - lz));
+  return d;
+}
 
 // ===== 地貌分区（Biome）=====
 // 战场不是一整块草地：中央焦土无人区、两侧农田、沿河沼泽、后方城镇废墟、最外侧山地与森林。
@@ -128,6 +174,26 @@ function makeHeightFn(seed: number): (x: number, z: number) => number {
     h -= b.marsh * 1.6;
     // 中央焦土带微起伏（弹坑群的宏观波浪）
     h += b.scorched * fbm(nx * 26, nz * 26, seed + 606, 2) * 0.55;
+    // 微地貌（真实物理世界）：侵蚀冲沟下切 + 沟肩堆积、麦田排水沟/田埂、河岸阶地、微起伏
+    const gul = gullyAt(x, z, seed);
+    h -= gul * 0.85;
+    h += Math.pow(gul, 0.5) * (1 - gul) * 0.22; // 沟肩冲积微隆
+    if (b.field > 0.25) {
+      const dd = ditchDistance(x, z);
+      h -= Math.exp(-(dd * dd) / 2.6) * 0.42 * b.field;                 // 排水沟下切
+      h += Math.exp(-Math.pow(dd - 2.6, 2) / 1.8) * 0.16 * b.field;     // 田埂隆起
+      // 耕作垄沟宏观波浪（与片元垄纹同向，2.2m 周期在 2.5m 网格上只留低频包络）
+      h += Math.sin(x * 0.9) * 0.05 * b.field;
+    }
+    // 河岸阶地/陡坎：洪泛区两级台地，滩涂向河心缓降
+    if (distToRiver > 12 && distToRiver < 52) {
+      const terr = (1 - sstep(38, 52, distToRiver)) * sstep(12, 17, distToRiver);
+      const stepped = Math.round(h / 1.15) * 1.15;
+      h = h + (stepped - h) * terr * 0.42;
+      h -= (1 - sstep(13, 30, distToRiver)) * 0.55; // 滩涂湿泥带下洼
+    }
+    // 草原微起伏（土丘/兽径级 0.1m），城镇道路压平区抑制
+    h += fbm(nx * 90, nz * 90, seed + 967, 2) * 0.14 * (1 - flat) * (1 - b.scorched * 0.6);
     // 道路走廊压平：路面贴合缓坡，桥头引道抬升到桥面高度附近
     const rd = roadDistance(x, z);
     if (rd < 15) {
@@ -136,6 +202,10 @@ function makeHeightFn(seed: number): (x: number, z: number) => number {
       // 河段不压平（桥面架空），只压两岸引道
       const riverMask = sstep(16, 30, distToRiver);
       h = h + (roadH - h) * k * 0.82 * riverMask;
+      // 路面物理剖面：中央路拱 + 双轮辙下陷（雨季泥辙，车辆陷入感的来源）
+      const crown = Math.exp(-(rd * rd) / 7.5) * 0.07;
+      const rutCut = Math.exp(-Math.pow(rd - 1.02, 2) / 0.16) * 0.11;
+      h += (crown - rutCut) * riverMask * (1 - sstep(3.4, 5.5, rd));
     }
     // HQ 与补给区台地
     for (const sgn of [1, -1]) {
@@ -212,6 +282,12 @@ function splatAt(x: number, z: number, y: number, heightAt: (x:number,z:number)=
   blendTo([0.02, 0.96, 0.02, 0], (1 - sstep(2.2, 4.1, dRoad)) * 0.96);
   // 战壕泥泞最后叠加
   blendTo([0.04, 0.96, 0, 0], trMud);
+  // 物理地表：湿泥（低洼/近河）转泥土权重、冲沟裸土、陡坡岩层露头
+  const moist = moistureAt(x, z, seed, y);
+  blendTo([0.10, 0.86, 0, 0.04], sstep(0.62, 0.88, moist) * (1 - bm.field * 0.55) * 0.8);
+  blendTo([0.06, 0.88, 0.06, 0], gullyAt(x, z, seed) * 0.9);
+  const strata = sstep(0.42, 0.95, slope) * (0.45 + bm.highland * 0.55);
+  blendTo([0.08, 0.16, 0.76, 0], strata * 0.8);
 
   w[0] = THREE.MathUtils.clamp(w[0] + (fine - 0.5) * 0.07, 0, 1);
   const sum = Math.max(1e-5, w[0] + w[1] + w[2] + w[3]);
@@ -233,6 +309,8 @@ export function createTerrain(scene: THREE.Scene, seed = 1337): TerrainData {
   const tint = new Float32Array(pos.count * 3);
   // aInfo: x=麦田权重 y=焦土权重 z=道路核心 w=双车辙强度（片元级细节，避免顶点条纹）
   const aInfo = new Float32Array(pos.count * 4);
+  // aInfo2: x=湿度 y=冲沟 z=干燥尘土 w=岩层露头（片元物理地表：湿泥反光/尘土哑光/沟土/岩层条带）
+  const aInfo2 = new Float32Array(pos.count * 4);
 
   for (let i = 0; i < pos.count; i++) {
     const x = pos.getX(i), z = pos.getZ(i), y = heightAt(x, z);
@@ -281,10 +359,17 @@ export function createTerrain(scene: THREE.Scene, seed = 1337): TerrainData {
 
     const rut = Math.exp(-Math.pow((Math.abs(dRoad) - 1.02) / 0.38, 2)) * roadCore;
     aInfo[i*4] = b.field; aInfo[i*4+1] = b.scorched; aInfo[i*4+2] = roadCore; aInfo[i*4+3] = rut;
+    const moist = moistureAt(x, z, seed, y);
+    const slopeHere = Math.abs(heightAt(x + 1.6, z) - y) + Math.abs(heightAt(x, z + 1.6) - y);
+    aInfo2[i*4] = moist;
+    aInfo2[i*4+1] = gullyAt(x, z, seed);
+    aInfo2[i*4+2] = (1 - sstep(0.22, 0.45, moist)) * (1 - b.marsh) * (0.35 + b.scorched * 0.65 + b.highland * 0.3);
+    aInfo2[i*4+3] = sstep(0.5, 1.15, slopeHere) * (0.4 + b.highland * 0.6);
   }
   geo.setAttribute('splat', new THREE.BufferAttribute(splat, 4));
   geo.setAttribute('tint', new THREE.BufferAttribute(tint, 3));
   geo.setAttribute('aInfo', new THREE.BufferAttribute(aInfo, 4));
+  geo.setAttribute('aInfo2', new THREE.BufferAttribute(aInfo2, 4));
   geo.computeVertexNormals();
 
   // 获取四种 PBR 纹理集
@@ -321,9 +406,12 @@ export function createTerrain(scene: THREE.Scene, seed = 1337): TerrainData {
         attribute vec4 splat;
         attribute vec3 tint;
         attribute vec4 aInfo;
+        attribute vec4 aInfo2;
+        varying vec4 vInfo2;
         varying vec4 vSplat;
         varying vec3 vTint;
         varying vec4 vInfo;
+        varying vec4 vInfo2;
         varying vec2 vWorldUv;
         varying vec3 vWPos;
       `)
@@ -331,6 +419,7 @@ export function createTerrain(scene: THREE.Scene, seed = 1337): TerrainData {
         vSplat = splat;
         vTint = tint;
         vInfo = aInfo;
+        vInfo2 = aInfo2;
         vWorldUv = uv;
         vWPos = (modelMatrix * vec4(position, 1.0)).xyz;
       `);
@@ -387,6 +476,14 @@ export function createTerrain(scene: THREE.Scene, seed = 1337): TerrainData {
         vec3 roadCol = vec3(0.42, 0.38, 0.30) * (0.86 + detail.g * 0.28);
         col = mix(col, roadCol, vInfo.z * 0.88);
         col *= 1.0 - vInfo.w * 0.36;
+        // 物理地表：湿泥深色饱和、干燥尘土 pale 哑光、冲沟裸土、岩层水平条带
+        float wetSoil = smoothstep(0.58, 0.9, vInfo2.x) * (1.0 - vInfo.x * 0.5);
+        col = mix(col, vec3(0.20, 0.17, 0.13) * (0.8 + detail.g * 0.4), wetSoil * 0.62);
+        float dust = clamp(vInfo2.z, 0.0, 1.0) * smoothstep(0.42, 0.75, cnoise(vWPos.xz * 0.03 + 27.0));
+        col = mix(col, vec3(0.58, 0.52, 0.40), dust * 0.42);
+        col = mix(col, vec3(0.34, 0.28, 0.20) * (0.75 + detail.r * 0.5), vInfo2.y * 0.78);
+        float strataBand = 0.5 + 0.5 * sin(vWPos.y * 2.4 + cnoise(vWPos.xz * 0.05) * 3.0);
+        col = mix(col, mix(vec3(0.36, 0.35, 0.33), vec3(0.52, 0.48, 0.42), strataBand), vInfo2.w * s.z * 0.85);
         // 轻微降饱和，自然橄榄而非荧光绿
         float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
         col = mix(vec3(lum), col, 1.03); // 直渲也保饱和，不洗白
@@ -398,7 +495,8 @@ export function createTerrain(scene: THREE.Scene, seed = 1337): TerrainData {
         diffuseColor.rgb *= mix(1.0, 0.92, shade);
         diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.97, 0.99, 1.04), shade * 0.3);
         // 湿润度：河岸沙/泥 + 车辙更湿，供粗糙度阶段使用（道路核心保持干土哑光）
-        float gWet = clamp(s.w * 0.72 + s.y * 0.34 + vInfo.w * 0.38 - vInfo.z * 0.22, 0.0, 1.0);
+        float gWet = clamp(s.w * 0.72 + s.y * 0.34 + vInfo.w * 0.38 - vInfo.z * 0.22
+          + wetSoil * 0.85 + vInfo2.y * vInfo2.x * 0.4 - dust * 0.5, 0.0, 1.0);
         float gScorch = vInfo.y * s.y;
       `)
       .replace('#include <roughnessmap_fragment>', `
@@ -479,6 +577,7 @@ export function createTerrain(scene: THREE.Scene, seed = 1337): TerrainData {
   addRocks(group, heightAt, seed, rng);
   addCraters(group, heightAt, seed, rng);
   addGroundDetail(group, heightAt, seed, rng);
+  addRealismDetail(group, heightAt, seed, rng);
   addRoadMarkings(group, heightAt, seed);
   addBackdrop(group, seed, rng);
   buildTrenchVisuals(group, heightAt, seed);
@@ -493,8 +592,30 @@ export function createTerrain(scene: THREE.Scene, seed = 1337): TerrainData {
     if (Math.abs(z - BRIDGE_Z) < 5.5 && Math.abs(x - bridgeCx) < 54) return Math.max(h, deckY);
     return h;
   };
+  const slopeAt = (x: number, z: number): number => {
+    const e = 1.6;
+    const gx = (heightWithBridge(x + e, z) - heightWithBridge(x - e, z)) / (2 * e);
+    const gz = (heightWithBridge(x, z + e) - heightWithBridge(x, z - e)) / (2 * e);
+    return Math.atan(Math.hypot(gx, gz));
+  };
+  // 地表判定优先级：桥面/道路 > 河水 > 泥泞(壕沟/高湿/沼泽) > 城镇 > 麦田 > 林地 > 草地
+  const surfaceAt = (x: number, z: number): SurfaceKind => {
+    const onBridge = Math.abs(z - BRIDGE_Z) < 5.5 && Math.abs(x - bridgeCx) < 54;
+    if (onBridge || roadDistance(x, z) < 3.2) return 'road';
+    const dRiver = Math.abs(x - riverCenterX(z));
+    if (dRiver < 12.5) return 'water';
+    const y = heightAt(x, z);
+    const bm = biomeAt(x, z, seed);
+    if (trenchMudAt(x, z) > 0.45 || bm.marsh > 0.45 || moistureAt(x, z, seed, y) > 0.74) return 'mud';
+    if (bm.urban > 0.45) return 'urban';
+    if (bm.field > 0.45) return 'field';
+    if (bm.forest > 0.5 && bm.scorched < 0.4) return 'forest';
+    return 'grass';
+  };
   return {
     mesh, heightAt: heightWithBridge, group, water,
+    surfaceAt, slopeAt,
+    moistureAt: (x: number, z: number) => moistureAt(x, z, seed, heightAt(x, z)),
     landmarks: { bridge: { x: riverCenterX(BRIDGE_Z), z: BRIDGE_Z }, riverX: riverCenterX },
   };
 }
@@ -1129,15 +1250,19 @@ function addCraters(group: THREE.Group, heightAt:(x:number,z:number)=>number, se
   const UP = new THREE.Vector3(0, 1, 0);
   let placed = 0, guard = 0, clodCount = 0;
   const CLOD_CAP = LOW_DETAIL ? 1800 : 3200;
-  type Cluster = { x:number; z:number; spread:number; weight:number };
+  // 炮击散布规律：落点呈椭圆散布带——距离散布（射向）约为方向散布的 3~4 倍，
+  // 射向以南北对射为主（双方炮兵纵深），带随机偏角；簇内高斯分布中心密边缘疏
+  type Cluster = { x:number; z:number; spread:number; weight:number; ang:number; elong:number };
   const clusters: Cluster[] = [];
   for (let i = 0; i < 30; i++) clusters.push({
     x: (rng() - 0.5) * 520, z: (rng() - 0.5) * 132,
     spread: 13 + rng() * 38, weight: 0.35 + Math.pow(rng(), 2) * 2.4,
+    ang: (rng() - 0.5) * 0.9, elong: 2.6 + rng() * 1.6,
   });
   for (let i = 0; i < 12; i++) clusters.push({
     x: (rng() - 0.5) * 310, z: (rng() > 0.5 ? 1 : -1) * (198 + rng() * 82),
     spread: 16 + rng() * 34, weight: 0.3 + rng() * 1.1,
+    ang: (rng() - 0.5) * 1.2, elong: 2.4 + rng() * 1.5,
   });
   const totalWeight = clusters.reduce((sum, c) => sum + c.weight, 0);
   const pickCluster = () => {
@@ -1150,8 +1275,11 @@ function addCraters(group: THREE.Group, heightAt:(x:number,z:number)=>number, se
     // 12% 孤立散坑，其余成簇；簇内用三角分布形成中心密、边缘疏
     const isolated = rng() < 0.12;
     const c = pickCluster();
-    const x = isolated ? (rng() - 0.5) * 590 : c.x + (rng() + rng() - 1) * c.spread;
-    const z = isolated ? (rng() > 0.5 ? 1 : -1) * rng() * 285 : c.z + (rng() + rng() - 1) * c.spread * 0.72;
+    // 高斯近似（Irwin-Hall）沿射向拉长：u=射向偏移（长轴），v=横向偏移（短轴）
+    const gauss = () => (rng() + rng() + rng() - 1.5) / 1.5;
+    const u = gauss() * c.spread * c.elong * 0.62, vv = gauss() * c.spread * 0.62;
+    const x = isolated ? (rng() - 0.5) * 590 : c.x + Math.sin(c.ang) * u + Math.cos(c.ang) * vv;
+    const z = isolated ? (rng() > 0.5 ? 1 : -1) * rng() * 285 : c.z + Math.cos(c.ang) * u - Math.sin(c.ang) * vv;
     if (Math.abs(x) > 312 || Math.abs(z) > 312) continue;
     if (Math.abs(x - riverCenterX(z)) < 17) continue;
     const y = heightAt(x, z);
@@ -1489,6 +1617,218 @@ function addGroundDetail(group: THREE.Group, heightAt:(x:number,z:number)=>numbe
     feet.add(px,pz,dummy.matrix);
   }
   feet.build(group,'footprints');
+}
+
+
+/** 真实战场痕迹层：泥泞积水/尘土/岩层露头碎石裙/履带连通带/焦草过渡/散落装备/沟渠积水 */
+function addRealismDetail(group: THREE.Group, heightAt:(x:number,z:number)=>number, seed:number, rng:()=>number) {
+  const dummy = new THREE.Object3D();
+  const col = new THREE.Color();
+  const slopeOf = (x:number,z:number) => {
+    const e=1.8, y=heightAt(x,z);
+    return Math.hypot(heightAt(x+e,z)-heightAt(x-e,z), heightAt(x,z+e)-heightAt(x,z-e))/(2*e);
+  };
+
+  // 1) 泥泞区积水反光斑：只落在高湿低洼处，轮迹陷入的深色湿泥盘 + 天光反射
+  const mudPoolGeo = new THREE.CircleGeometry(1, 16); mudPoolGeo.rotateX(-Math.PI/2);
+  const mudPoolMat = new THREE.MeshStandardMaterial({ color:0x2c2a24, roughness:0.08, metalness:0,
+    envMapIntensity:1.5, transparent:true, opacity:0.86, depthWrite:false, polygonOffset:true, polygonOffsetFactor:-2 });
+  const mudPools = new ChunkedInstances(mudPoolGeo, mudPoolMat);
+  const MP = LOW_DETAIL?420:760; let mp=0, mg=0;
+  while (mp<MP && mg<MP*16) { mg++;
+    const x=(rng()-0.5)*620, z=(rng()-0.5)*620, y=heightAt(x,z);
+    if (Math.abs(x-riverCenterX(z))<14 || roadDistance(x,z)<3.6) continue;
+    if (moistureAt(x,z,seed,y)<0.68 || slopeOf(x,z)>0.16) continue;
+    const s=1.4+rng()*3.4;
+    dummy.position.set(x,y+0.05,z); dummy.rotation.set(0,rng()*6.28,0);
+    dummy.scale.set(s,1,s*(0.5+rng()*0.55)); dummy.updateMatrix();
+    mudPools.add(x,z,dummy.matrix); mp++;
+  }
+  mudPools.build(group,'mud-pools');
+
+  // 2) 干燥尘土斑：低湿高地/焦土的 pale 粉尘盘（哑光，与湿泥对照）
+  const dustMat = new THREE.MeshStandardMaterial({ color:0x9a8a6c, roughness:1, transparent:true,
+    opacity:0.34, depthWrite:false, polygonOffset:true, polygonOffsetFactor:-1 });
+  const dusts = new ChunkedInstances(mudPoolGeo, dustMat);
+  const DN = LOW_DETAIL?380:680; let dp=0, dg=0;
+  while (dp<DN && dg<DN*14) { dg++;
+    const x=(rng()-0.5)*620, z=(rng()-0.5)*620, y=heightAt(x,z);
+    if (Math.abs(x-riverCenterX(z))<15) continue;
+    const bm=biomeAt(x,z,seed);
+    if (moistureAt(x,z,seed,y)>0.4 || bm.marsh>0.25) continue;
+    const s=2+rng()*4.5;
+    dummy.position.set(x,y+0.045,z); dummy.rotation.set(0,rng()*6.28,0);
+    dummy.scale.set(s,1,s*(0.55+rng()*0.6)); dummy.updateMatrix();
+    dusts.add(x,z,dummy.matrix); dp++;
+  }
+  dusts.build(group,'dust-patches');
+
+  // 3) 岩石露头 + 碎石裙：陡坡处角砾岩块成簇，坡脚散落碎石（重力堆积）
+  const outcropGeo = new THREE.DodecahedronGeometry(1, 0);
+  const outcropMat = pbrMaterial('rock', { seed:seed+71, repeat:1, color:0x8f8b82, roughness:0.92 });
+  const outcrops = new ChunkedInstances(outcropGeo, outcropMat, true);
+  const scree = new ChunkedInstances(new THREE.DodecahedronGeometry(0.3,0),
+    new THREE.MeshStandardMaterial({ color:0xffffff, roughness:1, flatShading:true, envMapIntensity:0.25 }), true);
+  const ON = LOW_DETAIL?260:470; let op=0, og=0;
+  while (op<ON && og<ON*22) { og++;
+    const x=(rng()-0.5)*624, z=(rng()-0.5)*624, y=heightAt(x,z);
+    const sl=slopeOf(x,z);
+    if (sl<0.34 || Math.abs(x-riverCenterX(z))<13) continue;
+    const s=0.9+rng()*2.6;
+    dummy.position.set(x,y+s*0.18,z);
+    dummy.rotation.set(rng()*0.7,rng()*6.28,rng()*0.7);
+    dummy.scale.set(s,s*(0.5+rng()*0.45),s*(0.7+rng()*0.6)); dummy.updateMatrix();
+    const v=0.78+rng()*0.4; col.setRGB(v,v*0.98,v*0.94);
+    outcrops.add(x,z,dummy.matrix,col);
+    // 碎石裙：沿下坡方向散布 4~8 块小石
+    const e=2.2;
+    let gx=heightAt(x-e,z)-heightAt(x+e,z), gz=heightAt(x,z-e)-heightAt(x,z+e);
+    const gl=Math.hypot(gx,gz)||1; gx/=gl; gz/=gl;
+    const nS=4+Math.floor(rng()*5);
+    for (let i=0;i<nS;i++){
+      const d=s*(0.8+rng()*1.9), px=x+gx*d+(rng()-0.5)*2.4, pz=z+gz*d+(rng()-0.5)*2.4;
+      const ss=0.4+rng()*1.1;
+      dummy.position.set(px,heightAt(px,pz)+ss*0.1,pz);
+      dummy.rotation.set(rng()*3,rng()*6,rng()*3);
+      dummy.scale.set(ss,ss*0.55,ss); dummy.updateMatrix();
+      const vv=0.7+rng()*0.45; col.setRGB(vv,vv*0.97,vv*0.92);
+      scree.add(px,pz,dummy.matrix,col);
+    }
+    op++;
+  }
+  outcrops.build(group,'rock-outcrops');
+  scree.build(group,'scree-skirts');
+
+  // 4) 履带碾压连通带：道路→前沿壕/补给区/桥头的弧形双履带压痕（转弯处外侧更深）
+  const bandGeo = new THREE.PlaneGeometry(0.9, 3.2); bandGeo.rotateX(-Math.PI/2);
+  const bandMat = new THREE.MeshStandardMaterial({ color:0x2a2115, roughness:0.94, transparent:true,
+    opacity:0.62, depthWrite:false, polygonOffset:true, polygonOffsetFactor:-1 });
+  const bands = new ChunkedInstances(bandGeo, bandMat);
+  const routes: [number,number,number,number,number,number][] = [
+    // 起点(道路) 控制点 终点(阵地)
+    [36,150,-30,128,-110,104],[36,150,80,130,170,104],[36,-150,-30,-128,-110,-104],
+    [36,-150,80,-130,170,-104],[152,120,120,104,60,100],[152,-120,120,-104,60,-100],
+    [-128,60,-90,30,-40,8],[-128,-60,-90,-30,-40,-8],[36,240,80,252,118,262],
+    [36,-240,80,-252,118,-262],[152,200,140,170,90,160],[152,-200,140,-170,90,-160],
+    [-60,104,-70,60,-50,10],[90,-104,80,-60,60,-10],
+  ];
+  for (const [x0,z0,cx,cz,x1,z1] of routes) {
+    const steps = LOW_DETAIL?46:74;
+    for (let i=0;i<=steps;i++){
+      const tt=i/steps, mt=1-tt;
+      const x=mt*mt*x0+2*mt*tt*cx+tt*tt*x1, z=mt*mt*z0+2*mt*tt*cz+tt*tt*z1;
+      const dx=2*mt*(cx-x0)+2*tt*(x1-cx), dz=2*mt*(cz-z0)+2*tt*(z1-cz);
+      const ang=Math.atan2(dx,dz);
+      for (const off of [-1.08,1.08]){
+        const px=x+Math.cos(ang)*off+(rng()-0.5)*0.3, pz=z-Math.sin(ang)*off+(rng()-0.5)*0.3;
+        if (Math.abs(px-riverCenterX(pz))<15) continue;
+        dummy.position.set(px,heightAt(px,pz)+0.055,pz);
+        dummy.rotation.set(0,ang+(rng()-0.5)*0.06,0);
+        dummy.scale.set(1,1,0.85+rng()*0.5); dummy.updateMatrix();
+        bands.add(px,pz,dummy.matrix);
+      }
+    }
+  }
+  bands.build(group,'track-bands');
+
+  // 5) 烧焦植被过渡带：焦土边缘的炭化草簇（半焦黄→全黑梯度）
+  const charTuftGeo = new THREE.IcosahedronGeometry(0.6,0);
+  const charTuftMat = new THREE.MeshStandardMaterial({ color:0xffffff, roughness:1, flatShading:true, envMapIntensity:0.1 });
+  const charTufts = new ChunkedInstances(charTuftGeo, charTuftMat, true);
+  const CN = LOW_DETAIL?900:1600; let cp=0, cg=0;
+  while (cp<CN && cg<CN*16) { cg++;
+    const x=(rng()-0.5)*620, z=(rng()-0.5)*620;
+    const bm=biomeAt(x,z,seed);
+    const edge=4*bm.scorched*(1-bm.scorched);
+    if (edge<0.42 || Math.abs(x-riverCenterX(z))<15 || roadDistance(x,z)<4) continue;
+    const s=0.6+rng()*1.2;
+    dummy.position.set(x,heightAt(x,z)+s*0.2,z);
+    dummy.rotation.set(0,rng()*6.28,0);
+    dummy.scale.set(s,s*0.48,s); dummy.updateMatrix();
+    // 越深入焦土越黑，边缘保留焦黄
+    col.setHSL(0.09, 0.4*(1-bm.scorched), 0.05+0.16*(1-bm.scorched)*(0.6+rng()*0.7));
+    charTufts.add(x,z,dummy.matrix,col); cp++;
+  }
+  charTufts.build(group,'charred-tufts');
+
+  // 6) 散落装备：弹药箱/头盔/步枪小件，集中在壕线、道路与焦土（战斗遗留）
+  const spots: [number,number][] = [];
+  const SN2 = LOW_DETAIL?520:920; let sg2=0;
+  while (spots.length<SN2 && sg2<SN2*18) { sg2++;
+    const x=(rng()-0.5)*610, z=(rng()-0.5)*610;
+    const bm=biomeAt(x,z,seed);
+    const nearTrench = Math.min(...[104,160,216].map(v=>Math.abs(Math.abs(z)-v)))<9;
+    if (!nearTrench && bm.scorched<0.45 && roadDistance(x,z)>7) continue;
+    if (Math.abs(x-riverCenterX(z))<15) continue;
+    spots.push([x,z]);
+  }
+  const ammo = new ChunkedInstances(new THREE.BoxGeometry(0.62,0.34,0.42),
+    new THREE.MeshStandardMaterial({ color:0xffffff, roughness:0.78, metalness:0.25, envMapIntensity:0.55 }), true, false);
+  const helmetGeo = new THREE.SphereGeometry(0.21, 10, 6, 0, Math.PI*2, 0, Math.PI*0.55);
+  const helmets = new ChunkedInstances(helmetGeo,
+    new THREE.MeshStandardMaterial({ color:0xffffff, roughness:0.6, metalness:0.35, envMapIntensity:0.7, side:THREE.DoubleSide }), true, false);
+  const rifles = new ChunkedInstances(new THREE.BoxGeometry(0.07,0.09,1.05),
+    new THREE.MeshStandardMaterial({ color:0xffffff, roughness:0.72, metalness:0.3, envMapIntensity:0.5 }), true, false);
+  for (const [x,z] of spots) {
+    const y=heightAt(x,z), roll=rng();
+    dummy.rotation.set((rng()-0.5)*0.5, rng()*6.28, (rng()-0.5)*0.5);
+    if (roll<0.42) {
+      dummy.position.set(x,y+0.16,z); dummy.scale.setScalar(0.85+rng()*0.5);
+      col.setHex([0x5a6242,0x6d7248,0x4c5540,0x7a6a4a][Math.floor(rng()*4)]);
+      dummy.updateMatrix(); ammo.add(x,z,dummy.matrix,col);
+    } else if (roll<0.72) {
+      dummy.position.set(x,y+0.05,z); dummy.scale.set(1.15,0.8,1.3);
+      col.setHex([0x55604a,0x6a7055,0x7d7a68,0x4a5244][Math.floor(rng()*4)]);
+      dummy.updateMatrix(); helmets.add(x,z,dummy.matrix,col);
+    } else {
+      dummy.position.set(x,y+0.07,z); dummy.scale.setScalar(0.9+rng()*0.3);
+      col.setHex([0x3c3428,0x4a4034,0x2e2c28][Math.floor(rng()*3)]);
+      dummy.updateMatrix(); rifles.add(x,z,dummy.matrix,col);
+    }
+  }
+  ammo.build(group,'scattered-ammo');
+  helmets.build(group,'scattered-helmets');
+  rifles.build(group,'scattered-rifles');
+
+  // 7) 排水沟积水线：麦田沟渠内的窄反光水带（分段断续，低洼段才有水）
+  const ditchGeo = new THREE.PlaneGeometry(0.85, 5.5); ditchGeo.rotateX(-Math.PI/2);
+  const ditchMat = new THREE.MeshStandardMaterial({ color:0x35454a, roughness:0.06, metalness:0,
+    envMapIntensity:1.7, transparent:true, opacity:0.85, depthWrite:false, polygonOffset:true, polygonOffsetFactor:-2 });
+  const ditches = new ChunkedInstances(ditchGeo, ditchMat, false, false);
+  for (const lx of [126,178,216]) for (let z=-222; z<=222; z+=5.5) {
+    if (Math.abs(z)<42 || rng()<0.38) continue;
+    const y=heightAt(lx,z);
+    if (moistureAt(lx,z,seed,y)<0.42) continue;
+    dummy.position.set(lx,y+0.1,z); dummy.rotation.set(0,0,0); dummy.scale.set(1,1,1);
+    dummy.updateMatrix(); ditches.add(lx,z,dummy.matrix);
+  }
+  for (const lz of [-170,-114,-58,58,114,170]) for (let x=98; x<=248; x+=5.5) {
+    if (rng()<0.38) continue;
+    const y=heightAt(x,lz);
+    if (moistureAt(x,lz,seed,y)<0.42) continue;
+    dummy.position.set(x,y+0.1,lz); dummy.rotation.set(0,Math.PI/2,0); dummy.scale.set(1,1,1);
+    dummy.updateMatrix(); ditches.add(x,lz,dummy.matrix);
+  }
+  ditches.build(group,'ditch-water');
+
+  // 8) 冲沟裸土条：沿沟道方向的深色侵蚀带，方向取下坡梯度
+  const gullyGeo = new THREE.PlaneGeometry(1.5, 6.5); gullyGeo.rotateX(-Math.PI/2);
+  const gullyMat = new THREE.MeshStandardMaterial({ color:0x4a3d2c, roughness:0.96, transparent:true,
+    opacity:0.55, depthWrite:false, polygonOffset:true, polygonOffsetFactor:-1 });
+  const gullyStrips = new ChunkedInstances(gullyGeo, gullyMat);
+  const GN2 = LOW_DETAIL?340:600; let gp2=0, gg2=0;
+  while (gp2<GN2 && gg2<GN2*20) { gg2++;
+    const x=(rng()-0.5)*620, z=(rng()-0.5)*620;
+    if (gullyAt(x,z,seed)<0.34) continue;
+    const e=2.4;
+    const gx=heightAt(x-e,z)-heightAt(x+e,z), gz=heightAt(x,z-e)-heightAt(x,z+e);
+    if (Math.hypot(gx,gz)<0.05) continue;
+    dummy.position.set(x,heightAt(x,z)+0.06,z);
+    dummy.rotation.set(0,Math.atan2(gx,gz),0);
+    dummy.scale.set(0.8+rng()*0.9,1,0.8+rng()*0.8); dummy.updateMatrix();
+    gullyStrips.add(x,z,dummy.matrix); gp2++;
+  }
+  gullyStrips.build(group,'gully-strips');
 }
 
 /** 远景：双层山环大气透视（近环深蓝绿、远环浅蓝灰）+ 远处林线带 + 鸟群 */

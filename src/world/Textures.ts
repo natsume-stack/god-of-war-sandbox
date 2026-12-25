@@ -70,7 +70,9 @@ function heightField(kind: TexKind, x: number, y: number, seed: number): number 
     case 'sand':
       return 0.5 + Math.sin(nx*44+f1*4)*0.04 + (f1-0.5)*0.2 + (f2-0.5)*0.13;
     case 'rock':
-      return 0.5 + (ridged-0.5)*0.46 + (f1-0.5)*0.18 + (f3-0.5)*0.16 - crackField(nx,ny,seed+8)*0.2;
+      // 沉积岩层理：水平条带台阶 + 裂隙，坡面露头呈层状剥落
+      return 0.5 + (ridged-0.5)*0.4 + (f1-0.5)*0.16 + (f3-0.5)*0.14
+        + Math.sin(ny*46 + f1*5)*0.07 - crackField(nx,ny,seed+8)*0.2;
     case 'fabric':
       return 0.5 + (Math.sin(nx*300)+Math.sin(ny*300))*0.04 + (f1-0.5)*0.2;
   }
@@ -168,6 +170,21 @@ export function getPBR(kind: TexKind, seed = 1, repeat = 1): PBRSet {
       } else if (kind === 'metal') {
         const rivet = Math.hypot(((nx*8)%1)-0.5, ((ny*8)%1)-0.5);
         if (rivet < 0.09) col = mix3(col, pal.light, 0.5);
+      } else if (kind === 'rock') {
+        // 岩层条带色差：灰/褐/青灰互层，层理面略带铁锈色渗染
+        const band = 0.5 + 0.5*Math.sin(ny*46 + fbm(nx*4,ny*4,seed+77,2)*5);
+        col = mix3(col, band > 0.62 ? [128,116,100] : [96,102,104], 0.34);
+        if (fbm(nx*6,ny*6,seed+88,2) > 0.66) col = mix3(col, [122,94,70], 0.3);
+      } else if (kind === 'mud') {
+        // 湿泥：低洼积水暗斑 + 轮迹拖痕（方向性条纹），干湿对比拉开
+        const wet = fbm(nx*4.2,ny*4.2,seed+501,3);
+        if (wet > 0.52) col = mix3(col, [44,40,34], Math.min(0.62,(wet-0.52)*1.6));
+        const drag = Math.pow(Math.abs(Math.sin(nx*36 + fbm(nx*3,ny*3,seed+511,2)*7)), 8);
+        col = mix3(col, [52,46,38], drag*0.4);
+      } else if (kind === 'dirt') {
+        // 干土尘面：浅色粉尘浮层斑块，与湿泥形成干湿对照
+        const dustN = fbm(nx*3.6,ny*3.6,seed+521,3);
+        if (dustN > 0.55) col = mix3(col, [164,150,122], Math.min(0.45,(dustN-0.55)*1.2));
       } else if (kind === 'grass') {
         // 枯草斑块（低饱和干草黄，柔和混入）
         const dry = fbm(nx*3.4, ny*3.4, seed+401, 3);

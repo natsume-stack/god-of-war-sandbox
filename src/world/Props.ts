@@ -753,6 +753,51 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
   }
 
 
+  // ---------- 14a. 倒塌电线杆 + 断线（炮火毁伤：杆体横卧路边、断线垂落拖地） ----------
+  {
+    const fallen:{x:number;y:number;z:number;rx:number;ry:number;rz:number}[]=[];
+    const stumps:{x:number;y:number;z:number;rz:number;sy:number}[]=[];
+    const brokenPts:number[]=[];
+    const flines:[number,number,number,number][]=[[44,-290,44,290],[-260,9,240,9],[160,-230,160,230],[-120,-240,-120,240]];
+    for (const [x0,z0,x1,z1] of flines){
+      const len=Math.hypot(x1-x0,z1-z0), ang=Math.atan2(x1-x0,z1-z0);
+      for (let d=36;d<len;d+=52){
+        if (rng()<0.55) continue; // 多数杆完好（14 节），约四成半被炮火放倒
+        const x=x0+(x1-x0)*d/len+(rng()-0.5)*3, z=z0+(z1-z0)*d/len+(rng()-0.5)*3;
+        const riverX=-188+Math.sin((z/640+0.5)*5.2)*20+Math.sin(z*0.011)*7;
+        if (Math.abs(x-riverX)<22) continue;
+        const gy=heightAt(x,z);
+        const fallAng=ang+(rng()-0.5)*1.5; // 倒向随机偏离线路
+        const fx=Math.sin(fallAng), fz=Math.cos(fallAng);
+        // 横卧杆体：圆柱默认沿 Y，rx=90° 后沿 Z，再 ry 转倒向
+        fallen.push({x:x+fx*3.6, y:gy+0.24, z:z+fz*3.6, rx:Math.PI/2+(rng()-0.5)*0.06, ry:fallAng, rz:0});
+        // 残桩（断口参差）
+        stumps.push({x, y:gy+0.55, z, rz:(rng()-0.5)*0.24, sy:0.1+rng()*0.14});
+        // 断线：从残桩/邻杆垂落到地面再拖行一段（悬链近似 + 拖地段）
+        for (const off of [-1.4,1.4]){
+          const sx=x+Math.cos(ang)*off, sz=z-Math.sin(ang)*off;
+          const ex=x+fx*(6+rng()*7)+Math.cos(ang)*off*0.5, ez=z+fz*(6+rng()*7)-Math.sin(ang)*off*0.5;
+          const SEG=8;
+          for (let s2=0;s2<SEG;s2++){
+            const t0=s2/SEG, t1=(s2+1)/SEG;
+            const yAt=(tt:number)=>heightAt(sx+(ex-sx)*tt, sz+(ez-sz)*tt)+0.08+Math.pow(1-tt,2)*2.6;
+            brokenPts.push(sx+(ex-sx)*t0, yAt(t0), sz+(ez-sz)*t0,
+                           sx+(ex-sx)*t1, yAt(t1), sz+(ez-sz)*t1);
+          }
+        }
+      }
+    }
+    instanced(p, new THREE.CylinderGeometry(0.13,0.2,8.8,7), mat('dirt', seed+41, 0x5e4c32), fallen, true);
+    instanced(p, new THREE.CylinderGeometry(0.16,0.22,8.8,7), mat('dirt', seed+42, 0x6a5638), stumps);
+    if (brokenPts.length){
+      const bg=new THREE.BufferGeometry();
+      bg.setAttribute('position',new THREE.BufferAttribute(new Float32Array(brokenPts),3));
+      const bw=new THREE.LineSegments(bg,new THREE.LineBasicMaterial({ color:0x1e2226, transparent:true, opacity:0.9 }));
+      bw.name='broken-wires';
+      p.add(bw);
+    }
+  }
+
   // ---------- 14b. 街道家具：路灯/公交站/广告牌残骸/围墙栅栏 ----------
   {
     const lampPoles:{x:number;y:number;z:number;ry:number;rz:number}[]=[];
