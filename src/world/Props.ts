@@ -95,10 +95,10 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
   const mines: { x:number;y:number;z:number;s:number }[] = [];
   const markers: { x:number;y:number;z:number;rz:number }[] = [];
   for (const side of [1, -1]) {
-    for (let patch = 0; patch < 7; patch++) {
+    for (let patch = 0; patch < 5; patch++) {
       const cx = (rng() - 0.5) * (half * 1.5);
       const cz = side * (55 + rng() * 30);
-      for (let i = 0; i < 48; i++) {
+      for (let i = 0; i < 30; i++) {
         const x = cx + (rng()-.5) * 18, z = cz + (rng()-.5) * 14;
         if (trenchMudAt(x, z) > 0.4) continue;
         mines.push({ x, y: heightAt(x, z) + 0.1, z, s: 0.7 + rng()*0.6 });
@@ -121,10 +121,10 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
   const rubbleMat = mat('concrete', seed+5, 0xffffff);
   const walls: { x:number;y:number;z:number;ry:number;sx:number;sy:number;sz:number;color:number }[] = [];
   const rubble: { x:number;y:number;z:number;rx:number;ry:number;s:number;color:number }[] = [];
+  // 村落地标分区：西河岸两村 + 南/北城镇外缘各一，中央焦土与麦田腹地留空
   const villages = [
-    { cx: -half*0.55, cz: 30 }, { cx: half*0.5, cz: -25 },
-    { cx: -half*0.35, cz: -48 }, { cx: half*0.62, cz: 52 },
-    { cx: 0, cz: half*0.28 },
+    { cx: -half*0.48, cz: 138 }, { cx: -half*0.48, cz: -138 },
+    { cx: -half*0.30, cz: half*0.60 }, { cx: half*0.34, cz: -half*0.60 },
   ];
   for (const v of villages) {
     const n = 8 + Math.floor(rng()*5);
@@ -147,7 +147,7 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
         walls.push({ x: wx, y: gy + wh/2, z: wz, ry, sx: s.sx, sy: wh, sz: s.sz, color:[0xd6cdb8,0xc9b891,0xaaa99f,0x9c705c,0x6b6056][Math.floor(rng()*5)] });
       }
       // 碎石
-      for (let k = 0; k < 14; k++) {
+      for (let k = 0; k < 7; k++) {
         rubble.push({ x: bx+(rng()-.5)*w, y: gy+0.2, z: bz+(rng()-.5)*d, rx: rng()*3, ry: rng()*3, s: 0.5+rng()*1.2, color:[0xb7b0a0,0x9a9182,0x8a6d5b,0x5f574e][Math.floor(rng()*4)] });
       }
     }
@@ -159,7 +159,7 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
 
   // ---------- 4. 油罐（圆柱形储油设施） ----------
   const tanks: { x:number;y:number;z:number;s:number }[] = [];
-  for (const [cx, cz] of [[-half*0.7, -40], [half*0.68, 38], [-half*0.2, half*0.42]] as [number,number][]) {
+  for (const [cx, cz] of [[-half*0.42, half*0.72], [half*0.42, -half*0.72], [-half*0.42, -half*0.72]] as [number,number][]) { // 油罐归城镇区，中央/麦田留空
     for (let i = 0; i < 3; i++) {
       const x = cx + (i%2)*11, z = cz + Math.floor(i/2)*11;
       tanks.push({ x, y: heightAt(x,z)+2.1, z, s: 0.9+rng()*0.25 });
@@ -175,8 +175,11 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
 
   // ---------- 5. 坦克残骸（倾斜的燃烧残骸，静态） ----------
   const wrecks: { x:number;y:number;z:number;ry:number;rz:number;s:number }[] = [];
-  for (let i = 0; i < 48; i++) {
-    const x = (rng()-.5) * (half*1.7), z = (rng()-.5) * 200;
+  for (let i = 0; i < 26; i++) {
+    // 残骸沿南北主路/桥路/前沿带集中成叙事点，不全图均匀撒
+    const lane = rng();
+    const x = lane < 0.45 ? 36 + (rng()-.5)*56 : lane < 0.75 ? (rng()-.5)*(half*1.5) : (rng()-.5)*(half*1.6);
+    const z = lane < 0.45 ? (rng()-.5)*300 : lane < 0.75 ? (rng()-.5)*44 : (rng()>0.5?1:-1)*(78+rng()*36);
     if (trenchMudAt(x,z) > 0.5) continue;
     wrecks.push({ x, y: heightAt(x,z)+0.6, z, ry: rng()*6.28, rz: (rng()-.5)*0.35, s: 0.9+rng()*0.3 });
   }
@@ -204,9 +207,10 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
 
   // ---------- 6. 路障（混凝土块 + 木栅栏） ----------
   const barricades: { x:number;y:number;z:number;ry:number;s:number }[] = [];
-  for (let i = 0; i < 90; i++) {
-    const x = (rng()-.5)*(half*1.8);
-    const z = (rng()-.5) * 70;
+  for (let i = 0; i < 38; i++) {
+    const onMain = rng() < 0.6;
+    const x = onMain ? 36 + (rng()-.5)*16 : (rng()-.5)*(half*1.5);
+    const z = onMain ? (rng()-.5)*420 : (rng()>0.5?1:-1)*(196+rng()*52); // 主路+城镇口，焦土腹地留空
     if (trenchCoverAt(x,z) > 0.1) continue;
     barricades.push({ x, y: heightAt(x,z)+0.55, z, ry: rng()*6.28, s: 0.8+rng()*0.5 });
   }
@@ -237,7 +241,7 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
   // ---------- 8. 前沿沙袋机枪阵地（点缀战壕节点） ----------
   const sandbags: { x:number;y:number;z:number;ry:number;s:number }[] = [];
   for (const lineZ of [104,-104,160,-160]) {
-    for (let x = -half+50; x < half-50; x += 32) {
+    for (let x = -half+50; x < half-50; x += 52) { // 阵地成节点而非连续墙
       const z = lineZ + Math.sin(x*0.046)*6 + (lineZ>0?-4:4);
       for (let l = 0; l < 4; l++) for (let b = 0; b < 6; b++) {
         const bx = x + (b-2)*1.3 + (l%2)*0.6, bz = z + l*0.8;
@@ -462,7 +466,7 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
             townRoofProps.push({ x: tp.x, y: gy + hh + 0.85, z: tp.z, ry: rng() * 6.28, s: 0.8 + rng() * 0.5, color: pick([0x9aa39c, 0x8a7d68, 0x707a72]) });
           }
           // 楼周与街道瓦砾：沿墙根和外围散布，颜色混杂
-          const rubbleN = 20 + Math.floor(rng()*13);
+          const rubbleN = 10 + Math.floor(rng()*7);
           for (let k = 0; k < rubbleN; k++) {
             const edge = rng();
             const lx = edge < 0.62 ? (rng()<0.5?-1:1)*(w/2+rng()*2.6) : (rng()-.5)*(w+7);
@@ -626,8 +630,9 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
     instanced(p, roofGeo, roofMat, roofs.map(r=>({x:r.x,y:r.y,z:r.z,ry:r.ry,rz:r.rz,sx:r.sx,sy:r.sy,sz:r.sz,color:r.color})), true);
     // 干草垛（圆柱横卧）散布麦田
     const bales:{x:number;y:number;z:number;ry:number;s:number}[]=[];
-    for (let i=0;i<180;i++){
-      const x=118+rng()*118, z=(rng()>0.5?1:-1)*(52+rng()*150);
+    for (let i=0;i<88;i++){
+      const farm=spots[Math.floor(rng()*spots.length)];
+      const x=farm[0]+(rng()-0.5)*64, z=farm[1]+(rng()-0.5)*56; // 草垛绕农场成簇，麦田大面留金
       bales.push({x,y:heightAt(x,z)+0.95,z,ry:rng()*6.28,s:0.85+rng()*0.5});
     }
     const baleGeo=new THREE.CylinderGeometry(1.05,1.05,1.5,12); baleGeo.rotateZ(Math.PI/2);
@@ -669,7 +674,7 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
       instanced(p, new THREE.CylinderGeometry(3.2,3.2,4.0,16), mat('metal', seed+32, 0xaab2a4, 0.8),
         ot.map(t=>({x:t.x,y:t.y,z:t.z,sx:t.s,sy:t.s,sz:t.s})));
       const crates:{x:number;y:number;z:number;ry:number;s:number}[]=[];
-      for (let i=0;i<90;i++){
+      for (let i=0;i<52;i++){
         const x=cx+(rng()-0.5)*64, z=cz-side*rng()*26;
         crates.push({x,y:heightAt(x,z)+0.55,z,ry:rng()*6.28,s:0.8+rng()*0.9});
       }
@@ -681,8 +686,8 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
   // ---------- 13. 烧毁车辆（城镇街道+桥路+主干道） ----------
   {
     const cars:{x:number;y:number;z:number;ry:number;rz:number;s:number}[]=[];
-    const lanes:[number,number,number,number][]=[[36,-260,36,260],[-240,0,220,0],[-150,240,150,240],[-150,-240,150,-240],[152,-200,152,200]];
-    for (let i=0;i<64;i++){
+    const lanes:[number,number,number,number][]=[[36,-260,36,260],[-150,240,150,240],[-150,-240,150,-240]]; // 车辆残骸只在主路/城镇街道
+    for (let i=0;i<36;i++){
       const L=lanes[Math.floor(rng()*lanes.length)], t=rng();
       const x=L[0]+(L[2]-L[0])*t+(rng()-0.5)*5, z=L[1]+(L[3]-L[1])*t+(rng()-0.5)*5;
       const riverX=-188+Math.sin((z/640+0.5)*5.2)*20+Math.sin(z*0.011)*7;
@@ -808,12 +813,12 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
     const lampLines:[number,number,number,number,number][]=[
       // x0,z0,x1,z1, 侧向偏移
       [30,-262,30,262,0],[42,-262,42,262,0],[-160,233,160,233,0],[-160,-233,160,-233,0],
-      [-160,247,160,247,0],[-160,-247,160,-247,0],[-220,7,220,7,0],
+      [-160,247,160,247,0],[-160,-247,160,-247,0], // 桥路不设路灯：主路+城镇街道才有市政设施
     ];
     for(const [x0,z0,x1,z1] of lampLines){
       const len=Math.hypot(x1-x0,z1-z0), ang=Math.atan2(x1-x0,z1-z0);
       let k=0;
-      for(let d=16;d<len-8;d+=30,k++){
+      for(let d=16;d<len-8;d+=44,k++){
         if(rng()<0.22) continue; // 战损缺失
         const x=x0+(x1-x0)*d/len, z=z0+(z1-z0)*d/len;
         const riverX=-188+Math.sin((z/640+0.5)*5.2)*20+Math.sin(z*0.011)*7;
@@ -850,7 +855,7 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
     // 广告牌残骸：双柱+倾斜大面板（褪色色块）
     const bbPosts:{x:number;y:number;z:number;rz:number}[]=[];
     const bbPanels:{x:number;y:number;z:number;ry:number;rz:number;color:number}[]=[];
-    for(const [bx,bz,bry] of [[52,64,-0.5],[20,-132,0.4],[162,88,1.2],[-118,-58,0.9],[58,222,-0.3],[-72,150,0.7]] as [number,number,number][]){
+    for(const [bx,bz,bry] of [[52,64,-0.5],[20,-132,0.4],[58,222,-0.3],[14,-222,2.8]] as [number,number,number][]){ // 广告牌只立主路路口
       const gy=heightAt(bx,bz);
       for(const off of [-3.4,3.4])
         bbPosts.push({x:bx+Math.cos(bry)*off,y:gy+3.1,z:bz-Math.sin(bry)*off,rz:(rng()-0.5)*0.1});
@@ -951,7 +956,7 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
     // 外露钢筋：从楼板断口/墙顶探出的细钢筋束（倾斜细圆柱）
     const rebar:{x:number;y:number;z:number;rx:number;rz:number;sy:number}[]=[];
     const sources = [...townSlabs, ...townWalls];
-    for (let i=0;i<620 && sources.length;i++){
+    for (let i=0;i<340 && sources.length;i++){
       const s = sources[Math.floor(rng()*sources.length)];
       rebar.push({
         x:s.x+(rng()-0.5)*s.sx*0.8, y:s.y+s.sy/2+0.35+rng()*0.5, z:s.z+(rng()-0.5)*s.sz*0.8,
@@ -962,7 +967,7 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
       mat('rust', seed+81, 0x6e4c38, 0.6, 0.72, 0.6), rebar, false);
     // 墙面涂鸦/海报色块：贴墙薄板，褪色鲜艳色（战前生活痕迹）
     const posters:{x:number;y:number;z:number;ry:number;rz:number;sx:number;sy:number;color:number}[]=[];
-    for (let i=0;i<340 && townWalls.length;i++){
+    for (let i=0;i<190 && townWalls.length;i++){
       const w = townWalls[Math.floor(rng()*townWalls.length)];
       const face = rng()<0.5?1:-1;
       const onX = rng()<0.65;
@@ -980,7 +985,7 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
       mat('fabric', seed+82, 0xffffff, 0, 0.94, 0.35), posters, false);
     // 家具残骸色块：楼根散落的桌椅柜体碎块（木色/织物色小盒，倾倒）
     const furniture:{x:number;y:number;z:number;rx:number;ry:number;rz:number;sx:number;sy:number;sz:number;color:number}[]=[];
-    for (let i=0;i<760 && townWalls.length;i++){
+    for (let i=0;i<380 && townWalls.length;i++){
       const w = townWalls[Math.floor(rng()*townWalls.length)];
       const a=rng()*6.28, r=Math.max(w.sx,w.sz)*0.55+rng()*3.2;
       const x=w.x+Math.cos(a)*r, z=w.z+Math.sin(a)*r;
@@ -995,15 +1000,14 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
       mat('fabric', seed+83, 0xffffff, 0, 0.92, 0.38), furniture, false);
     // 街道杂物：油桶组 + 废轮胎 + 杂物箱，沿城镇街道/主干道/桥路加密
     const streetPt = () => {
-      const lane=Math.floor(rng()*5);
-      if(lane===0) return {x:36+(rng()-0.5)*13, z:(rng()-0.5)*560};
-      if(lane===1) return {x:(rng()-0.5)*560, z:(rng()-0.5)*13};
-      if(lane===2) return {x:(rng()-0.5)*340, z:(rng()>0.5?240:-240)+(rng()-0.5)*13};
-      if(lane===3) return {x:152+(rng()-0.5)*13, z:(rng()-0.5)*460};
-      return {x:(rng()-0.5)*340, z:(rng()>0.5?216:-216)+(rng()-0.5)*16};
+      // 街道杂物只进城镇街道与主路城镇段，焦土/麦田/桥路留空
+      const lane=Math.floor(rng()*3);
+      if(lane===0) return {x:(rng()-0.5)*330, z:(rng()>0.5?240:-240)+(rng()-0.5)*15};
+      if(lane===1) return {x:36+(rng()-0.5)*13, z:(rng()>0.5?1:-1)*(190+rng()*78)};
+      return {x:(rng()-0.5)*330, z:(rng()>0.5?216:-216)+(rng()-0.5)*14};
     };
     const barrels:{x:number;y:number;z:number;rz:number;color:number}[]=[];
-    for(let i=0;i<300;i++){
+    for(let i=0;i<150;i++){
       const q=streetPt();
       const riverX=-188+Math.sin((q.z/640+0.5)*5.2)*20+Math.sin(q.z*0.011)*7;
       if(Math.abs(q.x-riverX)<22) continue;
@@ -1015,7 +1019,7 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
     instanced(p, new THREE.CylinderGeometry(0.33,0.33,0.92,12),
       mat('metal', seed+84, 0xffffff, 0.45, 0.52, 1.0), barrels, false);
     const tires:{x:number;y:number;z:number;rx:number;ry:number}[]=[];
-    for(let i=0;i<380;i++){
+    for(let i=0;i<180;i++){
       const q=streetPt();
       const riverX=-188+Math.sin((q.z/640+0.5)*5.2)*20+Math.sin(q.z*0.011)*7;
       if(Math.abs(q.x-riverX)<22) continue;
@@ -1025,7 +1029,7 @@ export function buildProps(group: THREE.Group, heightAt: H, seed: number, half: 
     instanced(p, new THREE.TorusGeometry(0.36,0.15,8,16),
       mat('asphalt', seed+85, 0x2c2c2e, 0, 0.94, 0.3), tires, false);
     const clutter:{x:number;y:number;z:number;ry:number;rz:number;sx:number;sy:number;sz:number;color:number}[]=[];
-    for(let i=0;i<560;i++){
+    for(let i=0;i<270;i++){
       const q=streetPt();
       const riverX=-188+Math.sin((q.z/640+0.5)*5.2)*20+Math.sin(q.z*0.011)*7;
       if(Math.abs(q.x-riverX)<22) continue;

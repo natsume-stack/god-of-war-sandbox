@@ -4,7 +4,8 @@
 //   → 色彩分级 ShaderPass（线性 HDR 域）→ 热浪折射 ShaderPass（空气热畸变，线性域 UV 扭曲）
 //   → OutputPass（ACES+sRGB，唯一色彩转换点）
 //   → SMAAPass（sRGB 域边缘检测，补 MSAA 管不到的着色/镜面锯齿）。
-// Composer 渲染目标 HalfFloat + MSAA samples（high 4 / medium 2）。
+// Composer 渲染目标 HalfFloat + MSAA samples（high/medium 均为 2 + SMAA：
+// 旧版 MSAA4+SMAA 双重抗锯齿把纹理细节磨糊，2x 管几何边缘、SMAA 管着色锯齿更锐）。
 // 全部动态加载，不进首屏包。
 import * as THREE from 'three';
 import { perfTuning } from '../core/Quality';
@@ -18,16 +19,18 @@ type ComposerBundle = {
   smaa: import('three/examples/jsm/postprocessing/SMAAPass.js').SMAAPass;
 };
 
-// 色彩分级（线性 HDR 域，OutputPass 之前）：通透上午风格——提阴影、增饱和、轻 S 曲线、弱暗角。
-// 能见度优先：不再用 teal-orange 与重颗粒把战场压暗，成本只有一次全屏采样。
+// 色彩分级（线性 HDR 域，OutputPass 之前）：通透但不洗白。
+// 旧版问题：饱和 1.10（线性域放大=卡通）+ 阴影抬升过量 + 颗粒 0.008 逐像素跳动
+// （正是用户说的“像素感”之一）+ 无高光滚降导致亮部发雾。
+// 现：vibrance 式饱和（保护已饱和色）、阴影轻抬、高光软滚降、颗粒近乎关闭。
 const GradeShader = {
   uniforms: {
     tDiffuse: { value: null as THREE.Texture | null },
     uAspect: { value: 1.6 },
-    uVignette: { value: 0.13 },
-    uSaturation: { value: 1.10 },
+    uVignette: { value: 0.11 },
+    uSaturation: { value: 1.05 },
     uTime: { value: 0 },
-    uGrain: { value: 0.005 },
+    uGrain: { value: 0.0025 },
   },
   vertexShader: `varying vec2 vUv;
     void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
@@ -39,16 +42,22 @@ const GradeShader = {
     void main(){
       vec4 c = texture2D(tDiffuse, vUv);
       float lum = dot(c.rgb, vec3(0.2126, 0.7152, 0.0722));
-      // 提阴影：暗部抬升一档带天光蓝，背阳面/战壕内保持可读
-      float shW = 1.0 - smoothstep(0.0, 0.45, lum);
-      c.rgb += vec3(0.030, 0.036, 0.044) * shW;
+      // 提阴影：轻抬带天光蓝，背阳面/战壕内可读但不发灰（旧版抬升量减半）
+      float shW = 1.0 - smoothstep(0.0, 0.40, lum);
+      c.rgb += vec3(0.016, 0.020, 0.027) * shW;
+      // 高光软滚降：>0.85 渐进压缩，亮混凝土/天空不再整片发雾溢出到 Bloom
+      c.rgb = c.rgb / (1.0 + max(c.rgb - 0.85, vec3(0.0)) * 0.38);
       // 高光仅留一丝暖意（上午阳光），不做 teal-orange 分离
-      float hiW = smoothstep(0.55, 1.4, lum);
-      c.rgb *= mix(vec3(1.0), vec3(1.04, 1.0, 0.94), hiW * 0.5);
-      // 轻 S 曲线：只提一点对比，不压黑位
-      c.rgb = c.rgb * c.rgb * (3.0 - 2.0 * clamp(c.rgb, 0.0, 1.0)) * 0.12 + c.rgb * 0.92;
+      float hiW = smoothstep(0.55, 1.3, lum);
+      c.rgb *= mix(vec3(1.0), vec3(1.035, 1.0, 0.955), hiW * 0.45);
+      // 轻 S 曲线：中调对比 +8%，黑位不压死
+      vec3 sc = clamp(c.rgb, 0.0, 1.0);
+      c.rgb = mix(c.rgb, sc * sc * (3.0 - 2.0 * sc), 0.16);
+      // Vibrance：低饱和色多补、高饱和色少动，避免迷彩/队色变荧光卡通
       lum = dot(c.rgb, vec3(0.2126, 0.7152, 0.0722));
-      c.rgb = mix(vec3(lum), c.rgb, uSaturation);
+      float satNow = clamp((max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b))) * 1.6, 0.0, 1.0);
+      float vib = 1.0 + (uSaturation - 1.0) * (1.35 - satNow);
+      c.rgb = mix(vec3(lum), c.rgb, vib);
       // 极轻颗粒（仅防色带，不再模拟高感光）
       float grain = (ghash(vUv * vec2(1920.0, 1080.0)) - 0.5) * uGrain;
       c.rgb += grain;
@@ -143,6 +152,12 @@ export class PostFX {
     this.scene = scene;
     this.camera = camera;
     this.width = w; this.height = h;
+    // 曝光收敛：Game 设 1.1 + 强太阳/半球/环境叠加导致洗白发雾；
+    // 1.02 配合分级高光滚降，画面通透且保留材质层次（low 直渲同样生效）
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.02;
+    // 雾/天空复核（Terrain 拥有，不在此覆盖）：现行 Fog(0xcfe0ec, 360, 1280)
+    // 近中景零雾保可读、远山林线被雾分层，与天空地平线色衔接合理，保留。
     this.refreshAnisotropy();
     if (this.quality !== 'low') this.ensureComposer();
   }
@@ -156,7 +171,7 @@ export class PostFX {
     this.heatStrengthMul = q === 'high' ? 1 : 0.7;
     if (q === 'low') return; // render() 直接走直渲分支
     if (this.bundle) {
-      const wantSamples = q === 'high' ? 4 : 2;
+      const wantSamples = 2; // high/medium 统一 MSAA2+SMAA（见文件头说明）
       if (wantSamples !== this.bundleSamples) {
         const pr = this.renderer.getPixelRatio();
         const rt = new THREE.WebGLRenderTarget(this.width * pr, this.height * pr, {
@@ -215,12 +230,13 @@ export class PostFX {
     // GTAO 只在 high 开；medium 保留 Bloom+调色+SMAA
     this.bundle.gtao.enabled = high;
     this.gtaoEnabled = high;
-    // Bloom 只给炮火/爆炸/日盘留辉光；上午场景整体更亮，阈值再抬高避免整屏发雾
-    this.bundle.bloom.strength = high ? 0.28 : 0.18;
-    this.bundle.bloom.radius = high ? 0.5 : 0.4;
-    this.bundle.bloom.threshold = high ? 0.92 : 0.95; // 只给火光
-    this.bundle.grade.uniforms.uVignette.value = high ? 0.16 : 0.12;
-    this.bundle.grade.uniforms.uGrain.value = high ? 0.008 : 0.005;
+    // Bloom 只给炮火/爆炸/日盘留辉光：阈值抬到 1.15（线性 HDR 域），
+    // 旧版 0.92 让受光混凝土/天空整片发雾；半径收紧辉光不糊成光晕团
+    this.bundle.bloom.strength = high ? 0.34 : 0.24;
+    this.bundle.bloom.radius = high ? 0.34 : 0.3;
+    this.bundle.bloom.threshold = high ? 1.15 : 1.25;
+    this.bundle.grade.uniforms.uVignette.value = high ? 0.12 : 0.09;
+    this.bundle.grade.uniforms.uGrain.value = high ? 0.0025 : 0.002; // 仅防色带
     this.applyGtaoScale();
   }
 
@@ -238,34 +254,34 @@ export class PostFX {
         import('three/examples/jsm/postprocessing/SMAAPass.js'),
       ]);
       if (this.quality === 'low') return; // 加载期间被切回 low，放弃
-      // HalfFloat 保证 Bloom/分级在 HDR 域工作；samples 恢复 MSAA（medium 2x / high 4x）
+      // HalfFloat 保证 Bloom/分级在 HDR 域工作；MSAA 2x + SMAA 分工抗锯齿
       const pr = this.renderer.getPixelRatio();
       const rt = new THREE.WebGLRenderTarget(this.width * pr, this.height * pr, {
         type: THREE.HalfFloatType,
-        samples: this.quality === 'high' ? 4 : 2,
+        samples: 2,
       });
       const composer = new EffectComposer(this.renderer, rt);
       composer.setPixelRatio(pr);
       composer.addPass(new RenderPass(this.scene, this.camera));
-      // GTAO 战场尺度（单位=米，战场 600m、相机远平面 2000）：
-      // radius 6m 只做车辆/建筑/战壕的接触遮蔽，不做大范围压暗；
-      // distanceExponent 1.6 采样向近处集中，thickness 2.5 容忍薄结构（墙/车体）；
-      // blendIntensity 0.72 克制强度，避免上午通透场景被 AO 发黑。
+      // GTAO 战场尺度（单位=米）：旧 radius 6m 是大范围压暗（车辆周围一圈黑晕=
+      // 廉价感），接触遮蔽只需 2.2m（车底/墙根/战壕转角）；半径收小后
+      // blendIntensity 可升到 0.85 强化落地感而不发黑。thickness 1.6 容忍薄墙/车体。
       const gtao = new GTAOPass(this.scene, this.camera, this.width * pr, this.height * pr);
       gtao.output = GTAOPass.OUTPUT.Default;
-      gtao.blendIntensity = 0.72;
+      gtao.blendIntensity = 0.85;
       gtao.updateGtaoMaterial({
-        radius: 6,
-        distanceExponent: 1.6,
-        thickness: 2.5,
-        distanceFallOff: 0.85,
+        radius: 2.2,
+        distanceExponent: 1.35,
+        thickness: 1.6,
+        distanceFallOff: 0.9,
         scale: 1.0,
         samples: 16,
         screenSpaceRadius: false,
       });
-      gtao.updatePdMaterial({ radius: 8, radiusExponent: 2, rings: 2, samples: 16 });
+      // Poisson 去噪半径 8(半分辨率)=全屏 16px 会抹掉接触细节，收至 5
+      gtao.updatePdMaterial({ radius: 5, radiusExponent: 2, rings: 2, samples: 16 });
       composer.addPass(gtao);
-      const bloom = new UnrealBloomPass(new THREE.Vector2(this.width, this.height), 0.16, 0.42, 0.92);
+      const bloom = new UnrealBloomPass(new THREE.Vector2(this.width, this.height), 0.34, 0.34, 1.15);
       composer.addPass(bloom);
       const grade = new ShaderPass(GradeShader);
       grade.uniforms.uAspect.value = this.width / Math.max(1, this.height);
@@ -284,7 +300,7 @@ export class PostFX {
       composer.addPass(smaa);
       composer.setSize(this.width, this.height);
       this.bundle = { composer, gtao, bloom, grade, heat, smaa };
-      this.bundleSamples = this.quality === 'high' ? 4 : 2;
+      this.bundleSamples = 2;
       this.applyQualityParams();
     } catch {
       this.quality = 'low';

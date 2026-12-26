@@ -5,7 +5,7 @@ import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js
 import { UnitDef, Team, TEAM_COLOR } from './types';
 import { cloneModel, UNIT_MODEL_MAP } from './ModelLoader';
 export { preloadModels, isModelReady, MODEL_TRANSFORMS, UNIT_MODEL_MAP } from './ModelLoader';
-import { pbrMaterial, getPBR } from '../world/Textures';
+import { pbrMaterial, applySurfaceDetail, SurfaceProfile } from '../world/Textures';
 
 const geoCache = new Map<string, THREE.BufferGeometry>();
 function cacheGeo(key: string, make: () => THREE.BufferGeometry): THREE.BufferGeometry {
@@ -14,69 +14,87 @@ function cacheGeo(key: string, make: () => THREE.BufferGeometry): THREE.BufferGe
   return g;
 }
 
-// ===== 材质分级（上午通透阳光 + 明亮蓝天环境贴图，environmentIntensity≈0.9）=====
-// 涂装金属 env 0.9~1.2 / 裸金属·履带 1.2~1.5 / 玻璃·光学 1.6 /
-// 混凝土 0.5 / 木材·沙袋·织物 0.4。颜色整体提亮一档，避免暗沉发灰。
+// ===== 材质分级（去塑料感，2026-12-26）=====
+// 塑料感三源：①涂装 metalness 过高+env 过强=有色镜面；②clearcoat 均匀清漆=车漆；
+// ③roughness 近常数+纯色块。修正：涂装是电介质（metalness≈0.1）、env 收至 0.78、
+// clearcoat 降为 0.07 的微光泽、粗糙度由特征贴图+细节着色器逐像素起伏。
+// 裸金属 env 1.15 / 玻璃光学 1.7 / 混凝土 0.45 / 织物木材 0.35。
 const MAT: Record<string, THREE.MeshStandardMaterial> = {};
 
-// 提亮一档：暗色抬明度、饱和封顶，保留色相与队色辨识
-function lift(hex: number, amt = 0.16): number {
+// 轻微提亮（旧版 amt=0.16 把颜色洗向灰白=塑料感来源之一，现收至 0.08）
+function lift(hex: number, amt = 0.08): number {
   const c = new THREE.Color(hex);
   const hsl = { h: 0, s: 0, l: 0 };
   c.getHSL(hsl);
   const a = hsl.l < 0.3 ? amt * 0.35 : amt; // 深色件保深（履带/轮胎不发灰）
-  hsl.l = Math.min(0.74, hsl.l + (0.62 - hsl.l) * a + 0.02);
+  hsl.l = Math.min(0.72, hsl.l + (0.58 - hsl.l) * a + 0.01);
   hsl.s = Math.min(hsl.s, 0.68);
   c.setHSL(hsl.h, hsl.s, hsl.l);
   return c.getHex();
 }
 
 type MatKind = 'camoGreen'|'camoDesert'|'metal'|'rust'|'concrete'|'fabric'|'asphalt'|'sand'|'dirt';
-// kind → [roughness, envMapIntensity]（roughnessMap 会再乘一层，基数取偏低值保反射）
+// kind → [roughness 乘子, envMapIntensity]。新版 roughnessMap 已是特征驱动的
+// 近绝对值（迷彩均值≈0.72、金属≈0.48、织物≈0.94），乘子取 0.9~1.0 保留起伏，
+// 不再像旧版压到 0.54 把整车磨成均匀半光塑料。
 const KIND_PROFILE: Record<MatKind, [number, number]> = {
-  camoGreen: [0.54, 0.98], camoDesert: [0.56, 0.95],   // 涂装金属：清漆感
-  metal: [0.38, 1.35],                                // 裸金属/炮管/轮毂
-  rust: [0.7, 0.8], concrete: [0.8, 0.5], fabric: [0.92, 0.4],
-  asphalt: [0.6, 0.85], sand: [0.95, 0.35], dirt: [0.95, 0.35],
+  camoGreen: [0.96, 0.78], camoDesert: [0.96, 0.78],  // 军用哑光涂装
+  metal: [0.92, 1.15],                                // 裸金属/炮管/轮毂
+  rust: [0.98, 0.6], concrete: [0.98, 0.45], fabric: [1.0, 0.35],
+  asphalt: [0.95, 0.45], sand: [1.0, 0.35], dirt: [1.0, 0.35],
 };
 function material(kind: MatKind, tint = 0xffffff, metalness = 0.2): THREE.MeshStandardMaterial {
   const key = `${kind}_${tint}_${metalness}`;
   if (!MAT[key]) {
     const [rough, env] = KIND_PROFILE[kind];
-    // 涂装 metalness 收进真实区间 0.15~0.35，裸金属放行到 0.85
-    const metal = kind.startsWith('camo') ? THREE.MathUtils.clamp(metalness, 0.15, 0.35)
-      : kind === 'metal' ? Math.max(metalness, 0.6) : metalness;
-    const base = pbrMaterial(kind, { seed: 7, repeat: 1, color: lift(tint, 0.1), metalness: metal, roughness: rough });
+    // 涂装层是电介质：metalness 压到 0.04~0.16（旧版 0.35 是有色镜面塑料主因）；
+    // 裸金属放行 0.5~0.9；织物/混凝土/锈蚀基本非金属
+    const metal = kind.startsWith('camo') ? THREE.MathUtils.clamp(metalness, 0.04, 0.16)
+      : kind === 'metal' ? Math.max(metalness, 0.5)
+      : kind === 'fabric' || kind === 'concrete' ? Math.min(metalness, 0.05)
+      : kind === 'rust' ? Math.min(metalness, 0.3) : metalness;
+    const base = pbrMaterial(kind, { seed: 7, repeat: 1, color: lift(tint, 0.05), metalness: metal, roughness: rough, envMapIntensity: env });
     if (kind.startsWith('camo')) {
-      // 坦克/装甲车体清漆层：阳光下有涂装高光带，不再是哑光塑料
+      // 微光泽层（clearcoat 0.26 是汽车漆，军用涂装只有 0.07 的隐约光泽带）
       const phys = new THREE.MeshPhysicalMaterial({
         map: base.map, normalMap: base.normalMap, normalScale: base.normalScale,
-        roughnessMap: base.roughnessMap, aoMap: base.aoMap, aoMapIntensity: 0.75,
+        roughnessMap: base.roughnessMap, aoMap: base.aoMap, aoMapIntensity: 0.8,
         color: base.color, roughness: rough, metalness: metal,
-        clearcoat: 0.26, clearcoatRoughness: 0.38, envMapIntensity: env,
+        clearcoat: 0.07, clearcoatRoughness: 0.55, envMapIntensity: env,
+        specularIntensity: 0.85,
       });
+      applySurfaceDetail(phys, 'paint'); // pbrMaterial 的细节钩子不随新建材质转移，补挂
       MAT[key] = phys;
     } else {
-      base.envMapIntensity = env;
-      base.aoMapIntensity = 0.75;
       MAT[key] = base;
     }
   }
   return MAT[key];
 }
-// 纯色材质：按粗糙/金属度自动分级 env（玻璃光学 1.6、裸金属 1.35、织物木材 0.4）
+// 纯色材质：旧版整块纯色+常数粗糙度是“几何像素感”大头（全文件 120+ 处）。
+// 现按粗糙/金属度自动分类，注入对象空间表面细节（污渍/积尘/掉漆/凹凸），
+// 玻璃与队色标识保持干净。env 分级同步收敛（涂装不再镜面）。
 const flat = (color: number, rough = 0.7, metal = 0.2, emissive = 0x000000) => {
   const key = `flat_${color}_${rough}_${metal}_${emissive}`;
   if (!MAT[key]) {
-    MAT[key] = new THREE.MeshStandardMaterial({
+    const m = new THREE.MeshStandardMaterial({
       color: lift(color), roughness: rough, metalness: metal, emissive,
     });
-    MAT[key].envMapIntensity =
-      rough <= 0.28 ? 1.6 :          // 玻璃/光学镜片/观察窗
-      metal >= 0.55 ? 1.35 :         // 裸金属/履带链节
-      metal >= 0.3 ? 1.1 :           // 涂装金属件
-      rough >= 0.88 ? 0.4 : 0.85;    // 织物/木材/沙袋 vs 一般涂装
-    if (emissive) MAT[key].emissiveIntensity = 0.85; // 队色标识清晰可见，不荧光
+    const isGlass = rough <= 0.28 && metal <= 0.3;
+    m.envMapIntensity =
+      isGlass ? 1.7 :                // 玻璃/光学镜片/观察窗
+      metal >= 0.55 ? 1.15 :         // 裸金属/履带链节
+      metal >= 0.3 ? 0.9 :           // 半金属件
+      rough >= 0.88 ? 0.38 : 0.72;   // 织物/木材/轮胎 vs 一般涂装
+    if (emissive) m.emissiveIntensity = 0.6; // 队色标识清晰可见，不荧光
+    else if (!isGlass) {
+      const profile: SurfaceProfile =
+        metal >= 0.62 ? 'track' :
+        metal >= 0.4 ? 'metal' :
+        rough >= 0.88 ? 'matte' : 'paint';
+      applySurfaceDetail(m, profile);
+    }
+    MAT[key] = m;
   }
   return MAT[key];
 };
@@ -84,8 +102,9 @@ const flat = (color: number, rough = 0.7, metal = 0.2, emissive = 0x000000) => {
 let _glass: THREE.MeshPhysicalMaterial | null = null;
 function glassMat(): THREE.MeshPhysicalMaterial {
   if (!_glass) _glass = new THREE.MeshPhysicalMaterial({
-    color: 0x1d4e68, roughness: 0.06, metalness: 0.1,
-    clearcoat: 1, clearcoatRoughness: 0.06, envMapIntensity: 1.6,
+    color: 0x16394e, roughness: 0.07, metalness: 0.05,
+    clearcoat: 1, clearcoatRoughness: 0.08, envMapIntensity: 1.7,
+    iridescence: 0.32, iridescenceIOR: 1.3, specularIntensity: 1.15, // 光学镀膜感
   });
   return _glass;
 }
@@ -97,18 +116,33 @@ function headlightMat(): THREE.MeshStandardMaterial {
   });
   return _headlight;
 }
-// 接触阴影贴片（径向渐变）：模型落地感，共享纹理/材质，每单位 +1 draw call
+// 接触阴影贴片：256px 不规则双层渐变（核心压暗+边缘斑驳破碎），
+// 旧版 128px 完美圆渐变在低视角像贴纸圆盘。保留双层（外晕+核心）落地感。
 let _contactTex: THREE.Texture | null = null;
 function contactShadow(w: number, d: number, opacity = 0.2): THREE.Mesh {
   if (!_contactTex) {
-    const cv = document.createElement('canvas'); cv.width = cv.height = 128;
+    const cv = document.createElement('canvas'); cv.width = cv.height = 256;
     const ctx = cv.getContext('2d')!;
-    const grad = ctx.createRadialGradient(64, 64, 6, 64, 64, 62);
-    grad.addColorStop(0, 'rgba(24,26,20,0.55)');
-    grad.addColorStop(0.62, 'rgba(24,26,20,0.24)');
-    grad.addColorStop(1, 'rgba(24,26,20,0)');
-    ctx.fillStyle = grad; ctx.fillRect(0, 0, 128, 128);
+    const grad = ctx.createRadialGradient(128, 128, 10, 128, 128, 126);
+    grad.addColorStop(0, 'rgba(22,24,18,0.62)');
+    grad.addColorStop(0.45, 'rgba(22,24,18,0.40)');
+    grad.addColorStop(0.75, 'rgba(22,24,18,0.16)');
+    grad.addColorStop(1, 'rgba(22,24,18,0)');
+    ctx.fillStyle = grad; ctx.fillRect(0, 0, 256, 256);
+    // 边缘破碎：随机擦除小斑块，避免完美椭圆轮廓
+    ctx.globalCompositeOperation = 'destination-out';
+    let seed = 12345;
+    const rnd = () => (seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+    for (let i = 0; i < 420; i++) {
+      const ang = rnd() * Math.PI * 2, rad = 62 + rnd() * 62;
+      ctx.fillStyle = `rgba(0,0,0,${0.10 + rnd() * 0.30})`;
+      ctx.beginPath();
+      ctx.arc(128 + Math.cos(ang) * rad, 128 + Math.sin(ang) * rad, 2 + rnd() * 9, 0, 7);
+      ctx.fill();
+    }
+    ctx.globalCompositeOperation = 'source-over';
     _contactTex = new THREE.CanvasTexture(cv);
+    _contactTex.anisotropy = 8;
   }
   const key = `contact_${opacity}`;
   if (!MAT[key]) MAT[key] = new THREE.MeshBasicMaterial({
@@ -249,11 +283,12 @@ function addRealTracks(g: THREE.Group, halfW: number, len: number, y: number, p:
     }
     // 履带板：上下履带逐节横纹 + 中央导向齿，近看不再是光滑胶带
     const padMat = flat(0x2f332f, 0.62, 0.62);
+    const padMudMat = flat(0x4c4130, 0.9, 0.1); // 沾泥履带板
     const pads = Math.max(10, Math.round(len / 0.42));
     for (let i = 0; i < pads; i++) {
       const pz = -len / 2 + 0.25 + i * (len - 0.5) / (pads - 1);
-      side.add(box(0.78, 0.07, 0.2, i % 2 ? padMat : trackMat, s*halfW, y+0.65, pz));
-      side.add(box(0.78, 0.07, 0.2, i % 2 ? trackMat : padMat, s*halfW, y-0.62, pz));
+      side.add(box(0.78, 0.07, 0.2, i % 4 === 3 ? padMudMat : i % 2 ? padMat : trackMat, s*halfW, y+0.65, pz));
+      side.add(box(0.78, 0.07, 0.2, i % 4 === 1 ? padMudMat : i % 2 ? trackMat : padMat, s*halfW, y-0.62, pz));
       if (i % 2 === 0) side.add(box(0.16, 0.14, 0.14, hubMat, s*halfW, y+0.72, pz)); // 导向齿
     }
     // 驱动轮齿圈
@@ -1184,7 +1219,16 @@ function numberDecal(team: Team): THREE.Mesh {
     ctx.fillText(String(100 + (num % 10) * 37), 128, 52);
     ctx.fillStyle = team === 'blue' ? 'rgba(70,140,220,0.95)' : 'rgba(215,70,55,0.95)';
     ctx.fillRect(28, 96, 200, 14); // 阵营色条
-    const tex = new THREE.CanvasTexture(cv); tex.colorSpace = THREE.SRGBColorSpace;
+    // 做旧：随机擦除漆面斑点（掉漆/泥点），不再是崭新贴纸
+    ctx.globalCompositeOperation = 'destination-out';
+    let sd = 987 + num;
+    const rnd = () => (sd = (sd * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+    for (let i = 0; i < 260; i++) {
+      ctx.fillStyle = `rgba(0,0,0,${0.25 + rnd() * 0.6})`;
+      ctx.beginPath(); ctx.arc(rnd() * 256, rnd() * 128, 0.6 + rnd() * 2.8, 0, 7); ctx.fill();
+    }
+    ctx.globalCompositeOperation = 'source-over';
+    const tex = new THREE.CanvasTexture(cv); tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = 8;
     mat = new THREE.MeshBasicMaterial({ map: tex, transparent: true, depthWrite: false,
       polygonOffset: true, polygonOffsetFactor: -2 });
     _decalCache.set(key, mat);
@@ -1196,24 +1240,42 @@ function numberDecal(team: Team): THREE.Mesh {
 let _mudTex: THREE.Texture | null = null;
 function mudSkirt(w: number, h: number): THREE.Mesh {
   if (!_mudTex) {
-    const cv = document.createElement('canvas'); cv.width = 128; cv.height = 64;
+    const cv = document.createElement('canvas'); cv.width = 256; cv.height = 128;
     const ctx = cv.getContext('2d')!;
-    const grad = ctx.createLinearGradient(0, 64, 0, 0);
-    grad.addColorStop(0, 'rgba(74,60,40,0.88)');
-    grad.addColorStop(0.55, 'rgba(92,76,50,0.45)');
-    grad.addColorStop(1, 'rgba(92,76,50,0)');
-    ctx.fillStyle = grad; ctx.fillRect(0, 0, 128, 64);
-    // 泥点飞溅
-    for (let i = 0; i < 260; i++) {
-      const y = 64 - Math.pow(Math.random(), 2.2) * 58;
-      ctx.fillStyle = `rgba(70,56,36,${0.25 + Math.random() * 0.55})`;
-      ctx.beginPath(); ctx.arc(Math.random() * 128, y, 0.8 + Math.random() * 2.6, 0, 7); ctx.fill();
+    // 湿泥基底（底部最深最实，向上渐隐）
+    const grad = ctx.createLinearGradient(0, 128, 0, 0);
+    grad.addColorStop(0, 'rgba(62,50,34,0.92)');
+    grad.addColorStop(0.45, 'rgba(78,64,42,0.55)');
+    grad.addColorStop(0.8, 'rgba(96,80,54,0.18)');
+    grad.addColorStop(1, 'rgba(96,80,54,0)');
+    ctx.fillStyle = grad; ctx.fillRect(0, 0, 256, 128);
+    let sd = 4242;
+    const rnd = () => (sd = (sd * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff;
+    // 竖向流淌痕（泥水顺车体往下淌的条纹）
+    for (let i = 0; i < 46; i++) {
+      const x = rnd() * 256, len = 26 + rnd() * 78, wd = 1.5 + rnd() * 4;
+      const g2 = ctx.createLinearGradient(0, 128, 0, 128 - len);
+      g2.addColorStop(0, `rgba(56,44,30,${0.35 + rnd() * 0.4})`);
+      g2.addColorStop(1, 'rgba(56,44,30,0)');
+      ctx.fillStyle = g2; ctx.fillRect(x, 128 - len, wd, len);
+    }
+    // 泥点飞溅（下密上疏、大小分层）+ 干尘浅色点（顶缘）
+    for (let i = 0; i < 900; i++) {
+      const y = 128 - Math.pow(rnd(), 2.4) * 122;
+      const dry = y < 44 && rnd() < 0.4;
+      ctx.fillStyle = dry
+        ? `rgba(150,132,98,${0.15 + rnd() * 0.35})`
+        : `rgba(${58 + rnd() * 30 | 0},${46 + rnd() * 24 | 0},${30 + rnd() * 16 | 0},${0.3 + rnd() * 0.6})`;
+      ctx.beginPath(); ctx.arc(rnd() * 256, y, 0.6 + rnd() * rnd() * 4.2, 0, 7); ctx.fill();
     }
     _mudTex = new THREE.CanvasTexture(cv); _mudTex.colorSpace = THREE.SRGBColorSpace;
+    _mudTex.anisotropy = 8;
   }
   const key = 'mudSkirtMat';
-  if (!MAT[key]) MAT[key] = new THREE.MeshBasicMaterial({ map: _mudTex, transparent: true,
-    depthWrite: false, polygonOffset: true, polygonOffsetFactor: -1 }) as unknown as THREE.MeshStandardMaterial;
+  // 标准材质受光（旧版 MeshBasic 不受光，夜面/背阳面像发光贴纸）
+  if (!MAT[key]) MAT[key] = new THREE.MeshStandardMaterial({ map: _mudTex, transparent: true,
+    roughness: 0.94, metalness: 0, envMapIntensity: 0.35,
+    depthWrite: false, polygonOffset: true, polygonOffsetFactor: -1 });
   const m = new THREE.Mesh(cacheGeo('decalPlane', () => new THREE.PlaneGeometry(1, 0.5)), MAT[key]);
   m.scale.set(w, h * 2, 1); m.renderOrder = 2;
   return m;
@@ -1324,6 +1386,7 @@ function addCloseDetail(group: THREE.Group, def: UnitDef, team: Team) {
   const size = bb.getSize(new THREE.Vector3());
   if (!isFinite(size.x) || size.x < 1) return;
   const dark = flat(0x3c403c, 0.6, 0.55);
+  const rivetMat = flat(0x5a6058, 0.45, 0.72); // 铆钉头裸金属微光，与涂装区分
   const hw = size.x / 2, hd = size.z / 2;
   const hullY = Math.min(size.y * 0.52, 1.55);
   for (const s of [-1, 1]) {
@@ -1331,13 +1394,13 @@ function addCloseDetail(group: THREE.Group, def: UnitDef, team: Team) {
     const rivets = Math.max(6, Math.round(size.z / 0.55));
     for (let i = 0; i < rivets; i++) {
       const z = -hd + 0.4 + i * (size.z - 0.8) / Math.max(1, rivets - 1);
-      group.add(sph(0.045, dark, s * (hw + 0.01), hullY + 0.32, z, 6, 5));
-      group.add(sph(0.04, dark, s * (hw + 0.01), hullY - 0.38, z, 6, 5));
+      group.add(sph(0.045, rivetMat, s * (hw + 0.01), hullY + 0.32, z, 10, 8));
+      group.add(sph(0.04, rivetMat, s * (hw + 0.01), hullY - 0.38, z, 10, 8));
     }
-    // 焊缝条 + 把手
-    group.add(box(0.04, 0.07, size.z * 0.82, dark, s * (hw + 0.005), hullY + 0.05, 0));
+    // 焊缝 bead（圆截面焊道，非方条）+ 把手
+    group.add(zcyl(0.035, 0.035, size.z * 0.82, 8, rivetMat, s * (hw + 0.01), hullY + 0.05, 0));
     for (const hz of [-hd * 0.55, hd * 0.55]) {
-      const handle = new THREE.Mesh(cacheGeo('handle', () => new THREE.TorusGeometry(0.16, 0.03, 6, 12, Math.PI)), dark);
+      const handle = new THREE.Mesh(cacheGeo('handle', () => new THREE.TorusGeometry(0.16, 0.028, 8, 18, Math.PI)), dark);
       handle.position.set(s * (hw + 0.06), hullY + 0.55, hz);
       handle.rotation.y = Math.PI / 2; handle.castShadow = true;
       group.add(handle);
@@ -1460,8 +1523,8 @@ export function buildModel(def: UnitDef, team: Team): BuiltModel {
           : def.category === 'structure' ? [9.5, 9.5]
           : def.category === 'infantry' || def.id === 'engineer' ? [5.2, 4.4]
           : [7.2, 8.6];
-        group.add(contactShadow(cw, cd, def.category === 'structure' ? 0.26 : 0.19));
-        group.add(contactShadow(cw * 0.62, cd * 0.62, 0.22)); // 近景核心接触阴影
+        group.add(contactShadow(cw, cd, def.category === 'structure' ? 0.24 : 0.17));
+        group.add(contactShadow(cw * 0.62, cd * 0.62, 0.20)); // 近景核心接触阴影
       }
       addCloseDetail(group, def, team);
       addDynamicRig(group, def, p);
@@ -1535,7 +1598,8 @@ export function buildModel(def: UnitDef, team: Team): BuiltModel {
       : def.category === 'structure' ? [9.5, 9.5]
       : def.category === 'infantry' || def.id === 'engineer' ? [5.2, 4.4]
       : [7.2, 8.6];
-    group.add(contactShadow(cw, cd, def.category === 'structure' ? 0.26 : 0.19));
+    group.add(contactShadow(cw, cd, def.category === 'structure' ? 0.24 : 0.17));
+    group.add(contactShadow(cw * 0.62, cd * 0.62, 0.20)); // 与 GLB 版一致的双层落地影
   }
   return { group, parts: p };
 }

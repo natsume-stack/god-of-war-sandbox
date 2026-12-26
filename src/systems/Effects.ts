@@ -7,7 +7,7 @@ import { buildCraterGeometry } from '../world/Terrain';
 
 export type WeaponKind =
   | 'rifle' | 'mg' | 'autocannon' | 'sniper' | 'tank' | 'artillery'
-  | 'rocket' | 'missile' | 'bomb' | 'at' | 'aa' | 'generic';
+  | 'rocket' | 'missile' | 'bomb' | 'mortar' | 'at' | 'aa' | 'generic';
 
 export interface ImpactOpts {
   surface?: 'armor' | 'ground' | 'air' | 'soft' | 'structure';
@@ -624,17 +624,20 @@ export class Effects {
   // ===== 炮弹：抛物线飞行，带微光与稀疏尾迹，落点爆炸 =====
   shell(from: THREE.Vector3, to: THREE.Vector3, onHit: () => void, color = 0xffd9a0, kind: WeaponKind = 'artillery') {
     const dist = from.distanceTo(to);
-    const speed = kind === 'tank' ? 78 : kind === 'bomb' ? 55 : 52;
+    const speed = kind === 'tank' ? 78 : kind === 'bomb' ? 55 : kind === 'mortar' ? 40 : 52;
     const life = Math.max(0.22, dist / speed);
+    // 航弹是脱离挂架后带初速前抛、重力下坠（负 arc 下沉），不是向上抛射；
+    // 迫击炮才是高抛物线。两者此前共用 bomb 类，航弹看起来像被向上扔出去。
     const arc = kind === 'tank' ? Math.min(4, dist * 0.02)
-      : kind === 'bomb' ? Math.min(20, 5 + dist * 0.06)
+      : kind === 'bomb' ? -Math.min(7, 2 + dist * 0.05)
+      : kind === 'mortar' ? Math.min(24, 7 + dist * 0.11)
       : Math.min(18, 3.5 + dist * 0.085);
     this.make('tracer', { pos: from, from, to, life,
-      size: kind === 'bomb' ? 0.34 : 0.2, sizeEnd: 0.17, stretch: kind === 'tank' ? 2.6 : 1.5,
+      size: kind === 'bomb' || kind === 'mortar' ? 0.34 : 0.2, sizeEnd: 0.17, stretch: kind === 'tank' ? 2.6 : 1.5,
       color, arc, onHit });
     // 大口径可见弹体：坦克穿甲弹细长、火炮榴弹粗短、航弹最大；迫击炮弹带尾翼感粗短
-    const cal = kind === 'bomb' ? 0.62 : kind === 'tank' ? 0.30 : kind === 'artillery' ? 0.42 : 0.34;
-    const blen = kind === 'bomb' ? 2.6 : kind === 'tank' ? 2.2 : kind === 'artillery' ? 1.9 : 1.3;
+    const cal = kind === 'bomb' ? 0.62 : kind === 'mortar' ? 0.4 : kind === 'tank' ? 0.30 : kind === 'artillery' ? 0.42 : 0.34;
+    const blen = kind === 'bomb' ? 2.6 : kind === 'mortar' ? 1.5 : kind === 'tank' ? 2.2 : kind === 'artillery' ? 1.9 : 1.3;
     const bcol = kind === 'tank' ? 0x6a6e66 : kind === 'bomb' ? 0x4e5a44 : 0x5d6248;
     this.projectileCompanions(from, to, life, arc, cal, blen, kind === 'tank' ? 1 : 0.55, bcol);
   }

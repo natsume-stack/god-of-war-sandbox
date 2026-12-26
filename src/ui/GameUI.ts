@@ -99,9 +99,10 @@ export class GameUI {
           <div class="vs-badge" id="mode-badge">模式</div><div class="vs-badge weather-chip" id="weather-chip" style="display:none"></div>
         </div>
         <div class="top-right">
+          <div class="vs-badge phase-chip" id="phase-badge">阶段 —</div>
           <div class="stat"><span class="l">指挥点 <em id="income-rate">+0/s</em></span><span class="v credit-num" id="credit">0</span></div>
-          <div class="stat"><span class="l">击毁</span><span class="v" id="kill">0</span></div>
-          <div class="stat stat-loss"><span class="l">损失</span><span class="v" id="loss">0</span></div>
+          <div class="stat stat-war"><span class="l">击毁</span><span class="v" id="kill">0</span></div>
+          <div class="stat stat-war stat-loss"><span class="l">损失</span><span class="v" id="loss">0</span></div>
           <div class="stat"><span class="l">作战时长</span><span class="v" id="time">00:00</span></div>
           <div class="speed-group" role="group" aria-label="游戏速度">
             <button class="speed-btn active" data-speed="1" title="正常速度">1×</button>
@@ -148,7 +149,7 @@ export class GameUI {
           <div id="minimap"><canvas width="380" height="380"></canvas><span class="map-north">N ↑</span><span class="map-scale"><i></i>0 — 200m</span></div>
           <div class="map-legend"><span><i class="lg blue"></i>我军</span><span><i class="lg red"></i>敌军</span><span><i class="lg gold"></i>争夺</span><span><i class="lg gray"></i>烟幕</span><span>HQ 攻坚圈</span></div>
         </div>
-        <div class="pnl corner panel">
+        <div class="pnl corner panel" id="camera-panel">
           <div class="pnl-title"><span>视角</span></div>
           <div class="ctrl-grid">
             <button class="btn" data-cam="overview">全局</button>
@@ -168,7 +169,7 @@ export class GameUI {
       <div id="toast"></div>
       <div class="card-info" id="card-info"></div>
       <div id="cmdpanel" class="panel corner">
-        <div class="cmd-sec">
+        <div class="cmd-sec" id="doctrine-panel">
           <div class="cmd-sec-t"><span>战术预案</span><b id="doc-label">全线进攻</b></div>
           <div class="doctrine-row" id="doctrine-row">
             <button class="doc-btn active" data-doc="assault"><span class="di">▲</span>全线进攻<kbd>1</kbd></button>
@@ -177,7 +178,7 @@ export class GameUI {
           </div>
           <button class="focus-btn" id="btn-focus">◎ 指定进攻区域</button>
         </div>
-        <div class="cmd-sec">
+        <div class="cmd-sec" id="alloc-panel">
           <div class="cmd-sec-t"><span>资源调配</span><b>工业/军费/科技</b></div>
           <div class="alloc-row"><span class="al">工业</span><input type="range" id="alloc-industry" min="0" max="100" value="34"><span class="av" id="val-industry">34</span></div>
           <div class="alloc-row"><span class="al">军费</span><input type="range" id="alloc-finance" min="0" max="100" value="33"><span class="av" id="val-finance">33</span></div>
@@ -204,7 +205,7 @@ export class GameUI {
           <div class="cmd-sec-t"><span>画质设置</span><b>QUALITY</b></div>
           ${qualityBlockHtml()}
         </div>
-        <div class="cmd-sec">
+        <div class="cmd-sec" id="cap-panel">
           <div class="cmd-sec-t"><span>战区补给点</span><b id="cap-count">0 / 5</b></div>
           <div class="cap-list" id="cap-list"></div>
           <div class="strat-row">
@@ -256,6 +257,7 @@ export class GameUI {
             <li><kbd>1/2/3</kbd> 学说，<kbd>F</kbd> 进攻推进，<kbd>H</kbd> 固守，<kbd>R</kbd> 撤退，<kbd>G</kbd> 集火</li>
             <li><kbd>Z/X/C</kbd> 炮火/烟幕/空袭后点地图落点；<kbd>空格</kbd> 暂停，<kbd>Esc</kbd> 取消</li>
             <li>小地图点击/拖动跳视角；顶栏 1×/2× 变速</li>
+            <li>右侧页签（指挥/科技/目标/战况/系统）互斥打开、再点关闭，<kbd>Esc</kbd> 关抽屉；增援抵达时点右上徽标选择</li>
           </ul></div>
           <div><h4>移动端</h4><ul>
             <li><b>单指拖动</b>平移地图（手指往哪滑、视角往哪走），<b>点按</b>选单位/部署/下达移动</li>
@@ -269,11 +271,24 @@ export class GameUI {
         <p class="help-note">炮火与空袭有预警圈和落弹延迟，并会造成友军伤害（35%），落点避开己方部队。烟幕可压制区域内敌军命中与射速，适合掩护推进与撤退。</p>
       </div>
       <button id="cmd-fab" aria-label="打开指挥抽屉">指令</button>
+      <nav id="drawer-tabs" aria-label="指挥系统页签">
+        <button class="drawer-tab" data-page="cmd" aria-expanded="false"><span class="dt-ic">▲</span>指挥</button>
+        <button class="drawer-tab" data-page="tech" aria-expanded="false"><span class="dt-ic">⚙</span>科技</button>
+        <button class="drawer-tab" data-page="obj" aria-expanded="false"><span class="dt-ic">◎</span>目标</button>
+        <button class="drawer-tab" data-page="war" aria-expanded="false"><span class="dt-ic">▦</span>战况</button>
+        <button class="drawer-tab" data-page="sys" aria-expanded="false"><span class="dt-ic">◉</span>系统</button>
+      </nav>
+      <button id="reinforce-badge" style="display:none">★ 增援抵达 · 点击选择</button>
       <div id="drawer">
         <div class="drawer-head"><span>指挥</span>
           <button id="drawer-speed" class="drawer-mini">速度 1×</button>
           <button id="drawer-close" aria-label="关闭指挥抽屉">✕</button>
         </div>
+        <section class="drawer-page" data-page="cmd"><h3 class="drawer-page-t">指挥 · 编队与学说</h3></section>
+        <section class="drawer-page" data-page="tech"><h3 class="drawer-page-t">科技 · 资源与指挥官</h3></section>
+        <section class="drawer-page" data-page="obj"><h3 class="drawer-page-t">目标 · 补给点</h3></section>
+        <section class="drawer-page" data-page="war"><h3 class="drawer-page-t">战况 · 态势</h3><div class="war-stats" id="war-stats"></div></section>
+        <section class="drawer-page" data-page="sys"><h3 class="drawer-page-t">系统 · 视角与画质</h3></section>
       </div>
       <div id="hit-arc"></div>
       <div id="tutorial" style="display:none"></div>
@@ -351,18 +366,48 @@ export class GameUI {
     // 移动端由指挥抽屉收纳，指令栏本身保持展开；桌面保持展开
     setOrderCollapsed(false);
     orderToggle.addEventListener('click', () => setOrderCollapsed(!orderbar.classList.contains('collapsed')));
-    // ===== 手机极简 HUD：指挥抽屉（桌面 display:contents，布局不变）=====
+    // ===== 信息架构（Broken Arrow 式）：核心层常驻，次要系统收进右侧抽屉页签 =====
+    // 桌面：右缘竖排页签，互斥打开（开一个关其他）、默认全关，再点当前页签关闭；
+    // 手机：沿用左下「指令」底部抽屉，页签隐藏、五页纵向全展开（CSS 控制），不回退。
     const drawer = hud.querySelector('#drawer') as HTMLElement;
     const fab = hud.querySelector('#cmd-fab') as HTMLButtonElement;
-    // 把指令/工具/调配/态势面板收进抽屉；桌面端 drawer 为 display:contents，子元素仍按原绝对定位
-    ['#orderbar', '#toolrow', '#cmdpanel', '#leftpanel'].forEach(sel => {
+    const pageOf = (p: string) => drawer.querySelector(`.drawer-page[data-page="${p}"]`)!;
+    const moveTo = (page: string, sels: string[]) => sels.forEach(sel => {
       const n = hud.querySelector(sel);
-      if (n) drawer.appendChild(n);
+      if (n) pageOf(page).appendChild(n);
     });
+    moveTo('cmd', ['#orderbar', '#doctrine-panel', '#toolrow']);
+    moveTo('tech', ['#alloc-panel', '#tech-panel', '#commander-panel']);
+    moveTo('obj', ['#objectives-panel', '#cap-panel']);
+    moveTo('war', ['#leftpanel']);
+    moveTo('sys', ['#camera-panel', '#quality-panel']);
+    // 击毁/损失从顶栏移入战况页（顶栏只留指挥点/阶段/时间/暂停）
+    const warStats = hud.querySelector('#war-stats')!;
+    hud.querySelectorAll('.stat-war').forEach(n => warStats.appendChild(n));
+    // cmdpanel 各节已分发到页签，空壳移除（其 id 仅本文件使用）
+    hud.querySelector('#cmdpanel')?.remove();
+    let activePage: string | null = null;
+    const setPage = (p: string | null) => {
+      activePage = p;
+      drawer.classList.toggle('open', !!p);
+      drawer.querySelectorAll('.drawer-page').forEach(el =>
+        el.classList.toggle('active', (el as HTMLElement).dataset.page === p));
+      hud.querySelectorAll('.drawer-tab').forEach(el => {
+        const on = (el as HTMLElement).dataset.page === p;
+        el.classList.toggle('active', on);
+        el.setAttribute('aria-expanded', String(on));
+      });
+    };
+    hud.querySelectorAll('.drawer-tab').forEach(b => b.addEventListener('click', () => {
+      const p = (b as HTMLElement).dataset.page!;
+      setPage(activePage === p ? null : p);
+    }));
     const setDrawer = (open: boolean) => {
+      // 手机底部抽屉开关；桌面无 fab，此路径仅手机触发
       drawer.classList.toggle('open', open);
       fab.classList.toggle('open', open);
       fab.textContent = open ? '关闭' : '指令';
+      if (!open) setPage(null);
     };
     fab.addEventListener('click', () => setDrawer(!drawer.classList.contains('open')));
     hud.querySelector('#drawer-close')!.addEventListener('click', () => setDrawer(false));
@@ -438,6 +483,11 @@ export class GameUI {
     this.syncQuality();
     this.syncDeployQty();
 
+    // 增援小徽标：点击才展开三选一，不占面板/不打断操作
+    hud.querySelector('#reinforce-badge')!.addEventListener('click', () => {
+      (hud.querySelector('#reinforce-badge') as HTMLElement).style.display = 'none';
+      (hud.querySelector('#reinforce') as HTMLElement).style.display = 'flex';
+    });
     // 落点确认条
     hud.querySelector('#aim-confirm')!.addEventListener('click', () => this.game.confirmAim());
     hud.querySelector('#aim-cancel')!.addEventListener('click', () => this.game.cancelAimPoint());
@@ -736,7 +786,8 @@ export class GameUI {
   }
 
   private buildCommandPanel() {
-    const panel = this.hud.querySelector('#cmdpanel')!;
+    // 学说/调配节已分发到抽屉页签，统一从 hud 查询
+    const panel = this.hud;
 
     // 战术预案
     panel.querySelectorAll('.doc-btn').forEach(b => {
@@ -1132,7 +1183,11 @@ export class GameUI {
     const k = e.key.toLowerCase();
     if ((e.ctrlKey || e.metaKey) && k === 'a') { e.preventDefault(); this.game.selectAllArmy(); return; }
     if (e.key === ' ') { e.preventDefault(); this.togglePause(); return; }
-    if (e.key === 'Escape') { this.game.cancelCurrent(); return; }
+    if (e.key === 'Escape') {
+      // 抽屉开着先关抽屉（一次只开一个面板），否则走原取消逻辑
+      if (this.hud.querySelector('#drawer')?.classList.contains('open')) { this.closeDrawer(); return; }
+      this.game.cancelCurrent(); return;
+    }
     if (k === '1') { this.game.setDoctrine('assault'); return; }
     if (k === '2') { this.game.setDoctrine('breakthrough'); return; }
     if (k === '3') { this.game.setDoctrine('defend'); return; }
@@ -1210,6 +1265,8 @@ export class GameUI {
     (this.hud.querySelector('#cmp-r') as HTMLElement).style.width = (sr / sum * 100).toFixed(1) + '%';
     (this.hud.querySelector('#cmp-pb') as HTMLElement).textContent = PHASE_LABEL[tac.phase.blue];
     (this.hud.querySelector('#cmp-pr') as HTMLElement).textContent = PHASE_LABEL[tac.phase.red];
+    const phaseBadge = this.hud.querySelector('#phase-badge');
+    if (phaseBadge) phaseBadge.textContent = `阶段 ${PHASE_LABEL[tac.phase.blue]}`;
 
     const obj1 = this.hud.querySelector('#obj1')!;
     const obj2 = this.hud.querySelector('#obj2')!;
@@ -1519,7 +1576,7 @@ export class GameUI {
   // ===== 新手引导（分步，可跳过，localStorage: war_tutorial_done） =====
   private tutSteps = [
     { ev: 'deploy', title: '① 部署兵力', text: '点底部兵种卡选数量，再点己方半场（或拖线）一次放出编队。先补一支装甲+步兵混编。', hl: '#cardbar' },
-    { ev: 'advance', title: '② 进攻推进', text: '框选编队后按 F（或指令抽屉「进攻推进」），全军向敌司令部攻击移动；学说 1/2/3 切换全军姿态。', hl: '#orderbar' },
+    { ev: 'advance', title: '② 进攻推进', text: '框选编队后按 F（或右侧「指挥」页签「进攻推进」），全军向敌司令部攻击移动；学说 1/2/3 切换全军姿态。', hl: '#drawer-tabs' },
     { ev: 'skill', title: '③ 战术支援', text: '炮火 Z / 烟幕 X / 空袭 C：先选落点再确认。烟幕压制敌军、掩护推进，炮火空袭注意友军伤害。', hl: '#skillbar' },
     { ev: 'capture', title: '④ 争夺补给点', text: '派兵进驻地图上的补给点圈内占领，收入提升、还能在点内前沿部署。打崩敌 HQ 防线后进驻争夺圈获胜。', hl: '#minimap-wrap' },
   ];
@@ -1579,7 +1636,7 @@ export class GameUI {
     };
     // 指挥点积压：提醒部署/科技
     if (game.getCredit() >= 900 && game.getUnitCount('blue') < 34) {
-      if (fire('credit', 120, '指挥点积压：部署增援或在指令抽屉升级科技')) return;
+      if (fire('credit', 120, '指挥点积压：部署增援或在右侧「科技」页签升级科技')) return;
     }
     // 我军被压制：提示烟幕
     const suppressed = game.units.some(u => u.team === 'blue' && u.alive() && game.tactical.suppressionOf(u) > 0.65);
@@ -1618,7 +1675,10 @@ export class GameUI {
     const el = this.hud.querySelector('#reinforce') as HTMLElement;
     if (!el) return;
     this.onReinforcePick = onPick;
-    el.style.display = 'flex';
+    // 先只亮小徽标，玩家点击后再展开三选一（不强占屏幕）
+    el.style.display = 'none';
+    const badge = this.hud.querySelector('#reinforce-badge') as HTMLElement | null;
+    if (badge) badge.style.display = '';
     el.innerHTML = `<div class="reinforce-box panel corner"><h3>${title}</h3>
       <div class="reinforce-row">${choices.map(c => `
         <button class="reinforce-card" data-reinforce="${c.id}">
@@ -1633,6 +1693,8 @@ export class GameUI {
   hideReinforcement() {
     const el = this.hud?.querySelector('#reinforce') as HTMLElement;
     if (el) el.style.display = 'none';
+    const badge = this.hud?.querySelector('#reinforce-badge') as HTMLElement | null;
+    if (badge) badge.style.display = 'none';
   }
   /** 指挥官技能列表（指挥面板容器）：父级灌数据 + 点击回调 */
   renderCommanderSkills(items: CommanderSkillItem[], onUse?: (id: string) => void) {

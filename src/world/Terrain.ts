@@ -348,13 +348,13 @@ export function createTerrain(scene: THREE.Scene, seed = 1337): TerrainData {
       const a = THREE.MathUtils.clamp(wt, 0, 1);
       r += (tr - r) * a; g += (tg - g) * a; bl += (tb - bl) * a;
     };
-    mixTo(b.forest * 0.82, 0.70, 0.86, 0.64);   // 深橄榄绿，不荧光不发淡
+    mixTo(b.forest * 0.88, 0.58, 0.80, 0.55);   // 森林带深绿（与草原/麦田拉开色差）
     mixTo(b.marsh * 0.85, 0.72, 0.86, 0.70);
-    mixTo(b.field * 0.92, 1.18, 1.02, 0.62);    // 金黄麦色（片元再叠田垄）
+    mixTo(b.field * 0.95, 1.30, 1.06, 0.52);    // 麦田金：东区一眼可读
     mixTo(fieldLaneAt(x, z) * b.field * 0.9, 0.90, 0.82, 0.64); // 田埂土褐
-    mixTo(b.urban * 0.9, 1.00, 1.02, 1.04);
+    mixTo(b.urban * 0.94, 0.92, 0.96, 1.04);    // 城镇冷灰
     mixTo(b.highland * 0.85, 0.92, 0.98, 1.06);
-    mixTo(b.scorched * 0.94, 0.84, 0.74, 0.64); // 焦土基色，片元再分深褐/灰褐/黑灰
+    mixTo(b.scorched * 0.96, 0.74, 0.68, 0.62); // 焦土灰褐去饱和，与绿/金形成中央留白带
     const scorchEdgeT = THREE.MathUtils.clamp(4 * b.scorched * (1 - b.scorched), 0, 1);
     mixTo(scorchEdgeT * 0.55, 1.02, 0.94, 0.66); // 焦土与草地之间的枯草色中间带
 
@@ -498,7 +498,7 @@ export function createTerrain(scene: THREE.Scene, seed = 1337): TerrainData {
         col = mix(col, wheatGround, vInfo.x * 0.64);
         col *= 1.0 + (row - 0.5) * 0.12 * vInfo.x;
         // 道路：浅褐压实土 + 深色双车辙，远看路网可辨
-        vec3 roadCol = vec3(0.42, 0.38, 0.30) * (0.86 + detail.g * 0.28);
+        vec3 roadCol = vec3(0.55, 0.50, 0.40) * (0.86 + detail.g * 0.28); // 主轴路面提亮，远看成引导线
         col = mix(col, roadCol, vInfo.z * 0.88);
         col *= 1.0 - vInfo.w * 0.36;
         // 物理地表：湿泥深色饱和、干燥尘土 pale 哑光、冲沟裸土、岩层水平条带
@@ -825,7 +825,7 @@ function addWindSway(mat: THREE.Material, amp: number, heightRef: number) {
 }
 
 function addGrass(group: THREE.Group, heightAt: (x:number,z:number)=>number, seed:number, rng:()=>number) {
-  const COUNT = LOW_DETAIL ? 24000 : 42000; // AAA 密度：草 15k→42k（移动端 7k→24k，高端手机吃满）
+  const COUNT = LOW_DETAIL ? 15000 : 28000; // 布景重构：草减量成簇，留白空地让分区可读
   const bladeGeo = new THREE.BufferGeometry();
   const v = new Float32Array([
     -0.22,0,0,   0.22,0,0,   0.04,1.5,0,
@@ -859,11 +859,15 @@ function addGrass(group: THREE.Group, heightAt: (x:number,z:number)=>number, see
     if (trenchCoverAt(x, z) > 0.1 || trenchMudAt(x, z) > 0.4) continue;
     const p = fbm((x/FIELD_SIZE+0.5)*9, nz*9, seed+55, 2);
     if (p > 0.58 && rng() < 0.75) continue;
+    // 成簇留白：大尺度噪声低值区整片留空（草甸空地），高值区成簇，不再全图均匀撒
+    const clump = fbm(x/95+21, z/95+6, seed+431, 3);
+    if (clump < 0.40 && rng() < 0.82) continue;
+    if (rng() > 0.35 + clump * 0.85) continue;
     // 地貌决定植被：麦田区让位给麦秆，焦土/城镇/沼泽植被稀疏
     const bm = biomeAt(x, z, seed);
     if (bm.field > 0.5) continue;
-    if (bm.scorched > 0.55 && rng() < 0.82) continue;
-    if (bm.urban > 0.5 && rng() < 0.85) continue;
+    if (bm.scorched > 0.35 && rng() < 0.96) continue; // 中央焦土留白：只留零星枯草
+    if (bm.urban > 0.4 && rng() < 0.95) continue; // 城镇灰区不长草
     if (bm.marsh > 0.45 && rng() < 0.7) continue;
     dummy.position.set(x, y, z);
     const s = 0.32+rng()*0.62;
@@ -881,7 +885,7 @@ function addGrass(group: THREE.Group, heightAt: (x:number,z:number)=>number, see
   chunks.build(group, 'grass');
   // 近景高草簇：更高更宽的草团（林缘/河岸/田边），与野花点缀一起补近景层次
   const tallChunks = new ChunkedInstances(bladeGeo, grassMat, true);
-  const TALL = LOW_DETAIL ? 3500 : 6500;
+  const TALL = LOW_DETAIL ? 2000 : 3800; // 高草只做林缘/河岸/田边带状点缀
   let tp = 0; guard = 0;
   while (tp < TALL && guard < TALL * 10) {
     guard++;
@@ -910,7 +914,7 @@ function addGrass(group: THREE.Group, heightAt: (x:number,z:number)=>number, see
   const flowerMat = new THREE.MeshLambertMaterial({ color: 0xffffff, side: THREE.DoubleSide, emissive: 0x141008 });
   addWindSway(flowerMat, 0.1, 0.62);
   const flowers = new ChunkedInstances(flowerGeo, flowerMat, true);
-  const FN = LOW_DETAIL ? 2200 : 4200;
+  const FN = LOW_DETAIL ? 900 : 1700; // 野花成片点缀而非全图星点噪声
   const flowerPalette = [0xf2ead2, 0xe8c84a, 0xc9a8d8, 0xe8e2f0, 0xd88a4a];
   let fp = 0; guard = 0;
   while (fp < FN && guard < FN * 12) {
@@ -952,7 +956,7 @@ function addFields(group: THREE.Group, heightAt: (x:number,z:number)=>number, se
     color: 0xffffff, side: THREE.DoubleSide, vertexColors: true, emissive: 0x171006,
   });
   addWindSway(mat, 0.22, 1.45); // 麦浪：幅度大于草，形成整片田野的风浪
-  const COUNT = LOW_DETAIL ? 20000 : 36000; // AAA：麦 14k→36k（移动端 6.5k→20k）
+  const COUNT = LOW_DETAIL ? 17000 : 32000; // 麦田保持东区金色主体，靠田块对比而非总量
   const chunks = new ChunkedInstances(geo, mat, true);
   const m = new THREE.Matrix4(), q = new THREE.Quaternion(), sc = new THREE.Vector3(), p = new THREE.Vector3();
   const up = new THREE.Vector3(0, 1, 0);
@@ -968,7 +972,7 @@ function addFields(group: THREE.Group, heightAt: (x:number,z:number)=>number, se
     if (roadDistance(x, z) < 4.6) continue;
     // 田块级密度错落：整块田疏密不同，而非均匀撒点
     const parcel = fbm(Math.floor(x / 52) * 0.37 + 5, Math.floor(z / 56) * 0.41 + 9, seed + 911, 2);
-    const density = (0.72 + parcel * 0.5) * Math.min(1, b.field * 1.35);
+    const density = (parcel < 0.34 ? 0.10 : 0.62 + parcel * 0.62) * Math.min(1, b.field * 1.35); // 整块休耕留白 vs 密植田块
     if (rng() > density) continue;
     const row = Math.round(x / 2.2) * 2.2;              // 田垄南北向成行（与片元垄沟一致）
     const px = row + (rng() - 0.5) * 0.85;
@@ -993,7 +997,7 @@ function addReeds(group: THREE.Group, heightAt: (x:number,z:number)=>number, see
   geo.translate(0, 0.75, 0);
   const mat = new THREE.MeshLambertMaterial({ color: 0x4e5c3c, side: THREE.DoubleSide, emissive: 0x0d1108 });
   addWindSway(mat, 0.2, 1.5);
-  const COUNT = LOW_DETAIL ? 2400 : 4200;
+  const COUNT = LOW_DETAIL ? 1200 : 2100;
   const chunks = new ChunkedInstances(geo, mat);
   const m = new THREE.Matrix4(), q = new THREE.Quaternion(), sc = new THREE.Vector3(), p = new THREE.Vector3();
   const up = new THREE.Vector3(0, 1, 0);
@@ -1014,7 +1018,7 @@ function addReeds(group: THREE.Group, heightAt: (x:number,z:number)=>number, see
   }
   // 河岸芦苇带：沿两岸水线成簇，桥位留空
   let rn = 0; guard = 0;
-  const RIVN = LOW_DETAIL ? 1500 : 2600;
+  const RIVN = LOW_DETAIL ? 1400 : 2400; // 河岸芦苇带保留：西区边界线
   while (rn < RIVN && guard++ < RIVN * 8) {
     const z = (rng() - 0.5) * (FIELD_SIZE - 12);
     if (Math.abs(z) < 9) continue;
@@ -1059,7 +1063,7 @@ function addReeds(group: THREE.Group, heightAt: (x:number,z:number)=>number, see
 
 function addTrees(group: THREE.Group, heightAt:(x:number,z:number)=>number, seed:number, rng:()=>number) {
   // 针叶林带：西岸河对岸成片 + 东北/东南林斑 + 北/南后方林缘，林间空地由噪声挖出
-  const COUNT = LOW_DETAIL ? 850 : 1500; // AAA：针叶 560→1500（移动端 300→850）
+  const COUNT = LOW_DETAIL ? 600 : 1050; // 针叶成带：西河对岸+东缘+后方林缘，中部留空
   const trunkGeo = new THREE.CylinderGeometry(0.16, 0.32, 3.0, 7);
   trunkGeo.translate(0, 1.5, 0);
   const coneGeo = new THREE.ConeGeometry(2.3, 5.2, 8);
@@ -1084,9 +1088,11 @@ function addTrees(group: THREE.Group, heightAt:(x:number,z:number)=>number, seed
     const nx=x/FIELD_SIZE+0.5, nz=z/FIELD_SIZE+0.5;
     // 林带密度场：西岸最密，东部麦田外缘次之，其余斑块
     let density = fbm(nx*5.2, nz*5.2, seed+210, 3);
-    if (x < riverCenterX(z) - 24) density += 0.22;
-    if (x > 232) density += 0.1;
-    if (density < 0.43) continue;                    // 林间空地（阈值下调，林带更密）
+    if (x < riverCenterX(z) - 24) density += 0.30;   // 西河岸森林带（主林带）
+    if (x > 232) density += 0.20;                    // 东缘山麓林带
+    if (Math.abs(z) > 252 && Math.abs(x) > 150) density += 0.16; // 北/南城镇后方林缘
+    if (x > -150 && x < 120 && Math.abs(z) < 200) density -= 0.22; // 中央草原/焦土留空，射界与构图留白
+    if (density < 0.52) continue;                    // 林间空地成片留白，不再均匀斑点林
     const bm = biomeAt(x, z, seed);
     if (bm.field > 0.25 || bm.scorched > 0.3 || bm.marsh > 0.45 || bm.urban > 0.3) continue;
     if (trenchCoverAt(x,z) > 0.1) continue;
@@ -1116,7 +1122,7 @@ function addTrees(group: THREE.Group, heightAt:(x:number,z:number)=>number, seed
   }
 
   // 焦土区烧焦枯树：带分叉残枝的炭化树干，密集于无人区与城镇边缘
-  const DEAD = LOW_DETAIL ? 240 : 420;
+  const DEAD = LOW_DETAIL ? 110 : 190; // 枯树立标只留焦土核心，稀疏才显眼
   const deadGeo = new THREE.CylinderGeometry(0.07, 0.36, 5.6, 6);
   deadGeo.translate(0, 2.8, 0);
   const branchGeo = new THREE.CylinderGeometry(0.03, 0.09, 2.4, 5);
@@ -1129,7 +1135,7 @@ function addTrees(group: THREE.Group, heightAt:(x:number,z:number)=>number, seed
     dg++;
     const x=(rng()-0.5)*(FIELD_SIZE-24), z=(rng()-0.5)*(FIELD_SIZE-24);
     const bm = biomeAt(x, z, seed);
-    if (bm.scorched < 0.42 && bm.urban < 0.45) continue;
+    if (bm.scorched < 0.62 || Math.abs(z) > 78) continue; // 只在中央无人区核心
     if (trenchCoverAt(x, z) > 0.1 || roadDistance(x,z) < 5) continue;
     const y = heightAt(x, z);
     const s = 0.7+rng()*0.9;
@@ -1152,7 +1158,7 @@ function addTrees(group: THREE.Group, heightAt:(x:number,z:number)=>number, seed
   group.add(dead, branches);
 
   // 阔叶树：城镇/农舍/河岸/田边点缀，球冠簇（3 个错位压扁二十面体）+ 分叉枝干
-  const BROAD = LOW_DETAIL ? 300 : 520;
+  const BROAD = LOW_DETAIL ? 180 : 320; // 阔叶只点缀河岸/城镇外缘/农场
   const bTrunkGeo = new THREE.CylinderGeometry(0.22, 0.42, 3.4, 7);
   bTrunkGeo.translate(0, 1.7, 0);
   const crownGeo = new THREE.IcosahedronGeometry(1.9, 1);
@@ -1181,9 +1187,7 @@ function addTrees(group: THREE.Group, heightAt:(x:number,z:number)=>number, seed
     const affinity = Math.max(
       riverD > 19 && riverD < 46 ? 0.85 : 0,
       bm.urban > 0.12 && bm.urban < 0.62 ? 0.8 : 0,
-      bm.field > 0.15 && bm.field < 0.55 ? 0.7 : 0,
-      bm.forest > 0.25 && bm.forest < 0.6 ? 0.65 : 0,
-      bm.marsh > 0.3 ? 0.55 : 0);
+      bm.field > 0.15 && bm.field < 0.5 ? 0.55 : 0); // 去掉林内/沼泽均匀点缀
     if (affinity <= 0 || rng() > affinity) continue;
     if (bm.scorched > 0.4 || roadDistance(x, z) < 7 || trenchCoverAt(x, z) > 0.1) continue;
     const y = heightAt(x, z);
@@ -1228,7 +1232,7 @@ function addTrees(group: THREE.Group, heightAt:(x:number,z:number)=>number, seed
   }
 
   // 林缘倒木与树桩：横卧圆木（带断枝）+ 锯口浅色桩面
-  const LOGS = LOW_DETAIL ? 160 : 280;
+  const LOGS = LOW_DETAIL ? 80 : 140;
   const logGeo = new THREE.CylinderGeometry(0.26, 0.34, 5.2, 8);
   logGeo.rotateZ(Math.PI / 2);
   const logMat = pbrMaterial('dirt', { seed: 9, repeat: 1, color: 0x5d4a34 });
@@ -1242,7 +1246,7 @@ function addTrees(group: THREE.Group, heightAt:(x:number,z:number)=>number, seed
     const x = (rng() - 0.5) * (FIELD_SIZE - 24), z = (rng() - 0.5) * (FIELD_SIZE - 24);
     const bm = biomeAt(x, z, seed);
     const riverD = Math.abs(x - riverCenterX(z));
-    if (!(bm.forest > 0.3 || (riverD > 17 && riverD < 40) || bm.scorched > 0.45)) continue;
+    if (!(bm.forest > 0.45 || (riverD > 19 && riverD < 36))) continue; // 倒木只在森林带/河岸
     if (roadDistance(x, z) < 6 || trenchCoverAt(x, z) > 0.1) continue;
     const y = heightAt(x, z);
     if (lp < LOGS && rng() < 0.62) {
@@ -1264,7 +1268,7 @@ function addTrees(group: THREE.Group, heightAt:(x:number,z:number)=>number, seed
 }
 
 function addRocks(group: THREE.Group, heightAt:(x:number,z:number)=>number, seed:number, rng:()=>number) {
-  const COUNT = 260;
+  const COUNT = 140; // 岩石只做山麓地标，不全图撒
   const geo = new THREE.DodecahedronGeometry(1, 1);
   const m = pbrMaterial('rock', { seed: seed+3, repeat: 1, roughness: 0.95 });
   const inst = new THREE.InstancedMesh(geo, m, COUNT);
@@ -1273,7 +1277,7 @@ function addRocks(group: THREE.Group, heightAt:(x:number,z:number)=>number, seed
   while (placed<COUNT && guard<COUNT*10) {
     guard++;
     const x=(rng()-0.5)*(FIELD_SIZE-20), z=(rng()-0.5)*(FIELD_SIZE-20), y=heightAt(x,z);
-    if (y<2) continue;
+    if (y<4.5 && biomeAt(x,z,seed).highland<0.35) continue;
     const s=0.6+rng()*1.8;
     dummy.position.set(x,y+s*0.3,z); dummy.scale.set(s, s*(0.55+rng()*0.5), s);
     dummy.rotation.set(rng()*3, rng()*6, rng()*3); dummy.updateMatrix();
@@ -1362,7 +1366,7 @@ export function buildCraterGeometry(seed = 7): THREE.BufferGeometry {
 
 function addCraters(group: THREE.Group, heightAt:(x:number,z:number)=>number, seed:number, rng:()=>number) {
   // 四种坑形轮换，避免全场复制同一轮廓；大小服从“小坑多、大坑少”，簇团疏密不一
-  const COUNT = LOW_DETAIL ? 450 : 750;
+  const COUNT = LOW_DETAIL ? 330 : 540; // 弹坑成簇于无人区，区外留白
   const variants = [0, 1, 2, 3].map(i => buildCraterGeometry(seed + i * 19));
   const m = new THREE.MeshStandardMaterial({
     vertexColors: true, transparent: true, alphaTest: 0.05,
@@ -1386,17 +1390,17 @@ function addCraters(group: THREE.Group, heightAt:(x:number,z:number)=>number, se
   const nrm = new THREE.Vector3(), qTilt = new THREE.Quaternion(), qYaw = new THREE.Quaternion();
   const UP = new THREE.Vector3(0, 1, 0);
   let placed = 0, guard = 0, clodCount = 0;
-  const CLOD_CAP = LOW_DETAIL ? 1800 : 3200;
+  const CLOD_CAP = LOW_DETAIL ? 900 : 1600;
   // 炮击散布规律：落点呈椭圆散布带——距离散布（射向）约为方向散布的 3~4 倍，
   // 射向以南北对射为主（双方炮兵纵深），带随机偏角；簇内高斯分布中心密边缘疏
   type Cluster = { x:number; z:number; spread:number; weight:number; ang:number; elong:number };
   const clusters: Cluster[] = [];
-  for (let i = 0; i < 30; i++) clusters.push({
+  for (let i = 0; i < 22; i++) clusters.push({
     x: (rng() - 0.5) * 520, z: (rng() - 0.5) * 132,
     spread: 13 + rng() * 38, weight: 0.35 + Math.pow(rng(), 2) * 2.4,
     ang: (rng() - 0.5) * 0.9, elong: 2.6 + rng() * 1.6,
   });
-  for (let i = 0; i < 12; i++) clusters.push({
+  for (let i = 0; i < 6; i++) clusters.push({ // 城镇方向少量簇
     x: (rng() - 0.5) * 310, z: (rng() > 0.5 ? 1 : -1) * (198 + rng() * 82),
     spread: 16 + rng() * 34, weight: 0.3 + rng() * 1.1,
     ang: (rng() - 0.5) * 1.2, elong: 2.4 + rng() * 1.5,
@@ -1410,7 +1414,7 @@ function addCraters(group: THREE.Group, heightAt:(x:number,z:number)=>number, se
   while (placed < COUNT && guard < COUNT * 24) {
     guard++;
     // 12% 孤立散坑，其余成簇；簇内用三角分布形成中心密、边缘疏
-    const isolated = rng() < 0.12;
+    const isolated = rng() < 0.04; // 几乎去掉全图孤立散坑
     const c = pickCluster();
     // 高斯近似（Irwin-Hall）沿射向拉长：u=射向偏移（长轴），v=横向偏移（短轴）
     const gauss = () => (rng() + rng() + rng() - 1.5) / 1.5;
@@ -1534,11 +1538,11 @@ function addGroundDetail(group: THREE.Group, heightAt:(x:number,z:number)=>numbe
   const trackGeo = new THREE.PlaneGeometry(0.85, 3.4); trackGeo.rotateX(-Math.PI/2);
   const trackMat = new THREE.MeshStandardMaterial({ color:0x2e2619, roughness:1, transparent:true, opacity:0.55, depthWrite:false, polygonOffset:true, polygonOffsetFactor:-1 });
   const tracks = new ChunkedInstances(trackGeo, trackMat);
+  // 履带/脚印只沿主轴线（南北主路+东西桥路）与次级路，不再斜穿麦田/草原造假走廊
   const corridors: [number,number,number,number][] = [
-    [36,-280,36,280],[152,-220,152,220],[-128,-240,-128,240],[-240,0,240,0],
-    [-60,-95,-60,95],[90,-95,90,95],[-190,-60,-40,60],[40,60,190,-60],
+    [36,-280,36,280],[-240,0,240,0],[152,-220,152,220],[-128,-240,-128,240],
   ];
-  const TN = LOW_DETAIL?1500:2600;
+  const TN = LOW_DETAIL?700:1250;
   for (let i=0;i<TN;i++){
     const c=corridors[Math.floor(rng()*corridors.length)];
     const t=rng(), x=c[0]+(c[2]-c[0])*t+(rng()-0.5)*7, z=c[1]+(c[3]-c[1])*t+(rng()-0.5)*7;
@@ -1557,7 +1561,7 @@ function addGroundDetail(group: THREE.Group, heightAt:(x:number,z:number)=>numbe
   const scorchGeo=new THREE.CircleGeometry(1,14); scorchGeo.rotateX(-Math.PI/2);
   const scorchMat=new THREE.MeshStandardMaterial({ color:0x1c1712, roughness:1, transparent:true, opacity:0.26, depthWrite:false, polygonOffset:true, polygonOffsetFactor:-1 });
   const scorch=new ChunkedInstances(scorchGeo,scorchMat);
-  const SN=LOW_DETAIL?300:520;
+  const SN=LOW_DETAIL?170:300;
   let sp=0,sg=0;
   while(sp<SN&&sg<SN*20){ sg++;
     const x=(rng()-0.5)*620,z=(rng()-0.5)*620;
@@ -1574,12 +1578,12 @@ function addGroundDetail(group: THREE.Group, heightAt:(x:number,z:number)=>numbe
   const gravelGeo=new THREE.DodecahedronGeometry(0.32,0);
   const gravelMat=pbrMaterial('rock',{seed:seed+21,repeat:1,color:0x6b655a,roughness:1});
   const gravel=new ChunkedInstances(gravelGeo,gravelMat);
-  const GN=LOW_DETAIL?2400:4200;
+  const GN=LOW_DETAIL?700:1350; // 碎石只进城镇/焦土/路边
   let gp=0,gg=0;
   while(gp<GN&&gg<GN*8){ gg++;
     const x=(rng()-0.5)*624,z=(rng()-0.5)*624;
     const bm=biomeAt(x,z,seed);
-    if(bm.field>0.5&&rng()<0.8) continue;
+    if(!(bm.urban>0.35||bm.scorched>0.5||roadDistance(x,z)<7)) continue;
     if(Math.abs(x-riverCenterX(z))<15) continue;
     const s=0.5+rng()*1.7;
     dummy.position.set(x,heightAt(x,z)+0.1*s,z);
@@ -1605,12 +1609,13 @@ function addGroundDetail(group: THREE.Group, heightAt:(x:number,z:number)=>numbe
   const bushMat=new THREE.MeshStandardMaterial({ color:0xffffff, vertexColors:true, roughness:0.98, flatShading:true, envMapIntensity:0.18 });
   const bushes=new ChunkedInstances(bushGeo,bushMat,true);
   const col=new THREE.Color();
-  const BN=LOW_DETAIL?850:1500; // 灌木 520→1500，林下层补齐
+  const BN=LOW_DETAIL?450:800; // 灌木只做林缘/河岸下层带
   let bp2=0,bg=0;
   while(bp2<BN&&bg<BN*14){ bg++;
     const x=(rng()-0.5)*620,z=(rng()-0.5)*620;
     const bm=biomeAt(x,z,seed);
-    if(bm.scorched>0.5||bm.urban>0.45) continue;
+    if(bm.scorched>0.35||bm.urban>0.35||bm.field>0.4) continue;
+    if(!(bm.forest>0.4||bm.marsh>0.3)) continue;
     if(Math.abs(x-riverCenterX(z))<16||roadDistance(x,z)<5) continue;
     const s=0.7+rng()*1.5;
     dummy.position.set(x,heightAt(x,z)+s*0.42,z);
@@ -1624,11 +1629,11 @@ function addGroundDetail(group: THREE.Group, heightAt:(x:number,z:number)=>numbe
   const brickGeo=new THREE.BoxGeometry(0.42,0.2,0.22);
   const brickMat=new THREE.MeshStandardMaterial({ color:0xffffff, roughness:0.94, envMapIntensity:0.3 });
   const bricks=new ChunkedInstances(brickGeo,brickMat,true,false);
-  const BRN=LOW_DETAIL?1700:3000; let brp=0,brg=0;
+  const BRN=LOW_DETAIL?600:1150; let brp=0,brg=0; // 砖块只在城镇 let brp=0,brg=0;
   while(brp<BRN&&brg<BRN*10){ brg++;
     const x=(rng()-0.5)*624,z=(rng()-0.5)*624;
     const bm=biomeAt(x,z,seed);
-    const near=Math.max(bm.urban, bm.scorched*0.55);
+    const near=bm.urban; // 焦土/草原不再撒砖
     if(rng()>near*1.15) continue;
     if(Math.abs(x-riverCenterX(z))<15) continue;
     const s=0.8+rng()*1.5;
@@ -1643,7 +1648,7 @@ function addGroundDetail(group: THREE.Group, heightAt:(x:number,z:number)=>numbe
   const mudGeo=new THREE.PlaneGeometry(1.1,4.2); mudGeo.rotateX(-Math.PI/2);
   const mudMat=new THREE.MeshStandardMaterial({ color:0x3a3126, roughness:0.16, metalness:0, envMapIntensity:1.25, transparent:true, opacity:0.82, depthWrite:false, polygonOffset:true, polygonOffsetFactor:-1 });
   const muds=new ChunkedInstances(mudGeo,mudMat,false,false);
-  const MN=LOW_DETAIL?700:1200;
+  const MN=LOW_DETAIL?320:580;
   for(let i=0;i<MN;i++){
     const c=corridors[Math.floor(rng()*corridors.length)];
     const tt=rng(), x=c[0]+(c[2]-c[0])*tt+(rng()-0.5)*6, z=c[1]+(c[3]-c[1])*tt+(rng()-0.5)*6;
@@ -1662,7 +1667,7 @@ function addGroundDetail(group: THREE.Group, heightAt:(x:number,z:number)=>numbe
   const tuftGeo=new THREE.IcosahedronGeometry(0.55,0);
   const tuftMat=new THREE.MeshStandardMaterial({ color:0xffffff, roughness:0.98, flatShading:true, envMapIntensity:0.16 });
   const tufts=new ChunkedInstances(tuftGeo,tuftMat,true,false);
-  const TUN=LOW_DETAIL?2000:3600; let tup=0,tug=0;
+  const TUN=LOW_DETAIL?950:1750; let tup=0,tug=0; // 路边草簇沿主轴柔化路缘 let tup=0,tug=0;
   while(tup<TUN&&tug<TUN*12){ tug++;
     const x=(rng()-0.5)*624,z=(rng()-0.5)*624;
     const rd=roadDistance(x,z);
@@ -1683,7 +1688,7 @@ function addGroundDetail(group: THREE.Group, heightAt:(x:number,z:number)=>numbe
   const stoneMat=pbrMaterial('rock',{seed:seed+31,repeat:1,color:0x8d8a80,roughness:0.72});
   stoneMat.envMapIntensity=0.55; // 湿石微反光
   const stones=new ChunkedInstances(stoneGeo,stoneMat,false,false);
-  const STN=LOW_DETAIL?1600:2800;
+  const STN=LOW_DETAIL?850:1550;
   for(let i=0;i<STN;i++){
     const z=(rng()-0.5)*(FIELD_SIZE-16);
     const side=rng()<0.5?-1:1;
@@ -1699,12 +1704,12 @@ function addGroundDetail(group: THREE.Group, heightAt:(x:number,z:number)=>numbe
   const soilGeo=new THREE.DodecahedronGeometry(0.24,0);
   const soilMat=new THREE.MeshStandardMaterial({ color:0xffffff, roughness:1, flatShading:true, envMapIntensity:0.18 });
   const soil=new ChunkedInstances(soilGeo,soilMat,true);
-  const SON=LOW_DETAIL?3500:6500; let sop=0,sog=0;
+  const SON=LOW_DETAIL?1100:2100; let sop=0,sog=0; // 土块小散布大幅降噪 let sop=0,sog=0;
   while(sop<SON&&sog<SON*6){ sog++;
     const x=(rng()-0.5)*624,z=(rng()-0.5)*624;
     if(Math.abs(x-riverCenterX(z))<14) continue;
     const bm=biomeAt(x,z,seed);
-    const dens=0.25+bm.scorched*0.75+bm.urban*0.7+bm.marsh*0.3-bm.field*0.35;
+    const dens=bm.scorched*0.85+bm.urban*0.75; // 草原/麦田/森林地面留白，只焦土城镇有土块
     if(rng()>dens) continue;
     const s=0.5+rng()*1.6;
     dummy.position.set(x,heightAt(x,z)+0.06*s,z);
@@ -1720,7 +1725,7 @@ function addGroundDetail(group: THREE.Group, heightAt:(x:number,z:number)=>numbe
   const charGeo=new THREE.BoxGeometry(1,1,1);
   const charMat=new THREE.MeshStandardMaterial({ color:0xffffff, roughness:0.92, metalness:0.25, envMapIntensity:0.35 });
   const charred=new ChunkedInstances(charGeo,charMat,true);
-  const CHN=LOW_DETAIL?900:1700; let chp=0,chg=0;
+  const CHN=LOW_DETAIL?420:780; let chp=0,chg=0;
   while(chp<CHN&&chg<CHN*14){ chg++;
     const x=(rng()-0.5)*620,z=(rng()-0.5)*620;
     const bm=biomeAt(x,z,seed);
@@ -1740,7 +1745,7 @@ function addGroundDetail(group: THREE.Group, heightAt:(x:number,z:number)=>numbe
   const footGeo=new THREE.CircleGeometry(0.32,10); footGeo.rotateX(-Math.PI/2);
   const footMat=new THREE.MeshStandardMaterial({ color:0x33291c, roughness:1, transparent:true, opacity:0.5, depthWrite:false, polygonOffset:true, polygonOffsetFactor:-1 });
   const feet=new ChunkedInstances(footGeo,footMat);
-  const FTN=LOW_DETAIL?1100:2100;
+  const FTN=LOW_DETAIL?350:680; // 脚印只沿主轴/城镇街道
   for(let i=0;i<FTN;i++){
     const c=corridors[Math.floor(rng()*corridors.length)];
     const tt=rng(), x=c[0]+(c[2]-c[0])*tt+(rng()-0.5)*11, z=c[1]+(c[3]-c[1])*tt+(rng()-0.5)*11;
@@ -1771,7 +1776,7 @@ function addRealismDetail(group: THREE.Group, heightAt:(x:number,z:number)=>numb
   const mudPoolMat = new THREE.MeshStandardMaterial({ color:0x2c2a24, roughness:0.08, metalness:0,
     envMapIntensity:1.5, transparent:true, opacity:0.86, depthWrite:false, polygonOffset:true, polygonOffsetFactor:-2 });
   const mudPools = new ChunkedInstances(mudPoolGeo, mudPoolMat);
-  const MP = LOW_DETAIL?420:760; let mp=0, mg=0;
+  const MP = LOW_DETAIL?230:420; let mp=0, mg=0;
   while (mp<MP && mg<MP*16) { mg++;
     const x=(rng()-0.5)*620, z=(rng()-0.5)*620, y=heightAt(x,z);
     if (Math.abs(x-riverCenterX(z))<14 || roadDistance(x,z)<3.6) continue;
@@ -1787,12 +1792,12 @@ function addRealismDetail(group: THREE.Group, heightAt:(x:number,z:number)=>numb
   const dustMat = new THREE.MeshStandardMaterial({ color:0x9a8a6c, roughness:1, transparent:true,
     opacity:0.34, depthWrite:false, polygonOffset:true, polygonOffsetFactor:-1 });
   const dusts = new ChunkedInstances(mudPoolGeo, dustMat);
-  const DN = LOW_DETAIL?380:680; let dp=0, dg=0;
+  const DN = LOW_DETAIL?190:340; let dp=0, dg=0;
   while (dp<DN && dg<DN*14) { dg++;
     const x=(rng()-0.5)*620, z=(rng()-0.5)*620, y=heightAt(x,z);
     if (Math.abs(x-riverCenterX(z))<15) continue;
     const bm=biomeAt(x,z,seed);
-    if (moistureAt(x,z,seed,y)>0.4 || bm.marsh>0.25) continue;
+    if (moistureAt(x,z,seed,y)>0.4 || bm.scorched<0.45) continue; // 尘土斑只在焦土
     const s=2+rng()*4.5;
     dummy.position.set(x,y+0.045,z); dummy.rotation.set(0,rng()*6.28,0);
     dummy.scale.set(s,1,s*(0.55+rng()*0.6)); dummy.updateMatrix();
@@ -1806,7 +1811,7 @@ function addRealismDetail(group: THREE.Group, heightAt:(x:number,z:number)=>numb
   const outcrops = new ChunkedInstances(outcropGeo, outcropMat, true);
   const scree = new ChunkedInstances(new THREE.DodecahedronGeometry(0.3,0),
     new THREE.MeshStandardMaterial({ color:0xffffff, roughness:1, flatShading:true, envMapIntensity:0.25 }), true);
-  const ON = LOW_DETAIL?260:470; let op=0, og=0;
+  const ON = LOW_DETAIL?160:290; let op=0, og=0;
   while (op<ON && og<ON*22) { og++;
     const x=(rng()-0.5)*624, z=(rng()-0.5)*624, y=heightAt(x,z);
     const sl=slopeOf(x,z);
@@ -1872,7 +1877,7 @@ function addRealismDetail(group: THREE.Group, heightAt:(x:number,z:number)=>numb
   const charTuftGeo = new THREE.IcosahedronGeometry(0.6,0);
   const charTuftMat = new THREE.MeshStandardMaterial({ color:0xffffff, roughness:1, flatShading:true, envMapIntensity:0.1 });
   const charTufts = new ChunkedInstances(charTuftGeo, charTuftMat, true);
-  const CN = LOW_DETAIL?900:1600; let cp=0, cg=0;
+  const CN = LOW_DETAIL?450:820; let cp=0, cg=0;
   while (cp<CN && cg<CN*16) { cg++;
     const x=(rng()-0.5)*620, z=(rng()-0.5)*620;
     const bm=biomeAt(x,z,seed);
@@ -1890,12 +1895,12 @@ function addRealismDetail(group: THREE.Group, heightAt:(x:number,z:number)=>numb
 
   // 6) 散落装备：弹药箱/头盔/步枪小件，集中在壕线、道路与焦土（战斗遗留）
   const spots: [number,number][] = [];
-  const SN2 = LOW_DETAIL?520:920; let sg2=0;
+  const SN2 = LOW_DETAIL?240:430; let sg2=0; // 散落装备只在壕线/路边 let sg2=0;
   while (spots.length<SN2 && sg2<SN2*18) { sg2++;
     const x=(rng()-0.5)*610, z=(rng()-0.5)*610;
     const bm=biomeAt(x,z,seed);
     const nearTrench = Math.min(...[104,160,216].map(v=>Math.abs(Math.abs(z)-v)))<9;
-    if (!nearTrench && bm.scorched<0.45 && roadDistance(x,z)>7) continue;
+    if (!nearTrench && roadDistance(x,z)>6) continue;
     if (Math.abs(x-riverCenterX(z))<15) continue;
     spots.push([x,z]);
   }
@@ -1953,7 +1958,7 @@ function addRealismDetail(group: THREE.Group, heightAt:(x:number,z:number)=>numb
   const gullyMat = new THREE.MeshStandardMaterial({ color:0x4a3d2c, roughness:0.96, transparent:true,
     opacity:0.55, depthWrite:false, polygonOffset:true, polygonOffsetFactor:-1 });
   const gullyStrips = new ChunkedInstances(gullyGeo, gullyMat);
-  const GN2 = LOW_DETAIL?340:600; let gp2=0, gg2=0;
+  const GN2 = LOW_DETAIL?190:340; let gp2=0, gg2=0;
   while (gp2<GN2 && gg2<GN2*20) { gg2++;
     const x=(rng()-0.5)*620, z=(rng()-0.5)*620;
     if (gullyAt(x,z,seed)<0.34) continue;
@@ -1986,16 +1991,17 @@ function addBackdrop(group: THREE.Group, seed:number, rng:()=>number) {
   const dummy=new THREE.Object3D();
   const col=new THREE.Color();
   const rings=[
-    { n:52, rMin:470, rMax:640, hMin:55, hMax:150, cA:new THREE.Color(0x51655e), cB:new THREE.Color(0x647a72) },
-    { n:44, rMin:680, rMax:880, hMin:110, hMax:240, cA:new THREE.Color(0x8ba3b4), cB:new THREE.Color(0xa7bcc9) },
-  ];
+    { n:44, rMin:480, rMax:650, hMin:48, hMax:140, cA:new THREE.Color(0x42584e), cB:new THREE.Color(0x5a7264) },
+    { n:36, rMin:700, rMax:900, hMin:120, hMax:260, cA:new THREE.Color(0x93aabd), cB:new THREE.Color(0xb4c7d4) },
+  ]; // 近环深蓝绿、远环浅蓝灰：大气透视两级分明
   for(const ring of rings){
     const inst=new THREE.InstancedMesh(geo,mat,ring.n);
     for(let i=0;i<ring.n;i++){
       const a=i/ring.n*Math.PI*2+(rng()-0.5)*0.1;
       const r=ring.rMin+rng()*(ring.rMax-ring.rMin);
       const x=Math.cos(a)*r, z=Math.sin(a)*r;
-      const h=ring.hMin+rng()*(ring.hMax-ring.hMin), w=150+rng()*190;
+      const dirK=0.55+0.65*Math.abs(Math.cos(a)); // 东西两侧山高、南北压低给城镇/HQ 天际线留白
+      const h=(ring.hMin+rng()*(ring.hMax-ring.hMin))*dirK, w=170+rng()*210;
       dummy.position.set(x,-8,z);
       dummy.scale.set(w,h,w*(0.65+rng()*0.6));
       dummy.rotation.set(0,rng()*6.28,0);
@@ -2012,11 +2018,12 @@ function addBackdrop(group: THREE.Group, seed:number, rng:()=>number) {
   const treeGeo=new THREE.ConeGeometry(3.2,11,6);
   treeGeo.translate(0,5.5,0);
   const treeMat=new THREE.MeshStandardMaterial({ color:0x3d5045, roughness:1, flatShading:true, envMapIntensity:0.15 });
-  const TN=LOW_DETAIL?500:900;
+  const TN=LOW_DETAIL?340:620;
   const treeline=new THREE.InstancedMesh(treeGeo,treeMat,TN);
   for(let i=0;i<TN;i++){
     const a=rng()*Math.PI*2;
-    const r=385+rng()*95;
+    if (Math.abs(Math.sin(a))>0.86 && rng()<0.55) { dummy.scale.setScalar(0.001); dummy.position.set(0,-60,0); dummy.updateMatrix(); treeline.setMatrixAt(i,dummy.matrix); continue; } // 南北向林线稀疏，城镇方向通透
+    const r=395+rng()*85+Math.sin(a*3+seed)*28; // 林线半径起伏成簇，非均匀圆环
     const x=Math.cos(a)*r, z=Math.sin(a)*r;
     const s=0.8+rng()*1.1;
     dummy.position.set(x,-2,z);
@@ -2092,7 +2099,7 @@ function addRoadMarkings(group: THREE.Group, heightAt:(x:number,z:number)=>numbe
   };
   addLine(36,-300,36,300);
   addLine(-300,0,244,0);
-  addLine(152,-230,152,230);
+  // 农田路不画标线：标线只属于南北主路+东西桥路主轴
   const merged = mergeMeshes(marks);
   group.add(merged);
 }
@@ -2290,7 +2297,7 @@ export function createSky(scene: THREE.Scene, lowQuality = false): SkyBundle {
   scene.add(fill);
 
   // 线性雾：近处 280m 内零雾，700m 处仅约 1/3 雾化、地标清晰可辨，1500m 融入地平线
-  scene.fog = new THREE.Fog(0xcfe0ec, 280, 1500);
+  scene.fog = new THREE.Fog(0xcfe0ec, 360, 1280); // 近中景零雾保分区可读，远山/林线被雾分层
 
   // 太阳镜头光晕（低视角朝太阳时）：主辉光 + 两颗沿光轴的光斑，克制强度、雨天消失
   const flareTex = softDiscTexture('rgba(255,244,214,1)', 'rgba(255,236,190,0)');

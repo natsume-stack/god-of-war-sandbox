@@ -254,7 +254,7 @@ export class Combat {
       if (u.def.damage > 0 && u.target && canTarget && inRange) {
         if (!u.def.air || u.def.id === 'heli') u.faceTowards(u.target.position, dt);
         u.state = 'attacking';
-        if (u.canAttack()) {
+        if (u.canAttack() && this.releaseEnvelope(u, u.target)) {
           const jamFactor = now < u.jammedUntil ? 2.2 : 1;
           u.cooldown = u.def.attackInterval * jamFactor;
           this.fire(u, u.target, now);
@@ -567,6 +567,28 @@ export class Combat {
 
 
   /**
+   * 武器释放包线：固定翼不能只看距离开火。
+   * 轰炸机只在通场段、机头对准目标时投弹（脱离/盘旋不往身后扔）；
+   * 巡飞弹只在俯冲末段引爆；战斗机导弹需目标在机头前半球（导引头视场）。
+   * 直升机有旋转炮塔/挂架，不受机头方向限制。
+   */
+  private releaseEnvelope(u: Unit, target: Unit): boolean {
+    if (!u.def.air || u.def.id === 'heli') return true;
+    const dx = target.position.x - u.position.x;
+    const dz = target.position.z - u.position.z;
+    const horiz = Math.hypot(dx, dz);
+    if (horiz < 0.01) return u.def.id === 'loitering';
+    const fx = Math.sin(u.group.rotation.y), fz = Math.cos(u.group.rotation.y);
+    const cos = (fx * dx + fz * dz) / horiz; // 1=正前方，-1=正后方
+    switch (u.def.id) {
+      case 'bomber': return u.flightPhase === 'run' && horiz >= 18 && horiz <= 125 && cos > 0.86;
+      case 'loitering': return u.flightPhase === 'dive' && horiz <= 48 && cos > 0.65;
+      case 'fighter': return cos > 0.25;
+      default: return true;
+    }
+  }
+
+  /**
    * 飞行力学（游戏尺度，物理关系真实）：
    * 协调转弯 ω = g·tan(bank)/v，bank 由所需转弯率反解并钳制机型上限；
    * 俯冲加速/上拉减速（能量交换）、爬升率限制、失速下限速度；
@@ -872,7 +894,7 @@ export class Combat {
       }
     } else if (u.def.damageType === 'explosive' || u.def.splash >= 8) {
       // 曲射炮弹：抛物线飞行（迫击炮高抛物线借 bomb 弧高、飞行更久），落点爆炸
-      const shellKind: WeaponKind = u.def.id === 'mortar' ? 'bomb' : wk;
+      const shellKind: WeaponKind = u.def.id === 'mortar' ? 'mortar' : wk;
       const hitRoll = Math.random() < accuracy;
       this.d.effects.shell(from, to, () => {
         if (hitRoll) this.applyDamageAt(to, dmg, u.team, u.def.splash, 'explosive', wk, u, shooterPos);

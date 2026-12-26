@@ -121,15 +121,15 @@ export function buildTrenchVisuals(group: THREE.Group, heightAt: (x:number,z:num
   bagMatAlt.envMapIntensity = 0.4; bagMatAlt.aoMapIntensity = 0.75;
   const bagPositions: { x:number;y:number;z:number;rx:number;ry:number;s:number;alt:boolean }[] = [];
 
-  const step = 1.65; // AAA：沙袋间距加密
+  const step = 2.15; // 布景重构：沙袋墙降密，壕线轮廓靠胸墙地形+沙袋节点读出
   for (const line of TRENCH_LINES) {
     for (let x = -296; x <= 296; x += step) {
       const lz = lineZ(line, x);
       const towardEnemySign = line.team === 'blue' ? -1 : 1;
       // 胸墙（朝敌方）：3 层交错；背墙：2 层
       const walls = [
-        { off: line.halfWidth + 0.4 + towardEnemySign * 0.7, layers: 4, sign: towardEnemySign },
-        { off: line.halfWidth + 0.4 - towardEnemySign * 0.7, layers: 3, sign: -towardEnemySign },
+        { off: line.halfWidth + 0.4 + towardEnemySign * 0.7, layers: 3, sign: towardEnemySign },
+        { off: line.halfWidth + 0.4 - towardEnemySign * 0.7, layers: 2, sign: -towardEnemySign },
       ];
       for (const w of walls) {
         const baseZ = lz + w.off;
@@ -185,10 +185,10 @@ export function buildTrenchVisuals(group: THREE.Group, heightAt: (x:number,z:num
   const coilGeo = new THREE.TorusGeometry(1.15, 0.055, 5, 18);
   // 铁丝网带：无人区四道蛇腹网线（z=±72/±86），道路处留缺口
   const coilSpots: [number, number][] = [];
-  for (const rz of [64, 72, 80, 88, -64, -72, -80, -88]) { // 铁丝网四道→八道
-    for (let x = -292; x <= 292; x += 5.2) {
+  for (const rz of [68, 80, 92, -68, -80, -92]) { // 铁丝网三道带：无人区边界清晰，不糊成网毯
+    for (let x = -292; x <= 292; x += 6.8) {
       if (Math.abs(x-36)<10 || Math.abs(x-152)<10 || Math.abs(x+128)<10) continue;
-      if (rng() < 0.14) continue; // 炮火撕开的缺口
+      if (rng() < 0.20) continue; // 炮火撕开的缺口
       coilSpots.push([x + (rng()-0.5)*2, rz + Math.sin(x*0.05)*4 + (rng()-0.5)*2]);
     }
   }
@@ -242,7 +242,7 @@ export function buildTrenchVisuals(group: THREE.Group, heightAt: (x:number,z:num
   function lineWidth() { return 2.2; }
   for (const line of TRENCH_LINES) {
     if (line.role === 'reserve') continue;
-    for (let x = -284; x <= 284; x += 4.2) {
+    for (let x = -284; x <= 284; x += 6.4) {
       if (rng() < 0.22) continue;
       const lz = lineZ(line, x);
       planks.push(x, heightAt(x, lz) - 0.55, lz, (rng()-0.5)*0.3);
@@ -265,7 +265,7 @@ export function buildTrenchVisuals(group: THREE.Group, heightAt: (x:number,z:num
   {
     const spots: { x: number; y: number; z: number; ry: number; s: number }[] = [];
     for (const line of TRENCH_LINES) {
-      for (let x = -288; x <= 288; x += 8) {
+      for (let x = -288; x <= 288; x += 12) {
         if (rng() < 0.45) continue;
         const px = x + (rng() - 0.5) * 6;
         const pz = lineZ(line, px) + (rng() - 0.5) * 1.6;
@@ -301,7 +301,7 @@ export function buildTrenchVisuals(group: THREE.Group, heightAt: (x:number,z:num
     for (const line of TRENCH_LINES) {
       if (line.role === 'reserve') continue;
       const sign = line.team === 'blue' ? -1 : 1;
-      for (let x = -290; x <= 290; x += LOWT ? 5.5 : 3.6) { // 护板加密，移动端不砍太稀
+      for (let x = -290; x <= 290; x += LOWT ? 7.5 : 5.2) { // 护板降密
         if (rng() < 0.3) continue;
         const lz = lineZ(line, x);
         const wz = lz + sign * (line.halfWidth + 0.15);
@@ -368,8 +368,8 @@ export function buildTrenchVisuals(group: THREE.Group, heightAt: (x:number,z:num
       for (let x = -292; x <= 292; x += 7) {
         const px = x + (rng() - 0.5) * 5;
         const pz = lineZ(line, px) + (rng() - 0.5) * 2.2;
-        if (rng() < 0.34) slumps.push({ x: px, y: heightAt(px, pz) + 0.32, z: pz, ry: rng() * 6.28, s: 0.8 + rng() * 1.5 });
-        if (rng() < 0.16) sumps.push({ x: px, y: heightAt(px, pz) + 0.1, z: pz, ry: rng() * 6.28, s: 0.7 + rng() * 0.8 });
+        if (rng() < 0.20) slumps.push({ x: px, y: heightAt(px, pz) + 0.32, z: pz, ry: rng() * 6.28, s: 0.8 + rng() * 1.5 });
+        if (rng() < 0.10) sumps.push({ x: px, y: heightAt(px, pz) + 0.1, z: pz, ry: rng() * 6.28, s: 0.7 + rng() * 0.8 });
       }
     }
     const slumpMesh = new THREE.InstancedMesh(slumpGeo, slumpMat, Math.max(1, slumps.length));

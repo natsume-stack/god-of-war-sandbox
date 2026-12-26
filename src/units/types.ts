@@ -136,7 +136,7 @@ export const UNIT_DEFS: UnitDef[] = [
     damageType:'missile', targets:'air', air:true, scale:2.6, vision: 180, icon:'✈️', iconColor:'#6c93a6',
     aa:true, missiles:2, buildMs:800 }),
   D({ id:'bomber', name:'战略轰炸机', code:'BMBR', category:'aircraft', desc:'重型轰炸机，对地面目标倾泻大量炸弹',
-    cost:520, hp:760, armor:0.36, speed:16, range: 180, damage:120, attackInterval:2.8, splash: 34,
+    cost:520, hp:760, armor:0.36, speed:16, range: 180, damage:120, attackInterval:1.5, splash: 34,
     damageType:'explosive', targets:'ground', air:true, scale:3.2, vision: 160, icon:'🛩️', iconColor:'#7a7f98',
     missiles:4, buildMs:1000 }),
   D({ id:'drone', name:'侦察无人机', code:'UAV', category:'aircraft', desc:'高空侦察，揭示隐形单位并引导火力',
