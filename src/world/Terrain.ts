@@ -470,6 +470,17 @@ export function createTerrain(scene: THREE.Scene, seed = 1337): TerrainData {
           c += texture2D(tSand, uv).rgb * w.w;
           return c;
         }
+        // 近景细节法线扰动（bump 式屏幕空间导数法，无需切线属性）：
+        // 以微观噪声高度场扰动法线，近看地面有土粒/草茬的受光颗粒感，远处自动淡出
+        vec3 perturbNormalArb(vec3 surfPos, vec3 surfNorm, vec2 dHdxy){
+          vec3 vSigmaX = dFdx(surfPos);
+          vec3 vSigmaY = dFdy(surfPos);
+          vec3 R1 = cross(vSigmaY, surfNorm);
+          vec3 R2 = cross(surfNorm, vSigmaX);
+          float fDet = dot(vSigmaX, R1);
+          vec3 vGrad = sign(fDet) * (dHdxy.x * R1 + dHdxy.y * R2);
+          return normalize(abs(fDet) * surfNorm - vGrad);
+        }
       `)
       .replace('#include <map_fragment>', `
         vec4 s = vSplat;
@@ -509,6 +520,31 @@ export function createTerrain(scene: THREE.Scene, seed = 1337): TerrainData {
         col = mix(col, vec3(0.34, 0.28, 0.20) * (0.75 + detail.r * 0.5), vInfo2.y * 0.78);
         float strataBand = 0.5 + 0.5 * sin(vWPos.y * 2.4 + cnoise(vWPos.xz * 0.05) * 3.0);
         col = mix(col, mix(vec3(0.36, 0.35, 0.33), vec3(0.52, 0.48, 0.42), strataBand), vInfo2.w * s.z * 0.85);
+        // ===== 近景微观细节（<110m 淡入）：土粒/草茬颗粒、草地斑块、泥-草锯齿过渡 =====
+        // 与草叶同色系：地面斑块托住草簇根部，近看不再是“贴图上插几何体”
+        float camDistG = distance(cameraPosition, vWPos);
+        float nearK = 1.0 - smoothstep(38.0, 110.0, camDistG);
+        float micro1 = cnoise(vWPos.xz * 1.35);                    // ~0.7m 土粒/草茬
+        float micro2 = cnoise(vWPos.xz * 4.6 + 31.0);              // ~0.2m 细颗粒
+        float micro = micro1 * 0.62 + micro2 * 0.38;
+        float gMicroH = micro * nearK * (s.x * 0.55 + s.y * 0.85 + s.z * 0.7 + s.w * 0.4);
+        col *= 1.0 + (micro - 0.5) * 0.30 * nearK * (0.35 + 0.65 * max(s.x, s.y));
+        // 草地斑块：深绿草茬斑与枯草斑在草权重内交错（尺度 ~1.5m，与草簇密度呼应）
+        float tuftN = cnoise(vWPos.xz * 0.66 + 53.0);
+        float tuftN2 = cnoise(vWPos.xz * 2.1 + 71.0);
+        col = mix(col, vec3(0.16, 0.23, 0.10), s.x * nearK * smoothstep(0.58, 0.82, tuftN) * 0.5);
+        col = mix(col, vec3(0.46, 0.40, 0.22), s.x * nearK * smoothstep(0.62, 0.86, tuftN2) * smoothstep(0.55, 0.3, tuftN) * 0.42);
+        // 泥土-草过渡带锯齿化：混合区（s.x*s.y 最大处）用噪声阈值打破平滑插值，
+        // 形成真实的草皮边缘啃食感，而非两张贴图的线性淡入淡出
+        float ecotone = clamp(4.0 * s.x * s.y, 0.0, 1.0) * nearK;
+        float edgeN = cnoise(vWPos.xz * 1.9 + 97.0) * 0.65 + micro2 * 0.35;
+        col = mix(col, vec3(0.30, 0.24, 0.16) * (0.8 + micro * 0.4),
+                  ecotone * smoothstep(0.52, 0.72, edgeN) * 0.55);
+        col = mix(col, vec3(0.20, 0.27, 0.13),
+                  ecotone * smoothstep(0.48, 0.28, edgeN) * 0.45);
+        // 麦田近景：垄间碎秸秆金色斑点（与麦穗同色，托住麦秆根部）
+        col = mix(col, vec3(0.62, 0.48, 0.22),
+                  vInfo.x * nearK * smoothstep(0.6, 0.85, cnoise(vWPos.xz * 2.6 + 113.0)) * 0.4);
         // 轻微降饱和，自然橄榄而非荧光绿
         float lum = dot(col, vec3(0.2126, 0.7152, 0.0722));
         col = mix(vec3(lum), col, 1.03); // 直渲也保饱和，不洗白
@@ -533,6 +569,15 @@ export function createTerrain(scene: THREE.Scene, seed = 1337): TerrainData {
           s.x*0.96 + s.y*mix(0.88, 0.42, gWet) + s.z*0.82 + s.w*0.94 + gScorch*0.1,
           mix(0.35, 0.08, uRain * smoothstep(0.55, 0.95, gWet)), 1.0);
         diffuseColor.rgb *= 1.0 - gWet*0.07;
+      `)
+      .replace('#include <normal_fragment_maps>', `#include <normal_fragment_maps>
+        // 微观细节法线：近景土粒/草茬受光颗粒（gMicroH 已含距离淡出与 splat 权重，
+        // 湿泥处减弱——湿土表面更平滑反光）；远景零扰动，不产生摩尔纹
+        {
+          float bumpK = 0.55 * (1.0 - gWet * 0.65);
+          vec2 dHdxy = vec2(dFdx(gMicroH), dFdy(gMicroH)) * bumpK;
+          normal = perturbNormalArb(-vViewPosition, normal, dHdxy);
+        }
       `);
   };
   material.needsUpdate = true;
@@ -771,6 +816,12 @@ class ChunkedInstances {
       if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
       inst.computeBoundingSphere();
       inst.name = name;
+      // 植被/散布件不投射阴影（草叶阴影靠根部 AO 渐变伪造，省阴影 pass 顶点）；
+      // 草/麦/芦苇接收阴影，与地形同处一个光照世界（建筑/树影能压住草面）
+      inst.castShadow = false;
+      if (name === 'grass' || name === 'tall-grass' || name === 'fields' || name === 'reeds') {
+        inst.receiveShadow = true;
+      }
       group.add(inst);
       // 注册距离 LOD：块中心/半径取包围球，类别决定剔除距离
       const bs = inst.boundingSphere;
@@ -824,26 +875,259 @@ function addWindSway(mat: THREE.Material, amp: number, heightRef: number) {
   mat.customProgramCacheKey = () => 'wind2_' + amp + '_' + heightRef;
 }
 
+// ===== 着色器植被（草/麦/芦苇）：多段弯曲叶条 + onBeforeCompile 注入 =====
+// 旧版是 3 个大三角拼的“几何体草”：平面感强、根尖无过渡、背光面发黑。
+// 新版每实例是一簇多段收分叶条（静态预弯 + 顶点着色器风弯/阵风波/叶尖颤动），
+// 片元做根深→尖亮渐变、实例色相抖动、根部与地形色融合、背光透光（translucency）；
+// 材质仍是 MeshLambertMaterial + onBeforeCompile，雾/阴影接收/ACES 色调映射与全场一致。
+// aVeg 属性：x=高度分数 t（0 根 1 尖） y=部位（0 叶/茎 1 麦穗） z=单叶随机种子。
+// 实例随机（色相/高度/相位/远距抽稀）全部由实例世界坐标哈希导出，不占额外属性通道，
+// ChunkedInstances 与 vegDensity/cullDistance 接线原样保留。
+
+/** 一簇多段弯曲草叶：blades 片叶条扇形展开，每片 3 段（7 顶点/5 三角） */
+function makeBladeTuftGeometry(blades: number, height: number, width: number): THREE.BufferGeometry {
+  const rand = makeRng(20261226);
+  const pos: number[] = [], nor: number[] = [], veg: number[] = [], idx: number[] = [];
+  const levels = [0, 0.4, 0.75, 1];
+  const widthProfile = [1, 0.8, 0.42, 0];
+  for (let b = 0; b < blades; b++) {
+    const yaw = (b / blades) * Math.PI * 2 + rand() * 1.2;
+    const leanDir = yaw + (rand() - 0.5) * 1.1;          // 叶面朝向与倾倒方向错开，避免所有叶同面
+    const baseR = rand() * 0.2;
+    const bx = Math.cos(yaw) * baseR, bz = Math.sin(yaw) * baseR;
+    const lean = 0.14 + rand() * 0.34;                    // 静态预弯：叶尖水平偏移（×height）
+    const hMul = 0.72 + rand() * 0.46;
+    const wMul = 0.8 + rand() * 0.5;
+    const sideX = Math.cos(yaw), sideZ = Math.sin(yaw);   // 叶宽方向
+    const leanX = Math.cos(leanDir), leanZ = Math.sin(leanDir);
+    const bladeRand = rand();
+    const start = pos.length / 3;
+    for (let li = 0; li < levels.length; li++) {
+      const t = levels[li];
+      const bend = lean * t * t * height;
+      const cx = bx + leanX * bend, cz = bz + leanZ * bend;
+      const cy = t * height * hMul * (1 - lean * lean * t * 0.32); // 弯曲弧长守恒：尖部略降
+      const hw = width * 0.5 * widthProfile[li] * wMul;
+      if (li === levels.length - 1) {
+        pos.push(cx, cy, cz);
+        nor.push(-sideZ, 0.25, sideX);
+        veg.push(t, 0, bladeRand);
+      } else {
+        pos.push(cx - sideX * hw, cy, cz - sideZ * hw, cx + sideX * hw, cy, cz + sideZ * hw);
+        nor.push(-sideZ, 0.25, sideX, -sideZ, 0.25, sideX);
+        veg.push(t, 0, bladeRand, t, 0, bladeRand);
+      }
+    }
+    // 7 顶点：0,1 / 2,3 / 4,5 / 6(尖)
+    idx.push(start, start + 1, start + 2, start + 1, start + 3, start + 2);
+    idx.push(start + 2, start + 3, start + 4, start + 3, start + 5, start + 4);
+    idx.push(start + 4, start + 5, start + 6);
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(pos), 3));
+  geo.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(nor), 3));
+  geo.setAttribute('aVeg', new THREE.BufferAttribute(new Float32Array(veg), 3));
+  geo.setIndex(idx);
+  return geo;
+}
+
+/** 一簇麦子：3 根茎秆，每根 4 段（茎细→穗部膨大收尖，9 顶点/7 三角），穗部 aVeg.y=1 */
+function makeWheatGeometry(stalks: number, height: number): THREE.BufferGeometry {
+  const rand = makeRng(20261227);
+  const pos: number[] = [], nor: number[] = [], veg: number[] = [], idx: number[] = [];
+  const levels = [0, 0.5, 0.72, 0.88, 1];
+  const widths = [0.055, 0.042, 0.15, 0.105, 0];   // 0.72 起为麦穗：明显膨大，远看成金色穗头
+  const kinds = [0, 0, 1, 1, 1];
+  for (let sIdx = 0; sIdx < stalks; sIdx++) {
+    const yaw = (sIdx / stalks) * Math.PI * 2 + rand() * 1.4;
+    const baseR = rand() * 0.14;
+    const bx = Math.cos(yaw) * baseR, bz = Math.sin(yaw) * baseR;
+    const lean = 0.04 + rand() * 0.15;              // 麦秆挺直，弯曲主要靠风浪
+    const leanDir = yaw + (rand() - 0.5) * 0.9;
+    const hMul = 0.82 + rand() * 0.36;
+    const sideX = Math.cos(yaw), sideZ = Math.sin(yaw);
+    const leanX = Math.cos(leanDir), leanZ = Math.sin(leanDir);
+    const stalkRand = rand();
+    const start = pos.length / 3;
+    for (let li = 0; li < levels.length; li++) {
+      const t = levels[li];
+      const bend = lean * t * t * height;
+      const cx = bx + leanX * bend, cz = bz + leanZ * bend;
+      const cy = t * height * hMul;
+      const hw = widths[li] * 0.5 * (0.85 + rand() * 0.3);
+      if (li === levels.length - 1) {
+        pos.push(cx, cy, cz);
+        nor.push(-sideZ, 0.3, sideX);
+        veg.push(t, kinds[li], stalkRand);
+      } else {
+        pos.push(cx - sideX * hw, cy, cz - sideZ * hw, cx + sideX * hw, cy, cz + sideZ * hw);
+        nor.push(-sideZ, 0.3, sideX, -sideZ, 0.3, sideX);
+        veg.push(t, kinds[li], stalkRand, t, kinds[li], stalkRand);
+      }
+    }
+    // 9 顶点：0,1 / 2,3 / 4,5 / 6,7 / 8(尖)
+    for (let q = 0; q < 3; q++) {
+      const a = start + q * 2;
+      idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
+    }
+    idx.push(start + 6, start + 7, start + 8);
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(pos), 3));
+  geo.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(nor), 3));
+  geo.setAttribute('aVeg', new THREE.BufferAttribute(new Float32Array(veg), 3));
+  geo.setIndex(idx);
+  return geo;
+}
+
+interface VegShaderOpts {
+  kind: 'grass' | 'wheat' | 'reed';
+  amp: number;          // 风弯幅度（局部单位）
+  heightRef: number;    // 几何名义高度，弯曲权重归一化
+  fadeStart: number;    // 距离抽稀/缩高/融地起始（米）
+  fadeEnd: number;      // 抽稀到 minKeep 的距离（米），其外靠分块 cullDistance 整块剔除
+  minKeep: number;      // 远距保留比例（近密远疏）
+  root: THREE.Color; tip: THREE.Color; ground: THREE.Color; dry: THREE.Color;
+  translucency: number; // 背光透光强度
+}
+
+function addVegShader(mat: THREE.Material, o: VegShaderOpts) {
+  mat.onBeforeCompile = (shader) => {
+    shader.uniforms.uWindTime = { value: 0 };
+    shader.uniforms.uGust = { value: 0.35 };
+    shader.uniforms.uWindDir = { value: new THREE.Vector2(1.2, 0.4) };
+    shader.uniforms.uVegAmp = { value: o.amp };
+    shader.uniforms.uVegH = { value: o.heightRef };
+    shader.uniforms.uFade = { value: new THREE.Vector3(o.fadeStart, o.fadeEnd, o.minKeep) };
+    // 与 createSky 的 SUN_DIR 同步（上午太阳），供背光透光与受光方向感
+    shader.uniforms.uSunDir = { value: new THREE.Vector3(-0.68, 0.58, 0.32).normalize() };
+    shader.uniforms.uRootCol = { value: o.root };
+    shader.uniforms.uTipCol = { value: o.tip };
+    shader.uniforms.uGroundCol = { value: o.ground };
+    shader.uniforms.uDryCol = { value: o.dry };
+    shader.uniforms.uTrans = { value: o.translucency };
+    windShaders.push(shader as any);
+    shader.vertexShader = (`
+      uniform float uWindTime; uniform float uGust; uniform vec2 uWindDir;
+      uniform float uVegAmp; uniform float uVegH; uniform vec3 uFade;
+      attribute vec3 aVeg;
+      varying float vVegT; varying float vVegKind; varying float vVegRand;
+      varying float vGustWave; varying float vGroundBlend; varying vec3 vVegWPos;
+      varying vec3 vVegTint; varying vec3 vVegUpView;
+      float vegHash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+    ` + shader.vertexShader)
+      .replace('#include <beginnormal_vertex>', `#include <beginnormal_vertex>
+        // 法线以朝上为主、混入叶面法线：草面受光接近地面（不再有背光黑面），
+        // 保留 30% 叶面方向给出太阳方位感；弯曲倾斜在 begin_vertex 里另行叠加明暗。
+        objectNormal = normalize(mix(vec3(0.0, 1.0, 0.0), normal, 0.30));
+        vVegUpView = normalize(normalMatrix * vec3(0.0, 1.0, 0.0));
+      `)
+      .replace('#include <begin_vertex>', `#include <begin_vertex>
+        vVegT = aVeg.x; vVegKind = aVeg.y; vGustWave = 0.0; vGroundBlend = 0.0;
+        vVegRand = aVeg.z; vVegTint = vec3(1.0); vVegWPos = vec3(0.0);
+        #ifdef USE_INSTANCING_COLOR
+          vVegTint = instanceColor;
+        #endif
+        #ifdef USE_INSTANCING
+          vec3 iPos = vec3(instanceMatrix[3][0], instanceMatrix[3][1], instanceMatrix[3][2]);
+          float h1 = vegHash(iPos.xz);
+          float h2 = vegHash(iPos.xz + 17.31);
+          vVegRand = fract(aVeg.z * 0.61 + h1 * 0.83);
+          float t = aVeg.x;
+          float bendF = pow(t, 1.7); // 根部不动、尖部弯得最多（多段叶条逐段跟随成弧）
+          // 距离 LOD：近密远疏——哈希抽稀 + 远处缩高 + 向地形色融合，消除远景草的噪点感
+          float camDist = distance(cameraPosition, iPos);
+          float fadeK = smoothstep(uFade.x, uFade.y, camDist);
+          float keepProb = mix(1.0, uFade.z, fadeK);
+          vGroundBlend = fadeK * 0.55;
+          if (h1 > keepProb) {
+            transformed = vec3(0.0); // 退化到实例原点，零片元
+          } else {
+            // 实例高度/粗细抖动（同簇叶条共享，打破克隆感）
+            transformed.y *= (0.84 + h2 * 0.38) * mix(1.0, 0.58, fadeK);
+            transformed.xz *= 1.06 - h2 * 0.22;
+            // 阵风波前沿风向推进（与旧版同相位体系，麦浪/草浪整片翻涌）
+            vec2 wdir = normalize(uWindDir + vec2(0.001));
+            float frontPhase = dot(iPos.xz, wdir) * 0.055 - uWindTime * (1.6 + uGust * 2.2);
+            float front = pow(0.5 + 0.5 * sin(frontPhase), 3.0);
+            float front2 = pow(0.5 + 0.5 * sin(frontPhase * 0.37 + 1.7), 2.0);
+            vGustWave = front * (0.35 + uGust * 0.85) + front2 * uGust * 0.3;
+            float gust = (0.5 + 0.5 * sin(uWindTime * 0.37 + iPos.x * 0.012 + iPos.z * 0.009))
+                       * (0.55 + uGust * 0.95) * (0.5 + front * 1.25);
+            // 主弯曲沿风向 + 横向摆动 + 单叶高频颤动（相位取单叶种子）
+            float sway = (sin(uWindTime * 1.7 + iPos.x * 0.32 + iPos.z * 0.24 + h1 * 6.28)
+                        + 0.5 * sin(uWindTime * 2.9 + iPos.x * 0.11 - iPos.z * 0.17)) * gust;
+            float flutter = sin(uWindTime * (5.0 + aVeg.z * 3.0) + aVeg.z * 40.0 + iPos.x * 0.5) * 0.16 * gust;
+            vec2 bendWorld = wdir * (sway + flutter * 0.4)
+                           + vec2(-wdir.y, wdir.x) * (sway * 0.38 + flutter);
+            bendWorld *= uVegAmp * bendF;
+            // 世界弯曲向量换算到实例局部空间（逆旋转+逆缩放），风向不随实例朝向乱转
+            vec3 axX = vec3(instanceMatrix[0][0], instanceMatrix[0][1], instanceMatrix[0][2]);
+            vec3 axZ = vec3(instanceMatrix[2][0], instanceMatrix[2][1], instanceMatrix[2][2]);
+            float sx = max(length(axX), 0.001), sz = max(length(axZ), 0.001);
+            transformed.x += dot(bendWorld, normalize(axX.xz + vec2(0.0001))) / sx;
+            transformed.z += dot(bendWorld, normalize(axZ.xz + vec2(0.0001))) / sz;
+            transformed.y -= dot(bendWorld, bendWorld) * 0.35 / uVegH; // 弧长守恒：弯得越狠尖越低
+          }
+          vVegWPos = (modelMatrix * instanceMatrix * vec4(transformed, 1.0)).xyz;
+        #endif
+      `);
+    shader.fragmentShader = (`
+      uniform vec3 uSunDir; uniform vec3 uRootCol; uniform vec3 uTipCol;
+      uniform vec3 uGroundCol; uniform vec3 uDryCol; uniform float uTrans;
+      varying float vVegT; varying float vVegKind; varying float vVegRand;
+      varying float vGustWave; varying float vGroundBlend; varying vec3 vVegWPos;
+      varying vec3 vVegTint; varying vec3 vVegUpView;
+    ` + shader.fragmentShader)
+      .replace('#include <color_fragment>', `#include <color_fragment>
+        {
+          float t = clamp(vVegT, 0.0, 1.0);
+          // 根深→尖亮渐变 + 根部 AO；实例色只作色相/明暗抖动（sqrt 提亮旧版过暗的实例色）
+          vec3 grad = mix(uRootCol, uTipCol, pow(t, 1.35));
+          grad *= 0.52 + 0.48 * smoothstep(0.0, 0.55, t);
+          vec3 tintLift = 0.55 + 0.85 * sqrt(max(vVegTint, vec3(0.0)));
+          vec3 vegCol = grad * tintLift;
+          // 随机色相：部分叶偏枯黄、部分偏深绿（单叶种子驱动，簇内不整齐划一）
+          vegCol = mix(vegCol, uDryCol * (0.35 + 0.65 * t), smoothstep(0.72, 0.95, vVegRand) * 0.55);
+          vegCol *= 0.88 + vVegRand * 0.26;
+          // 麦穗：穗部更金 + 麦粒横纹（沿 t 的细密明暗带）
+          float ear = smoothstep(0.4, 0.9, vVegKind);
+          float grain = 0.5 + 0.5 * sin(t * 150.0 + vVegRand * 20.0);
+          vegCol = mix(vegCol, uTipCol * (1.02 + grain * 0.22) * tintLift, ear * 0.72);
+          // 根部与地形色融合（接触阴影感）+ 远距融地（与地表斑块同色系，远看成一片）
+          vegCol = mix(uGroundCol, vegCol, smoothstep(0.0, 0.22, t));
+          vegCol = mix(vegCol, uGroundCol * 1.12, vGroundBlend);
+          // 背光透光：朝太阳看时叶尖透亮（真实草叶/麦穗的次表面散射近似）
+          vec3 viewDir = normalize(cameraPosition - vVegWPos);
+          float back = pow(max(dot(viewDir, -uSunDir), 0.0), 3.0);
+          vegCol += uTipCol * back * uTrans * (0.25 + 0.75 * t);
+          // 阵风波前明暗浪（叶面翻转受光）
+          vegCol *= 1.0 + vGustWave * 0.20;
+          diffuseColor.rgb = vegCol;
+        }`)
+      .replace('#include <normal_fragment_begin>', `#include <normal_fragment_begin>
+        // DoubleSide 背面法线会被 three 翻转朝下（草叶变黑面）：把法线拉回朝上，
+        // 叶背与叶面同等受光（真实草叶透光，两面亮度接近）
+        normal = normalize(mix(normal, vVegUpView, 0.78));
+      `);
+  };
+  mat.customProgramCacheKey = () => 'veg_' + o.kind;
+}
+
 function addGrass(group: THREE.Group, heightAt: (x:number,z:number)=>number, seed:number, rng:()=>number) {
-  const COUNT = LOW_DETAIL ? 15000 : 28000; // 布景重构：草减量成簇，留白空地让分区可读
-  const bladeGeo = new THREE.BufferGeometry();
-  const v = new Float32Array([
-    -0.22,0,0,   0.22,0,0,   0.04,1.5,0,
-    0,0,-0.22,   0,0,0.22,   0,1.3,0,
-    -0.16,0,-0.16, 0.16,0,0.16, 0.1,1.05,0,
-  ]);
-  bladeGeo.setAttribute('position', new THREE.BufferAttribute(v, 3));
-  // 根部深橄榄、叶尖枯黄绿：顶点色做 AO 渐变，杜绝荧光绿
-  const gc = new Float32Array([
-    0.15,0.18,0.10, 0.15,0.18,0.10, 0.38,0.42,0.25,
-    0.14,0.17,0.09, 0.14,0.17,0.09, 0.35,0.39,0.23,
-    0.16,0.19,0.10, 0.16,0.19,0.10, 0.36,0.40,0.24,
-  ]);
-  bladeGeo.setAttribute('color', new THREE.BufferAttribute(gc, 3));
-  bladeGeo.computeVertexNormals();
+  // 实例数较旧版 28000 下调（截图核对后定版 17000 保覆盖）：每实例从 3 个大三角升级为 3 片多段弯曲叶条的草簇，
+  // 顶点总量仅小幅上升（见回报对比），覆盖感靠叶条扇形展开+根部融地+地面斑块补足
+  const COUNT = LOW_DETAIL ? 9500 : 17000;
+  const bladeGeo = makeBladeTuftGeometry(3, 1.5, 0.17);
   // 受光材质：草随太阳角度与雾效变化，和地形同处一个光照世界（Lambert 成本接近 Basic）
-  const grassMat = new THREE.MeshLambertMaterial({ color: 0xffffff, side: THREE.DoubleSide, vertexColors: true, emissive: 0x070a05 });
-  addWindSway(grassMat, 0.16, 1.5);
+  const grassMat = new THREE.MeshLambertMaterial({ color: 0xffffff, side: THREE.DoubleSide, emissive: 0x050705 });
+  addVegShader(grassMat, {
+    kind: 'grass', amp: 0.17, heightRef: 1.5,
+    fadeStart: 85, fadeEnd: 225, minKeep: 0.22,
+    root: new THREE.Color(0.055, 0.085, 0.035), tip: new THREE.Color(0.30, 0.38, 0.16),
+    ground: new THREE.Color(0.10, 0.115, 0.06), dry: new THREE.Color(0.42, 0.36, 0.18),
+    translucency: 0.55,
+  });
   const chunks = new ChunkedInstances(bladeGeo, grassMat, true);
   const dummy = new THREE.Object3D();
   const color = new THREE.Color();
@@ -869,9 +1153,9 @@ function addGrass(group: THREE.Group, heightAt: (x:number,z:number)=>number, see
     if (bm.scorched > 0.35 && rng() < 0.96) continue; // 中央焦土留白：只留零星枯草
     if (bm.urban > 0.4 && rng() < 0.95) continue; // 城镇灰区不长草
     if (bm.marsh > 0.45 && rng() < 0.7) continue;
-    dummy.position.set(x, y, z);
-    const s = 0.32+rng()*0.62;
-    dummy.scale.set(s, s*(0.75+rng()*0.45), s);
+    dummy.position.set(x, y - 0.03, z);
+    const s = 0.42+rng()*0.52;
+    dummy.scale.set(s, s*(0.68+rng()*0.4), s);
     dummy.rotation.y = rng()*Math.PI*2;
     dummy.updateMatrix();
     const r = rng();
@@ -885,7 +1169,7 @@ function addGrass(group: THREE.Group, heightAt: (x:number,z:number)=>number, see
   chunks.build(group, 'grass');
   // 近景高草簇：更高更宽的草团（林缘/河岸/田边），与野花点缀一起补近景层次
   const tallChunks = new ChunkedInstances(bladeGeo, grassMat, true);
-  const TALL = LOW_DETAIL ? 2000 : 3800; // 高草只做林缘/河岸/田边带状点缀
+  const TALL = LOW_DETAIL ? 1300 : 2400; // 高草只做林缘/河岸/田边带状点缀（同草簇几何放大）
   let tp = 0; guard = 0;
   while (tp < TALL && guard < TALL * 10) {
     guard++;
@@ -895,8 +1179,8 @@ function addGrass(group: THREE.Group, heightAt: (x:number,z:number)=>number, see
     if (bm.scorched > 0.5 || bm.urban > 0.45 || bm.field > 0.55) continue;
     if (bm.forest < 0.25 && bm.marsh < 0.3 && rng() < 0.6) continue;
     dummy.position.set(x, y - 0.04, z);
-    const s = 0.85 + rng() * 0.95;
-    dummy.scale.set(s * 1.5, s * (1.25 + rng() * 0.7), s * 1.5);
+    const s = 0.72 + rng() * 0.72;
+    dummy.scale.set(s * 1.4, s * (1.02 + rng() * 0.55), s * 1.4);
     dummy.rotation.y = rng() * Math.PI * 2;
     dummy.updateMatrix();
     color.copy(greenA).lerp(greenB, rng() * 0.7).multiplyScalar(0.95 + rng() * 0.25);
@@ -936,27 +1220,21 @@ function addGrass(group: THREE.Group, heightAt: (x:number,z:number)=>number, see
 }
 
 
-// 麦田：枯金麦浪（十字交叉面片 + 田垄成行 + 田块密度/高度错落，田埂留空）
+// 麦田：枯金麦浪（多段茎秆+膨大麦穗 + 田垄成行 + 田块密度/高度错落，田埂留空）
 function addFields(group: THREE.Group, heightAt: (x:number,z:number)=>number, seed:number, rng:()=>number) {
-  // 两片交叉的收分面片：根部深、穗部枯金，避免单平面荧光斑点
-  const geo = new THREE.BufferGeometry();
-  const posArr = new Float32Array([
-    -0.30,0,0,  0.30,0,0,  0.17,1.45,0,  -0.17,1.45,0,
-    0,0,-0.30,  0,0,0.30,  0,1.38,0.17,  0,1.38,-0.17,
-  ]);
-  const colArr = new Float32Array([
-    0.42,0.32,0.14, 0.42,0.32,0.14, 0.94,0.74,0.34, 0.94,0.74,0.34,
-    0.40,0.30,0.13, 0.40,0.30,0.13, 0.88,0.69,0.32, 0.88,0.69,0.32,
-  ]);
-  geo.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
-  geo.setAttribute('color', new THREE.BufferAttribute(colArr, 3));
-  geo.setIndex([0,1,2, 0,2,3, 4,5,6, 4,6,7]);
-  geo.computeVertexNormals();
+  // 每实例 3 根茎秆（茎细穗膨大），实例数较旧版十字面片 32000 下调，穗头靠几何+麦粒纹读出
+  const geo = makeWheatGeometry(3, 1.45);
   const mat = new THREE.MeshLambertMaterial({
-    color: 0xffffff, side: THREE.DoubleSide, vertexColors: true, emissive: 0x171006,
+    color: 0xffffff, side: THREE.DoubleSide, emissive: 0x120c04,
   });
-  addWindSway(mat, 0.22, 1.45); // 麦浪：幅度大于草，形成整片田野的风浪
-  const COUNT = LOW_DETAIL ? 17000 : 32000; // 麦田保持东区金色主体，靠田块对比而非总量
+  addVegShader(mat, {
+    kind: 'wheat', amp: 0.21, heightRef: 1.45, // 麦浪：幅度大于草，形成整片田野的风浪
+    fadeStart: 130, fadeEnd: 330, minKeep: 0.30,
+    root: new THREE.Color(0.20, 0.135, 0.05), tip: new THREE.Color(0.72, 0.50, 0.20),
+    ground: new THREE.Color(0.30, 0.22, 0.10), dry: new THREE.Color(0.78, 0.64, 0.34),
+    translucency: 0.85, // 麦穗背光透金是麦田真实感关键
+  });
+  const COUNT = LOW_DETAIL ? 7000 : 12500; // 麦田保持东区金色主体，靠田块对比而非总量
   const chunks = new ChunkedInstances(geo, mat, true);
   const m = new THREE.Matrix4(), q = new THREE.Quaternion(), sc = new THREE.Vector3(), p = new THREE.Vector3();
   const up = new THREE.Vector3(0, 1, 0);
@@ -979,9 +1257,9 @@ function addFields(group: THREE.Group, heightAt: (x:number,z:number)=>number, se
     const pz = z + (rng() - 0.5) * 0.7;
     if (fieldLaneAt(px, pz) > 0.3) continue;
     p.set(px, heightAt(px, pz) - 0.05, pz);
-    q.setFromAxisAngle(up, rng() * Math.PI);
-    const s = 0.72 + rng() * 0.72;
-    sc.set(s * (1.0 + rng() * 0.45), s * (0.68 + rng() * 0.78), s * (1.0 + rng() * 0.45));
+    q.setFromAxisAngle(up, rng() * Math.PI * 2);
+    const s = 0.88 + rng() * 0.5;
+    sc.set(s * (1.0 + rng() * 0.35), s * (0.66 + rng() * 0.4), s * (1.0 + rng() * 0.35));
     m.compose(p, q, sc);
     tint.copy(goldA).lerp(rng() < 0.22 ? pale : goldB, rng());
     tint.multiplyScalar(0.92 + rng() * 0.22);
@@ -993,11 +1271,17 @@ function addFields(group: THREE.Group, heightAt: (x:number,z:number)=>number, se
 
 // 沼泽芦苇与水洼
 function addReeds(group: THREE.Group, heightAt: (x:number,z:number)=>number, seed:number, rng:()=>number) {
-  const geo = new THREE.PlaneGeometry(0.3, 1.5);
-  geo.translate(0, 0.75, 0);
-  const mat = new THREE.MeshLambertMaterial({ color: 0x4e5c3c, side: THREE.DoubleSide, emissive: 0x0d1108 });
-  addWindSway(mat, 0.2, 1.5);
-  const COUNT = LOW_DETAIL ? 1200 : 2100;
+  // 芦苇复用草簇多段叶条（更窄更高），告别单平面片
+  const geo = makeBladeTuftGeometry(3, 1.6, 0.13);
+  const mat = new THREE.MeshLambertMaterial({ color: 0xffffff, side: THREE.DoubleSide, emissive: 0x070a05 });
+  addVegShader(mat, {
+    kind: 'reed', amp: 0.19, heightRef: 1.6,
+    fadeStart: 120, fadeEnd: 310, minKeep: 0.35,
+    root: new THREE.Color(0.045, 0.07, 0.035), tip: new THREE.Color(0.26, 0.34, 0.17),
+    ground: new THREE.Color(0.08, 0.10, 0.055), dry: new THREE.Color(0.40, 0.36, 0.20),
+    translucency: 0.5,
+  });
+  const COUNT = LOW_DETAIL ? 800 : 1400;
   const chunks = new ChunkedInstances(geo, mat);
   const m = new THREE.Matrix4(), q = new THREE.Quaternion(), sc = new THREE.Vector3(), p = new THREE.Vector3();
   const up = new THREE.Vector3(0, 1, 0);
@@ -1018,7 +1302,7 @@ function addReeds(group: THREE.Group, heightAt: (x:number,z:number)=>number, see
   }
   // 河岸芦苇带：沿两岸水线成簇，桥位留空
   let rn = 0; guard = 0;
-  const RIVN = LOW_DETAIL ? 1400 : 2400; // 河岸芦苇带保留：西区边界线
+  const RIVN = LOW_DETAIL ? 900 : 1600; // 河岸芦苇带保留：西区边界线（草簇几何后减量）
   while (rn < RIVN && guard++ < RIVN * 8) {
     const z = (rng() - 0.5) * (FIELD_SIZE - 12);
     if (Math.abs(z) < 9) continue;

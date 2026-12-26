@@ -3,7 +3,7 @@ import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import { UnitDef, Team, TEAM_COLOR } from './types';
-import { cloneModel, UNIT_MODEL_MAP } from './ModelLoader';
+import { cloneModel, UNIT_MODEL_MAP, WheelRig, TrackRig } from './ModelLoader';
 export { preloadModels, isModelReady, MODEL_TRANSFORMS, UNIT_MODEL_MAP } from './ModelLoader';
 import { pbrMaterial, applySurfaceDetail, SurfaceProfile } from '../world/Textures';
 
@@ -157,13 +157,12 @@ function contactShadow(w: number, d: number, opacity = 0.2): THREE.Mesh {
   return m;
 }
 
-interface Parts {
+export interface Parts {
   turret?: THREE.Object3D;
   mainGun?: THREE.Object3D;
   mainGunBaseZ?: number;
   rotor?: THREE.Object3D;
   tailRotor?: THREE.Object3D;
-  wheels?: THREE.Object3D[];
   radar?: THREE.Object3D;
   wheelSpin?: THREE.Object3D[];
   tracks?: THREE.Object3D[];
@@ -185,12 +184,44 @@ interface Parts {
   backpack?: THREE.Object3D;          // 背包组（行进晃动）
   weapon?: THREE.Object3D;            // 武器组（摆动/后坐肩部）
   torso?: THREE.Object3D;             // 躯干组（蜷缩/呼吸）
-  wingL?: THREE.Object3D; wingR?: THREE.Object3D; // 翼尖气动弹性枢轴
-  aileronL?: THREE.Object3D; aileronR?: THREE.Object3D;
-  elevator?: THREE.Object3D; rudder?: THREE.Object3D;
+  wingL?: THREE.Object3D; wingR?: THREE.Object3D; // 翼尖气动弹性枢轴（仅程序化飞机，贴合翼面）
   rotorBlades?: THREE.Object3D[];     // 旋翼桨叶（锥度角动画）
-  tailBlur?: THREE.Object3D;          // 尾桨模糊盘
+  tailBlur?: THREE.Object3D;          // 尾桨模糊盘（贴合尾桨枢轴定位）
   enginePos?: THREE.Vector3;          // 发动机舱位置（起火贴合点，本地）
+  // ===== 行走机构（GLB 提取 / 程序化枢轴，Unit 统一差速驱动）=====
+  wheels?: WheelRig[];                // 负重轮/驱动轮/托带轮/车轮枢轴
+  tracksScroll?: TrackRig[];          // 左右履带滚动纹理（GLB）
+  halfTrack?: number;                 // 左右轮/履带中心距之半（本地）
+  wheelBase?: number;                 // 转向轴距（本地）
+  gunPitchSign?: number;              // 炮管俯仰符号：程序化 +1（前+Z），GLB -1（模板前-Z）
+  rotorAxis?: 'y' | 'z';              // 旋翼/尾推桨转轴
+  isGLB?: boolean;
+}
+
+/** 程序化车轮枢轴：轮胎/轮辋/轮毂同组随转（旧版只有轮胎转、轮辋静止合并），
+ *  转向轮外层套转向枢轴。children 以轮心为原点添加。 */
+function makeWheelPivot(
+  p: Parts, parent: THREE.Object3D, x: number, y: number, z: number,
+  radius: number, kind: WheelRig['kind'], steerable = false,
+): THREE.Group {
+  const spin = new THREE.Group();
+  spin.position.set(x, y, z);
+  let steer: THREE.Group | undefined;
+  if (steerable) {
+    steer = new THREE.Group();
+    steer.position.set(x, y, z);
+    spin.position.set(0, 0, 0);
+    steer.add(spin);
+    parent.add(steer);
+  } else {
+    parent.add(spin);
+  }
+  (p.wheels ??= []).push({
+    spin, steer, side: x < 0 ? -1 : 1, radius, kind, steerable,
+    spinSign: 1, baseY: y, invScale: 1, localX: x, localZ: z,
+  });
+  (p.wheelSpin ??= []).push(spin);
+  return spin;
 }
 
 // 圆角盒
@@ -249,7 +280,7 @@ function teamCamo(team: Team, dark = false, metalness = 0.28): THREE.MeshStandar
 
 // 真实履带：链节 + 负重轮 + 托带轮 + 驱动轮
 function addRealTracks(g: THREE.Group, halfW: number, len: number, y: number, p: Parts) {
-  p.tracks = []; p.wheelSpin = [];
+  p.tracks = []; p.wheelSpin = []; p.wheels = [];
   const trackMat = flat(0x3d403a, 0.55, 0.72); // 履带链节：裸金属粗糙 0.55
   const wheelMat = material('metal', 0x6b7068, 0.75);
   const hubMat = flat(0x9aa096, 0.38, 0.85);
@@ -262,24 +293,31 @@ function addRealTracks(g: THREE.Group, halfW: number, len: number, y: number, p:
     for (const zz of [-len/2+0.5, len/2-0.5]) {
       const arc = cyl(0.55, 0.55, 0.72, 16, trackMat, s*halfW, y, zz);
       arc.rotation.z = Math.PI/2; side.add(arc);
-      // 驱动轮
-      const dw = cyl(0.42, 0.42, 0.5, 16, wheelMat, s*(halfW+0.02), y, zz);
-      dw.rotation.z = Math.PI/2; side.add(dw);
-      const hub = cyl(0.18, 0.18, 0.52, 10, hubMat, s*(halfW+0.03), y, zz);
-      hub.rotation.z = Math.PI/2; side.add(hub);
+      // 驱动轮/诱导轮枢轴（轮体+轮毂+齿圈随转）
+      const pivot = makeWheelPivot(p, side, s*(halfW+0.02), y, zz, 0.55, 'sprocket');
+      const dw = cyl(0.42, 0.42, 0.5, 16, wheelMat, 0, 0, 0);
+      dw.rotation.z = Math.PI/2; pivot.add(dw);
+      const hub = cyl(0.18, 0.18, 0.52, 10, hubMat, s*0.01, 0, 0);
+      hub.rotation.z = Math.PI/2; pivot.add(hub);
+      for (let i = 0; i < 10; i++) {
+        const ang = i / 10 * Math.PI * 2;
+        pivot.add(box(0.34, 0.13, 0.13, hubMat, s*0.01, Math.sin(ang)*0.48, Math.cos(ang)*0.48));
+      }
     }
-    // 负重轮（6个）
+    // 负重轮（6个，轮体+轮毂同枢轴随转）
     for (let i=0;i<6;i++) {
       const wz = -len/2+0.9 + i*(len-1.8)/5;
-      const w = cyl(0.46, 0.46, 0.36, 16, wheelMat, s*(halfW-0.02), y-0.32, wz);
-      w.rotation.z = Math.PI/2; side.add(w); p.wheelSpin!.push(w);
-      const hub = cyl(0.16, 0.16, 0.38, 10, hubMat, s*(halfW), y-0.32, wz);
-      hub.rotation.z = Math.PI/2; side.add(hub);
+      const pivot = makeWheelPivot(p, side, s*(halfW-0.02), y-0.32, wz, 0.46, 'road');
+      const w = cyl(0.46, 0.46, 0.36, 16, wheelMat, 0, 0, 0);
+      w.rotation.z = Math.PI/2; pivot.add(w);
+      const hub = cyl(0.16, 0.16, 0.38, 10, hubMat, s*0.02, 0, 0);
+      hub.rotation.z = Math.PI/2; pivot.add(hub);
     }
-    // 托带轮
+    // 托带轮（随转）
     for (const zz of [-len/3, 0, len/3]) {
-      const rw = cyl(0.22, 0.22, 0.3, 10, wheelMat, s*halfW, y+0.62, zz);
-      rw.rotation.z = Math.PI/2; side.add(rw);
+      const pivot = makeWheelPivot(p, side, s*halfW, y+0.62, zz, 0.22, 'roller');
+      const rw = cyl(0.22, 0.22, 0.3, 10, wheelMat, 0, 0, 0);
+      rw.rotation.z = Math.PI/2; pivot.add(rw);
     }
     // 履带板：上下履带逐节横纹 + 中央导向齿，近看不再是光滑胶带
     const padMat = flat(0x2f332f, 0.62, 0.62);
@@ -290,11 +328,6 @@ function addRealTracks(g: THREE.Group, halfW: number, len: number, y: number, p:
       side.add(box(0.78, 0.07, 0.2, i % 4 === 3 ? padMudMat : i % 2 ? padMat : trackMat, s*halfW, y+0.65, pz));
       side.add(box(0.78, 0.07, 0.2, i % 4 === 1 ? padMudMat : i % 2 ? trackMat : padMat, s*halfW, y-0.62, pz));
       if (i % 2 === 0) side.add(box(0.16, 0.14, 0.14, hubMat, s*halfW, y+0.72, pz)); // 导向齿
-    }
-    // 驱动轮齿圈
-    for (const zz of [-len/2+0.5, len/2-0.5]) for (let i = 0; i < 10; i++) {
-      const ang = i / 10 * Math.PI * 2;
-      side.add(box(0.34, 0.13, 0.13, hubMat, s*(halfW+0.03), y + Math.sin(ang)*0.48, zz + Math.cos(ang)*0.48));
     }
     g.add(side); p.tracks!.push(side);
   }
@@ -438,15 +471,16 @@ function buildAPC(team: Team, p: Parts): THREE.Group {
     for (let i=0;i<3;i++) g.add(box(0.06, 0.25, 0.4, flat(0x1d4e68, 0.1, 0.15), s*1.58, 1.85, -1.5+i*1.2));
   }
   // 8 个轮子
-  p.wheelSpin = [];
+  p.wheelSpin = []; p.wheels = [];
   for (const s of [-1,1]) for (let i=0;i<4;i++) {
     const wz = -1.9+i*1.28;
-    const w = cyl(0.62, 0.62, 0.42, 18, tire, s*1.55, 0.75, wz);
-    w.rotation.z = Math.PI/2; g.add(w); p.wheelSpin.push(w);
-    const rim = cyl(0.34, 0.34, 0.44, 12, material('metal',0x828a80,0.75), s*1.56, 0.75, wz);
-    rim.rotation.z = Math.PI/2; g.add(rim);
-    const cap = cyl(0.15, 0.15, 0.46, 10, flat(0x666c68,0.45,0.65), s*1.57, 0.75, wz);
-    cap.rotation.z = Math.PI/2; g.add(cap);
+    const pivot = makeWheelPivot(p, g, s*1.55, 0.75, wz, 0.62, 'wheel', i >= 2); // 8x8 前两轴转向
+    const w = cyl(0.62, 0.62, 0.42, 18, tire, 0, 0, 0);
+    w.rotation.z = Math.PI/2; pivot.add(w);
+    const rim = cyl(0.34, 0.34, 0.44, 12, material('metal',0x828a80,0.75), s*0.01, 0, 0);
+    rim.rotation.z = Math.PI/2; pivot.add(rim);
+    const cap = cyl(0.15, 0.15, 0.46, 10, flat(0x666c68,0.45,0.65), s*0.02, 0, 0);
+    cap.rotation.z = Math.PI/2; pivot.add(cap);
   }
   // 炮塔
   const turret = new THREE.Group(); turret.position.set(0, 2.2, -0.3);
@@ -784,12 +818,13 @@ function buildRecon(team: Team, p: Parts): THREE.Group {
   g.add(rbox(2.2, 0.75, 1.9, camo, 0, 2.05, 0.75, 3, 0.14)); // 驾驶舱
   g.add(box(1.9, 0.5, 0.08, glass, 0, 2.12, 1.72)); // 风挡
   for (const s of [-1, 1]) g.add(box(0.06, 0.42, 1.5, glass, s * 1.12, 2.12, 0.75));
-  p.wheelSpin = [];
+  p.wheelSpin = []; p.wheels = [];
   for (const s of [-1, 1]) for (const wz of [-1.55, 1.55]) {
-    const w = cyl(0.66, 0.66, 0.45, 18, tire, s * 1.32, 0.72, wz);
-    w.rotation.z = Math.PI / 2; g.add(w); p.wheelSpin.push(w);
-    const rim = cyl(0.34, 0.34, 0.47, 12, material('metal', 0x828a80, 0.75), s * 1.33, 0.72, wz);
-    rim.rotation.z = Math.PI / 2; g.add(rim);
+    const pivot = makeWheelPivot(p, g, s * 1.32, 0.72, wz, 0.66, 'wheel', wz > 0);
+    const w = cyl(0.66, 0.66, 0.45, 18, tire, 0, 0, 0);
+    w.rotation.z = Math.PI / 2; pivot.add(w);
+    const rim = cyl(0.34, 0.34, 0.47, 12, material('metal', 0x828a80, 0.75), s * 0.01, 0, 0);
+    rim.rotation.z = Math.PI / 2; pivot.add(rim);
   }
   // 传感器桅杆（可升降侦察桅杆 + 光电球 + 小雷达板）
   const mast = new THREE.Group(); mast.position.set(-0.7, 1.75, -1.5);
@@ -830,12 +865,13 @@ function truckBase(team: Team, p: Parts, armored: boolean): { g: THREE.Group; a:
     g.add(rbox(0.5, 0.7, 0.9, dark, s * 1.15, 1.15, 0.9, 2, 0.06)); // 油箱/工具箱
   }
   g.add(rbox(2.5, 0.35, 0.5, dark, 0, 1.15, 3.15, 2, 0.06)); // 前保险杠
-  p.wheelSpin = [];
+  p.wheelSpin = []; p.wheels = [];
   for (const s of [-1, 1]) for (const wz of [2.05, -1.15, -2.35]) {
-    const w = cyl(0.68, 0.68, 0.48, 18, tire, s * 1.35, 0.74, wz);
-    w.rotation.z = Math.PI / 2; g.add(w); p.wheelSpin.push(w);
-    const rim = cyl(0.36, 0.36, 0.5, 12, material('metal', 0x828a80, 0.75), s * 1.36, 0.74, wz);
-    rim.rotation.z = Math.PI / 2; g.add(rim);
+    const pivot = makeWheelPivot(p, g, s * 1.35, 0.74, wz, 0.68, 'wheel', wz > 0);
+    const w = cyl(0.68, 0.68, 0.48, 18, tire, 0, 0, 0);
+    w.rotation.z = Math.PI / 2; pivot.add(w);
+    const rim = cyl(0.36, 0.36, 0.5, 12, material('metal', 0x828a80, 0.75), s * 0.01, 0, 0);
+    rim.rotation.z = Math.PI / 2; pivot.add(rim);
   }
   const lm = headlightMat();
   p.lights = [];
@@ -1282,10 +1318,18 @@ function mudSkirt(w: number, h: number): THREE.Mesh {
 }
 /** 给载具/工事加近景件：铆钉排、焊缝条、把手、灯具护罩、编号贴花、底部泥浆 */
 
-/** 微动态枢轴层：天线鞭/排气口/履带垂度/翼尖/舵面——GLB 与程序化通用，
- *  按包围盒贴合。全部独立节点，Unit 每帧驱动；合并时须加入 keep 集。 */
-function addDynamicRig(group: THREE.Group, def: UnitDef, p: Parts) {
-  if (def.category === 'structure') return;
+/** 微动态枢轴层：天线鞭/排气口/履带垂度/翼尖弹性——Unit 每帧驱动。
+ *
+ * 飞出根治（旧版三宗罪，全部源于“按含炮管/天线的包围盒定位假件”）：
+ * ① GLB 假 trackSag 盒：y=1.18 固定、段位 (i-1)*size.z*0.31（size.z 含炮管
+ *    约 9.5）=> 前后段飞出车体外悬空。GLB 改用真履带滚动纹理，不再叠假段。
+ * ② GLB 假翼面/副翼/升降舵/方向舵面板叠在真机翼上且翼尖伸到 1.45 倍半翼展。
+ *    GLB 全部删除；程序化只保留贴合翼面的翼尖弹性片（翼尖不超半翼展）。
+ * ③ 假天线按包围盒 top*0.86 / hd*0.82 定位，基座悬在车尾上方空中。
+ *    GLB 改用模型自带 antenna 提取的基座枢轴；程序化用射线贴到车顶面。
+ * 排气口/发动机位置同样改按轮/履带实际范围定位，不再用含炮管的 hd。 */
+function addDynamicRig(group: THREE.Group, def: UnitDef, p: Parts, glb: boolean) {
+  if (def.category === 'structure' || def.category === 'infantry' || def.id === 'engineer') return;
   group.updateMatrixWorld(true);
   const bb = new THREE.Box3();
   group.traverse((o) => {
@@ -1299,132 +1343,185 @@ function addDynamicRig(group: THREE.Group, def: UnitDef, p: Parts) {
   if (!isFinite(size.x) || size.x < 0.3) return;
   const hw = size.x / 2, hd = size.z / 2, top = bb.max.y;
   const dark = flat(0x222524, 0.7, 0.25);
+  const f = group.scale.x || 1; // 程序化坦克组缩放（GLB group 为 1）
+
   if (def.category === 'vehicle' || def.category === 'support') {
-    // 鞭状天线（车尾顶部，枢轴在基座，Unit 弹簧弯曲）
-    p.antennas = [];
-    for (const [ax, az, len] of [[-hw * 0.72, -hd * 0.82, 2.4], [hw * 0.6, -hd * 0.6, 1.7]] as const) {
-      const pivot = new THREE.Group();
-      pivot.position.set(ax, top * 0.86, az);
-      const whip = cyl(0.006, 0.02, len, 5, dark, 0, len / 2, 0);
-      whip.castShadow = false;
-      pivot.add(whip);
-      pivot.add(cyl(0.05, 0.07, 0.16, 8, dark, 0, 0.05, 0)); // 天线座
-      group.add(pivot); p.antennas.push(pivot);
-    }
-    // 排气口（车尾侧面）+ 发动机舱位置（起火贴合）
-    const port = new THREE.Object3D();
-    port.position.set(hw * 0.82, Math.min(top * 0.62, 1.5), -hd * 0.96);
-    group.add(port); p.exhaustPort = port;
-    p.enginePos = new THREE.Vector3(0, top * 0.78, -hd * 0.62);
-    // 履带上段垂度：每侧 3 段薄链节带，中段垂落最深（Unit 动画 y）
-    const tracked = !['apc','recon','supply_truck','mlrs','missile_launcher','command','ew_vehicle'].includes(def.id);
-    if (tracked) {
-      p.trackSag = [];
-      const sagMat = flat(0x33362f, 0.62, 0.62);
-      for (const s of [-1, 1]) for (let i = 0; i < 3; i++) {
-        const seg = box(0.66, 0.09, size.z * 0.3, sagMat, s * (hw - 0.05), 1.18, (i - 1) * size.z * 0.31);
-        seg.castShadow = false;
-        group.add(seg); p.trackSag.push(seg);
+    const wheels = p.wheels ?? [];
+    // 程序化模型组缩放折算进轮径/轮位（单位本地口径与 GLB 一致）
+    if (!glb && f !== 1) {
+      for (const w of wheels) {
+        w.radius *= f; w.localX *= f; w.localZ *= f; w.invScale = 1 / f;
       }
     }
-    if (p.wheelSpin) p.wheelBaseY = p.wheelSpin.map(w => w.position.y);
+    if (wheels.length) {
+      p.halfTrack = Math.max(...wheels.map((w) => Math.abs(w.localX)));
+      const steer = wheels.filter((w) => w.steerable);
+      const fixed = wheels.filter((w) => w.kind === 'wheel' && !w.steerable);
+      if (steer.length && fixed.length) {
+        const avg = (arr: WheelRig[]) => arr.reduce((a, w) => a + w.localZ, 0) / arr.length;
+        p.wheelBase = Math.abs(avg(steer) - avg(fixed));
+      }
+    }
+    const tracked = wheels.some((w) => w.kind === 'road');
+    const wheelZ = wheels.map((w) => w.localZ);
+    const rearZ = wheels.length ? Math.min(...wheelZ) : -hd * 0.8;
+    const frontZ = wheels.length ? Math.max(...wheelZ) : hd * 0.8;
+    const hullHalfW = (p.halfTrack ?? hw * 0.8) + (tracked ? 0.5 : 0.12);
+    const hullHalfD = Math.max(Math.abs(rearZ), Math.abs(frontZ)) + (tracked ? 1.0 : 0.95);
+
+    if (!glb) {
+      // 程序化假天线：射线贴车顶（射不中/落点太低就不加，宁缺毋飞）
+      p.antennas = [];
+      const ray = new THREE.Raycaster();
+      const down = new THREE.Vector3(0, -1, 0);
+      for (const [ax, az, len] of [
+        [-hullHalfW * 0.62, -hullHalfD * 0.8, 2.4],
+        [hullHalfW * 0.55, -hullHalfD * 0.62, 1.7],
+      ] as const) {
+        ray.set(new THREE.Vector3(ax * f, (top + 2) * f, az * f), down);
+        const hit = ray.intersectObject(group, true)
+          .find((h) => !(h.object as THREE.Mesh).material
+            || !((h.object as THREE.Mesh).material as THREE.Material).transparent);
+        if (!hit) continue;
+        const baseY = hit.point.y / f - 0.02;
+        if (baseY < 0.7) continue; // 落在履带/地面上说明该 xz 无车顶
+        const pivot = new THREE.Group();
+        pivot.position.set(ax, baseY, az);
+        const whip = cyl(0.006, 0.02, len, 5, dark, 0, len / 2, 0);
+        whip.castShadow = false;
+        pivot.add(whip);
+        pivot.add(cyl(0.05, 0.07, 0.16, 8, dark, 0, 0.05, 0));
+        group.add(pivot); p.antennas.push(pivot);
+      }
+      // 程序化履带上段垂度段：贴合真履带位置（轮心 x、履带顶 y、履带长内分段）
+      if (tracked) {
+        const road = wheels.filter((w) => w.kind === 'road');
+        const trackX = Math.max(...road.map((w) => Math.abs(w.localX))) / f;
+        const roadY = road[0].baseY;
+        const sagY = roadY + 0.98; // 负重轮心 + 履带上段高度
+        const trackLen = (Math.max(...road.map((w) => w.localZ))
+          - Math.min(...road.map((w) => w.localZ))) / f + 2.2;
+        p.trackSag = [];
+        const sagMat = flat(0x33362f, 0.62, 0.62);
+        for (const sd of [-1, 1]) for (let i = 0; i < 3; i++) {
+          const seg = box(0.66, 0.09, trackLen * 0.28, sagMat,
+            sd * trackX, sagY, (i - 1) * trackLen * 0.3);
+          seg.castShadow = false;
+          seg.userData.baseY = sagY;
+          group.add(seg); p.trackSag.push(seg);
+        }
+      }
+    }
+    // 排气口（车尾侧面，按轮位范围定位）+ 发动机舱（起火贴合）
+    const port = new THREE.Object3D();
+    port.position.set((p.halfTrack ?? hw * 0.8) * 0.78,
+      Math.min(top * 0.4, 1.25), rearZ - 0.55);
+    group.add(port); p.exhaustPort = port;
+    p.enginePos = new THREE.Vector3(0, Math.min(top * 0.55, 2.0), rearZ + 1.1);
+    if (p.wheelSpin) p.wheelBaseY = p.wheelSpin.map((w) => w.position.y);
   }
+
   if (def.category === 'aircraft') {
     p.enginePos = new THREE.Vector3(0, 0, -hd * 0.8);
     const port = new THREE.Object3D();
-    port.position.set(0, 0, -hd); // 尾喷口（热流接口）
+    port.position.set(0, 0, -hd); // 尾喷口（包围盒纵深即机身长，贴合尾部）
     group.add(port); p.exhaustPort = port;
-    if (def.id === 'fighter' || def.id === 'bomber' || def.id === 'drone') {
-      // 翼尖弹性枢轴 + 副翼 + 升降舵/方向舵（薄翼面片，Unit 按机动偏转）
+    if (!glb && (def.id === 'fighter' || def.id === 'bomber' || def.id === 'drone')) {
+      // 程序化翼尖弹性片：贴合主翼上表面，翼尖不超出半翼展（旧版伸到 1.45hw 飞出）
       const wingMat = flat(0x6a7268, 0.5, 0.45);
-      for (const s of [-1, 1]) {
+      for (const sd of [-1, 1]) {
         const tip = new THREE.Group();
-        tip.position.set(s * hw * 0.55, 0, -hd * 0.18);
-        const panel = box(hw * 0.9, 0.05, hd * 0.34, wingMat, s * hw * 0.45, 0, 0);
+        tip.position.set(sd * hw * 0.48, 0.02, -hd * 0.12);
+        const panel = box(hw * 0.5, 0.04, hd * 0.2, wingMat, sd * hw * 0.25, 0, 0);
         panel.castShadow = false; tip.add(panel);
-        const ail = new THREE.Group();
-        ail.position.set(s * hw * 0.72, 0, -hd * 0.36);
-        const ailPanel = box(hw * 0.5, 0.04, hd * 0.16, wingMat, 0, 0, -hd * 0.08);
-        ailPanel.castShadow = false; ail.add(ailPanel);
-        group.add(tip, ail);
-        if (s < 0) { p.wingL = tip; p.aileronL = ail; } else { p.wingR = tip; p.aileronR = ail; }
+        group.add(tip);
+        if (sd < 0) p.wingL = tip; else p.wingR = tip;
       }
-      const elev = new THREE.Group();
-      elev.position.set(0, 0.12, -hd * 0.86);
-      const ep = box(hw * 0.85, 0.04, hd * 0.18, wingMat, 0, 0, -hd * 0.09);
-      ep.castShadow = false; elev.add(ep); group.add(elev); p.elevator = elev;
-      const rud = new THREE.Group();
-      rud.position.set(0, size.y * 0.32, -hd * 0.88);
-      const rp = box(0.04, size.y * 0.5, hd * 0.16, wingMat, 0, 0, -hd * 0.08);
-      rp.castShadow = false; rud.add(rp); group.add(rud); p.rudder = rud;
     }
-    if (def.id === 'heli') {
-      // 尾桨模糊盘（Unit 按转速调 opacity/缩放）
+    if (def.id === 'heli' && p.tailRotor) {
+      // 尾桨模糊盘：贴合尾桨枢轴实际位置/半径（旧版按 hd 比例估，偏离桨盘）
+      group.updateMatrixWorld(true);
+      const pos = p.tailRotor.getWorldPosition(new THREE.Vector3());
+      group.worldToLocal(pos);
+      const rSize = new THREE.Box3().setFromObject(p.tailRotor)
+        .getSize(new THREE.Vector3());
+      const radius = Math.max(rSize.y, rSize.z) / 2 / f;
       const blur = new THREE.Mesh(
         cacheGeo('tailBlur', () => new THREE.CircleGeometry(0.85, 24)),
         new THREE.MeshBasicMaterial({ color: 0x2c2f2e, transparent: true, opacity: 0.18, side: THREE.DoubleSide, depthWrite: false })
       );
       blur.rotation.y = Math.PI / 2;
-      blur.position.set(0.28, 0.55, -hd * 0.92);
+      blur.position.copy(pos);
+      blur.scale.setScalar(Math.max(0.2, radius / 0.85));
       group.add(blur); p.tailBlur = blur;
     }
   }
 }
 
-function addCloseDetail(group: THREE.Group, def: UnitDef, team: Team) {
-  if (def.category === 'aircraft' || def.category === 'infantry' || def.id === 'engineer') return;
-  const bb = new THREE.Box3();
-  group.updateMatrixWorld(true);
-  group.traverse((o) => {
-    const m = o as THREE.Mesh;
-    if (!m.isMesh || (m.material as THREE.Material)?.transparent) return; // 跳过接触阴影/贴花
-    bb.expandByObject(m);
-  });
-  // 转回 group 本地（group 可能带 scale/位移）
-  const inv = new THREE.Matrix4().copy(group.matrixWorld).invert();
-  bb.applyMatrix4(inv);
-  const size = bb.getSize(new THREE.Vector3());
-  if (!isFinite(size.x) || size.x < 1) return;
+/** 近景细节（铆钉/焊缝/把手/编号贴花/泥浆）。
+ *  GLB 模型自带这些细节（螺栓/铆钉/标识已建模），旧版再按含炮管包围盒叠加：
+ *  铆钉排 z 伸到 ±(hd-0.4) 悬在炮管两侧、泥浆面长 0.94*size.z 穿出车头车尾、
+ *  编号贴花悬在炮塔侧面空中、车头灯护罩在炮口前方——全部飞出。GLB 直接跳过。
+ *  程序化版改按轮/履带实际范围定车体尺寸，贴花用射线贴到车体侧面。 */
+function addCloseDetail(group: THREE.Group, def: UnitDef, team: Team, p: Parts, glb: boolean) {
+  if (glb) return;
+  if (def.category !== 'vehicle' && def.category !== 'support') return;
+  if (def.id === 'engineer') return;
+  const wheels = p.wheels ?? [];
+  if (!wheels.length) return;
+  const f = group.scale.x || 1;
+  const tracked = wheels.some((w) => w.kind === 'road');
+  const trackX = Math.max(...wheels.map((w) => Math.abs(w.localX)));
+  const hwHull = trackX + (tracked ? 0.52 : -0.05); // 侧裙外表面 / 车体侧面
+  const hdHull = Math.max(...wheels.map((w) => Math.abs(w.localZ)))
+    + (tracked ? 1.0 : 0.95);
+  // 无侧裙的履带支援车侧面被履带遮挡，铆钉/泥浆无处贴合，只保留射线贴花
+  const hasSidePanel = !tracked || def.id.startsWith('tank') || def.id === 'ifv';
+  const hullY = tracked ? 1.1 : 1.45;
   const dark = flat(0x3c403c, 0.6, 0.55);
-  const rivetMat = flat(0x5a6058, 0.45, 0.72); // 铆钉头裸金属微光，与涂装区分
-  const hw = size.x / 2, hd = size.z / 2;
-  const hullY = Math.min(size.y * 0.52, 1.55);
-  for (const s of [-1, 1]) {
-    // 铆钉排（侧面两排小圆头）
-    const rivets = Math.max(6, Math.round(size.z / 0.55));
+  const rivetMat = flat(0x5a6058, 0.45, 0.72);
+  const ray = new THREE.Raycaster();
+  group.updateMatrixWorld(true);
+  for (const sd of [-1, 1]) {
+    if (hasSidePanel) {
+    // 铆钉排（车体侧面/侧裙面内，z 不出车体范围）
+    const rivets = Math.max(6, Math.round(hdHull * 2 / 0.55));
     for (let i = 0; i < rivets; i++) {
-      const z = -hd + 0.4 + i * (size.z - 0.8) / Math.max(1, rivets - 1);
-      group.add(sph(0.045, rivetMat, s * (hw + 0.01), hullY + 0.32, z, 10, 8));
-      group.add(sph(0.04, rivetMat, s * (hw + 0.01), hullY - 0.38, z, 10, 8));
+      const z = -hdHull * 0.82 + i * (hdHull * 1.64) / Math.max(1, rivets - 1);
+      group.add(sph(0.045, rivetMat, sd * (hwHull + 0.01), hullY + 0.28, z, 10, 8));
+      group.add(sph(0.04, rivetMat, sd * (hwHull + 0.01), hullY - 0.32, z, 10, 8));
     }
-    // 焊缝 bead（圆截面焊道，非方条）+ 把手
-    group.add(zcyl(0.035, 0.035, size.z * 0.82, 8, rivetMat, s * (hw + 0.01), hullY + 0.05, 0));
-    for (const hz of [-hd * 0.55, hd * 0.55]) {
+    // 焊缝 bead + 把手（贴侧面）
+    group.add(zcyl(0.035, 0.035, hdHull * 1.64, 8, rivetMat, sd * (hwHull + 0.01), hullY, 0));
+    for (const hz of [-hdHull * 0.55, hdHull * 0.55]) {
       const handle = new THREE.Mesh(cacheGeo('handle', () => new THREE.TorusGeometry(0.16, 0.028, 8, 18, Math.PI)), dark);
-      handle.position.set(s * (hw + 0.06), hullY + 0.55, hz);
+      handle.position.set(sd * (hwHull + 0.06), hullY + 0.32, hz);
       handle.rotation.y = Math.PI / 2; handle.castShadow = true;
       group.add(handle);
     }
-    // 编号贴花 + 泥浆裙
-    const decal = numberDecal(team);
-    decal.scale.set(1.5, 0.75, 1);
-    decal.position.set(s * (hw + 0.03), hullY + 0.42, hd * 0.18);
-    decal.rotation.y = s * Math.PI / 2;
-    group.add(decal);
-    const mud = mudSkirt(size.z * 0.94, 0.85);
-    mud.position.set(s * (hw + 0.02), 0.45, 0);
-    mud.rotation.y = s * Math.PI / 2;
-    group.add(mud);
+    }
+    // 编号贴花：射线贴车体侧面（射不中就不贴）
+    const decalY = tracked ? 1.5 : hullY + 0.42;
+    const decalZ = hdHull * 0.15;
+    ray.set(new THREE.Vector3(sd * (hwHull + 2) * f, decalY * f, decalZ * f),
+      new THREE.Vector3(-sd, 0, 0));
+    const hit = ray.intersectObject(group, true)
+      .find((h) => !((h.object as THREE.Mesh).material as THREE.Material)?.transparent);
+    if (hit && hit.distance < 2.6 * f) {
+      const decal = numberDecal(team);
+      decal.scale.set(1.5, 0.75, 1);
+      decal.position.set(hit.point.x / f + sd * 0.03, decalY, decalZ);
+      decal.rotation.y = sd * Math.PI / 2;
+      group.add(decal);
+    }
+    // 泥浆裙：长度不出车体范围，贴侧裙/轮侧
+    if (hasSidePanel) {
+      const mud = mudSkirt(hdHull * 1.72, 0.8);
+      mud.position.set(sd * (hwHull + 0.02), 0.42, 0);
+      mud.rotation.y = sd * Math.PI / 2;
+      group.add(mud);
+    }
   }
-  // 车头灯护罩栅 + 尾部排气烟熏
-  for (const s of [-1, 1]) {
-    for (let i = 0; i < 3; i++)
-      group.add(box(0.3, 0.035, 0.04, dark, s * hw * 0.55, hullY + 0.28 + i * 0.13, hd + 0.03));
-  }
-  const soot = mudSkirt(1.6, 0.7);
-  soot.position.set(hw * 0.35, hullY + 0.25, -hd - 0.03);
-  soot.rotation.y = Math.PI; soot.rotation.z = Math.PI;
-  group.add(soot);
 }
 
 export interface BuiltModel { group: THREE.Group; parts: Parts; }
@@ -1499,7 +1596,17 @@ export function buildModel(def: UnitDef, team: Team): BuiltModel {
   if (glbName) {
     const cloned = cloneModel(glbName, team);
     if (cloned) {
-      const group = cloned.group;
+      p.isGLB = true;
+      p.wheels = cloned.wheels;
+      p.tracksScroll = cloned.tracks;
+      p.antennas = cloned.antennas;
+      p.halfTrack = cloned.halfTrack;
+      p.wheelBase = cloned.wheelBase;
+      p.rotorAxis = cloned.rotorAxis;
+      // GLB 模板前方为 -Z（holder 旋转 PI 后朝 +Z）：后坐/炮口方向与俯仰符号
+      // 必须按模板空间给，旧版用 +Z 导致 GLB 炮管后坐向前窜、俯仰反向、炮口在车后
+      p.gunPitchSign = -1;
+      let group = cloned.group;
       if (cloned.turret) {
         p.turret = cloned.turret;
         p.turretBasePos = cloned.turret.position.clone();
@@ -1509,14 +1616,20 @@ export function buildModel(def: UnitDef, team: Team): BuiltModel {
         p.recoil = cloned.barrel;
         p.mainGunBaseZ = cloned.barrel.position.z;
         p.recoilBasePos = cloned.barrel.position.clone();
-        p.recoilDir = new THREE.Vector3(0, 0, 1);
-        p.muzzleDir = new THREE.Vector3(0, 0, 1);
+        p.recoilDir = new THREE.Vector3(0, 0, -1);
+        p.muzzleDir = new THREE.Vector3(0, 0, -1);
       }
       if (cloned.rotor) p.rotor = cloned.rotor;
       if (cloned.tailRotor) p.tailRotor = cloned.tailRotor;
       if (cloned.radar) p.radar = cloned.radar;
-      // 步兵 GLB 整组作班组根节点，卧倒/行进 bob 动画照常（成员相位差无从拆分，留空）
-      if (def.category === 'infantry' || def.id === 'engineer') p.squad = group;
+      // 步兵 GLB 班组根节点必须是内层组：旧版 p.squad=group 本身，Unit 的 bob
+      // 直接覆盖世界 y、scale 覆盖 def.scale。套一层外组，squad 只做相对动画。
+      if (def.category === 'infantry' || def.id === 'engineer') {
+        const outer = new THREE.Group();
+        outer.add(group);
+        p.squad = group;
+        group = outer;
+      }
       // GLB 不做静态合并（保留 Blender 材质/节点结构）；接触阴影与程序化版一致
       if (def.category !== 'aircraft') {
         const [cw, cd] = def.id === 'hq' ? [14, 11]
@@ -1526,8 +1639,8 @@ export function buildModel(def: UnitDef, team: Team): BuiltModel {
         group.add(contactShadow(cw, cd, def.category === 'structure' ? 0.24 : 0.17));
         group.add(contactShadow(cw * 0.62, cd * 0.62, 0.20)); // 近景核心接触阴影
       }
-      addCloseDetail(group, def, team);
-      addDynamicRig(group, def, p);
+      addCloseDetail(group, def, team, p, true);
+      addDynamicRig(group, def, p, true);
       return { group, parts: p };
     }
   }
@@ -1562,8 +1675,10 @@ export function buildModel(def: UnitDef, team: Team): BuiltModel {
     p.muzzleDir = new THREE.Vector3(0, 0, 1);
   }
   if (p.turret) p.turretBasePos = p.turret.position.clone();
-  addCloseDetail(group, def, team);
-  addDynamicRig(group, def, p);
+  p.gunPitchSign = 1;
+  p.rotorAxis = 'y';
+  addCloseDetail(group, def, team, p, false);
+  addDynamicRig(group, def, p, false);
   // 合并静态部件：动画节点（炮塔/炮管/旋翼/雷达/负重轮/车灯）保持独立
   const keep = new Set<THREE.Object3D>();
   if (p.turret) keep.add(p.turret);
@@ -1571,10 +1686,11 @@ export function buildModel(def: UnitDef, team: Team): BuiltModel {
   if (p.tailRotor) keep.add(p.tailRotor);
   if (p.radar) keep.add(p.radar);
   for (const w of p.wheelSpin || []) keep.add(w);
+  for (const w of p.wheels || []) { keep.add(w.spin); if (w.steer) keep.add(w.steer); }
   for (const l of p.lights || []) keep.add(l);
   for (const a of p.antennas || []) keep.add(a);
   for (const s of p.trackSag || []) keep.add(s);
-  for (const o of [p.wingL, p.wingR, p.aileronL, p.aileronR, p.elevator, p.rudder, p.tailBlur]) if (o) keep.add(o);
+  for (const o of [p.wingL, p.wingR, p.tailBlur]) if (o) keep.add(o);
   if (p.squad) keep.add(p.squad);
   mergeStatic(group, keep);
   if (p.turret) {

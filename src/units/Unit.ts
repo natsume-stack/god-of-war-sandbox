@@ -151,6 +151,9 @@ export class Unit {
   private pitchVel = 0; private rollVel = 0;
   private antennaBend = new THREE.Vector2(); private antennaVel = new THREE.Vector2();
   private gaitPhase = Math.random() * 6.28;
+  private gaitK = 0;            // 步兵行进幅度平滑系数 0..1
+  private fwdSpeed = 0;         // 带符号前向速度（倒车为负，轮/履带驱动用）
+  private steerAngle = 0;       // 前轮转向角平滑值
   private shoulderT = 0;
   private exhaustPuffs: { s: THREE.Sprite; life: number; max: number; vel: THREE.Vector3 }[] = [];
   private puffTick = 0;
@@ -250,12 +253,14 @@ export class Unit {
   muzzleWorld(out: THREE.Vector3): THREE.Vector3 {
     if (this.parts.mainGun) {
       this.parts.mainGun.getWorldPosition(out);
-      const dir = (this.parts.muzzleDir?.clone() ?? new THREE.Vector3(0, 0, 1)).applyQuaternion(this.parts.mainGun.getWorldQuaternion(new THREE.Quaternion()));
-      out.add(dir.multiplyScalar(1.8 * this.def.scale));
+      _tmpDir.copy(this.parts.muzzleDir ?? _fwdZ)
+        .applyQuaternion(this.parts.mainGun.getWorldQuaternion(_tmpQuat));
+      out.addScaledVector(_tmpDir, 1.8 * this.def.scale);
     } else {
-      out.copy(this.group.position).add(new THREE.Vector3(0, this.modelHeight() * 0.7 * this.def.scale, 0));
-      const dir = new THREE.Vector3(0, 0, 1).applyQuaternion(this.group.quaternion);
-      out.add(dir.multiplyScalar(0.8));
+      out.copy(this.group.position);
+      out.y += this.modelHeight() * 0.7 * this.def.scale;
+      _tmpDir.copy(_fwdZ).applyQuaternion(this.group.quaternion);
+      out.addScaledVector(_tmpDir, 0.8);
     }
     return out;
   }
@@ -333,7 +338,9 @@ export class Unit {
     if (this.parts.recoil) {
       const dy = (point.y + 1.2) - (this.group.position.y + this.modelHeight() * 0.75 * this.def.scale);
       const elev = THREE.MathUtils.clamp(Math.atan2(dy, dist), -0.09, 0.34);
-      const targetRot = this.gunBaseRotX - elev * (this.def.indirect ? 0.35 : 1); // 间瞄武器保留仰角基准
+      // gunPitchSign: 程序化前+Z 为 +1，GLB 模板前-Z 为 -1（旧版 GLB 俯仰反向）
+      const targetRot = this.gunBaseRotX
+        - elev * (this.parts.gunPitchSign ?? 1) * (this.def.indirect ? 0.35 : 1);
       this.parts.recoil.rotation.x += (targetRot - this.parts.recoil.rotation.x) * Math.min(1, dt * 5);
     }
   }
@@ -417,7 +424,9 @@ export class Unit {
             this.parts.turret.rotation.y += dt * pop * 2.2;
           }
         }
-        if (this.parts.recoil) this.parts.recoil.rotation.x = ease * 0.16;
+        if (this.parts.recoil) {
+          this.parts.recoil.rotation.x = ease * 0.16 * (this.parts.gunPitchSign ?? 1);
+        }
       }
       return;
     }
@@ -441,32 +450,32 @@ export class Unit {
     }
     this.kickT = Math.max(0, this.kickT - dt);
 
-    // 动画：履带轮、旋翼、雷达、步兵走动
-    if (this.parts.rotor) this.parts.rotor.rotation.y += dt * 26;
-    if (this.parts.tailRotor) this.parts.tailRotor.rotation.x += dt * 34;
-    if (this.parts.radar) this.parts.radar.rotation.y += dt * 0.8;
-    if (this.parts.wheelSpin && this.speedNow > 0.2) {
-      const w = dt * this.speedNow * 0.85;
-      this.parts.wheelSpin.forEach(wheel => (wheel.rotation.x -= w));
-    }
-
+    // 实测速度（带符号前向分量）+ 转向率 + 纵向加速度
     // 高度由 Combat 飞行力学积分（爬升率/俯冲），此处不再锁死盘旋高度
-
-    // 实测速度 + 车体姿态：地形坡度俯仰/侧倾、空中转弯倾斜、开火后坐
+    const heading = this.group.rotation.y;
+    let turnRate = 0;
     if (dt > 0) {
       const vx = (this.group.position.x - this.lastPos.x) / dt;
       const vz = (this.group.position.z - this.lastPos.z) / dt;
       this.speedNow = Math.hypot(vx, vz);
-    }
-    const heading = this.group.rotation.y;
-    let turnRate = 0;
-    if (dt > 0) {
+      this.fwdSpeed = vx * Math.sin(heading) + vz * Math.cos(heading);
       let dh = heading - this.prevHeading;
       while (dh > Math.PI) dh -= Math.PI * 2;
       while (dh < -Math.PI) dh += Math.PI * 2;
       turnRate = dh / dt;
     }
     this.prevHeading = heading;
+    const accel = dt > 0
+      ? THREE.MathUtils.clamp((this.speedNow - this.prevSpeed) / dt, -14, 14) : 0;
+
+    // 动画：旋翼/尾推桨（转轴按模型判定）、雷达、车轮/履带差速驱动
+    if (this.parts.rotor) {
+      if (this.parts.rotorAxis === 'z') this.parts.rotor.rotation.z += dt * 42;
+      else this.parts.rotor.rotation.y += dt * 26;
+    }
+    if (this.parts.tailRotor) this.parts.tailRotor.rotation.x += dt * 34;
+    if (this.parts.radar) this.parts.radar.rotation.y += dt * 0.8;
+    if (dt > 0) this.driveWheels(dt, turnRate);
     if (this.def.air) {
       // 姿态与航迹耦合：俯仰=航迹倾角+迎角（低速大迎角、俯冲低头），
       // 滚转=协调转弯压坡度。符号：rotation.x 正=机头下俯，rotation.z 负=右压。
@@ -502,7 +511,6 @@ export class Unit {
     }
     // 悬挂：纵向加速度驱动俯仰弹簧（加速抬头、刹车点头），路面起伏叠加高频小振
     if (dt > 0 && !this.def.air && this.def.category !== 'infantry' && this.def.category !== 'structure') {
-      const accel = THREE.MathUtils.clamp((this.speedNow - this.prevSpeed) / dt, -14, 14);
       const target = THREE.MathUtils.clamp(accel * 0.006, -0.055, 0.055)
         + Math.sin(this.t * 9 + this.id * 1.7) * 0.006 * Math.min(1, this.speedNow / 6);
       this.suspVel += ((target - this.suspPitch) * 42 - this.suspVel * 7.5) * dt;
@@ -518,11 +526,12 @@ export class Unit {
     }
     // 炮塔行进稳定：车体俯仰/侧倾时炮管反向补偿保持指向（双向稳定器近似）
     if (this.parts.recoil) {
-      this.parts.recoil.rotation.x -= (this.pitchVel * 0.012 + this.suspVel * 0.01) * Math.min(1, dt * 8);
+      this.parts.recoil.rotation.x -= (this.parts.gunPitchSign ?? 1)
+        * (this.pitchVel * 0.012 + this.suspVel * 0.01) * Math.min(1, dt * 8);
     }
-    // 微动态驱动（悬挂/天线/排气/气动/受损）
-    const accelNow = dt > 0 ? THREE.MathUtils.clamp((this.speedNow - this.prevSpeed) / dt, -14, 14) : 0;
-    this.updateMicro(dt, accelNow, turnRate);
+    // 微动态驱动（悬挂/天线/排气/气动/受损）；accel 在 prevSpeed 更新前算好
+    // （旧版先更新 prevSpeed 再算 accelNow，恒为 0，天线/油门激励全失效）
+    this.updateMicro(dt, accel, turnRate);
     // 步兵班组：移动时散开行进摆动，驻足交火时卧倒/低姿
     if (this.parts.squad) {
       const suppressed = this.nowCache < this.jammedUntil || this.nowCache < this.slowUntil;
@@ -531,13 +540,23 @@ export class Unit {
       const moving = this.speedNow > 0.35;
       // 步频随速度：慢走/快跑步幅步频同步，卧倒移动=爬行（低频大幅摆动）
       const crawl = this.proneK > 0.6 && moving;
+      this.gaitK += ((moving ? 1 : 0) - this.gaitK) * Math.min(1, dt * 5);
       this.gaitPhase += dt * (crawl ? 3.4 : 4.6 + this.speedNow * 1.55);
-      const bob = moving ? Math.abs(Math.sin(this.gaitPhase)) * (crawl ? 0.03 : 0.09) : 0;
+      // GLB 班组无骨骼：整组 bob+横移+偏航+侧倾+前倾的相位组合模拟步态
+      // （不拆件冒充关节）；迫击炮组含炮身，幅度收小避免炮身跳动
+      const ampF = this.def.id === 'mortar' ? 0.45 : 1;
+      const ph = this.gaitPhase;
+      const bobAmp = (crawl ? 0.03 : 0.06 + Math.min(0.05, this.speedNow * 0.012)) * ampF;
+      const bob = Math.abs(Math.sin(ph)) * bobAmp * this.gaitK;
       this.parts.squad.position.y = bob - this.proneK * 0.5;
+      this.parts.squad.position.x = Math.sin(ph) * 0.055 * ampF * this.gaitK;
+      this.parts.squad.position.z = Math.sin(ph * 2) * 0.035 * ampF * this.gaitK;
+      this.parts.squad.rotation.y = Math.sin(ph) * 0.07 * ampF * this.gaitK;
       this.parts.squad.rotation.x = this.proneK * 0.36
         + (suppressed ? 0.14 : 0) // 受压制蜷缩低头
-        + (moving && !crawl ? 0.07 : 0); // 行进前倾
-      this.parts.squad.rotation.z = moving ? Math.sin(this.gaitPhase) * 0.035 : 0;
+        + (crawl ? 0 : 0.08 * this.gaitK) // 行进前倾
+        + Math.sin(ph * 2) * 0.02 * ampF * this.gaitK;
+      this.parts.squad.rotation.z = Math.sin(ph) * 0.05 * ampF * this.gaitK;
       // 主射手四肢步态（程序化模型；GLB 单兵无骨骼靠整组 bob/蜷缩）
       const swing = moving ? Math.sin(this.gaitPhase) * (crawl ? 0.85 : 0.62) : 0;
       if (this.parts.legL) this.parts.legL.rotation.x = swing;
@@ -557,17 +576,25 @@ export class Unit {
         this.parts.backpack.position.y = 1.55 + (moving ? Math.abs(Math.sin(this.gaitPhase - 0.5)) * 0.045 : 0);
       }
       const spread = 1 + (this.state === 'moving' ? 0.16 : 0.05);
-      // 班组成员行进相位差：各自起伏/摆臂感/枪口晃动，不再整队同步上下
+      // 班组成员行进相位差：各自起伏/横移/偏航/侧倾，不再整队同步上下
       if (this.parts.squadMembers) {
-        const moving = this.state === 'moving' && this.speedNow > 0.4;
-        this.parts.squadMembers.forEach((m, i) => {
+        for (let i = 0; i < this.parts.squadMembers.length; i++) {
+          const m = this.parts.squadMembers[i];
+          if (m.userData.baseX === undefined) {
+            m.userData.baseX = m.position.x;
+            m.userData.baseRY = m.rotation.y;
+          }
           const ph = this.t * 8.2 + i * 1.93 + this.id;
-          m.position.y = moving ? Math.abs(Math.sin(ph)) * 0.11 : 0;
-          m.rotation.z = moving ? Math.sin(ph) * 0.055 : 0;
-          m.rotation.x = moving ? Math.sin(ph * 0.5) * 0.045 : 0;
-        });
+          m.position.y = Math.abs(Math.sin(ph)) * 0.11 * this.gaitK;
+          m.position.x = m.userData.baseX + Math.sin(ph) * 0.05 * this.gaitK;
+          m.rotation.y = m.userData.baseRY + Math.sin(ph) * 0.09 * this.gaitK;
+          m.rotation.z = Math.sin(ph) * 0.055 * this.gaitK;
+          m.rotation.x = Math.sin(ph * 0.5) * 0.045 * this.gaitK;
+        }
       }
-      this.parts.squad.scale.set(spread, 1 - this.proneK * 0.22, spread);
+      // 驻足呼吸起伏（行进时让位给步态 bob）
+      const breathe = (1 - this.gaitK) * Math.sin(this.t * 1.7 + this.id) * 0.008;
+      this.parts.squad.scale.set(spread, 1 - this.proneK * 0.22 + breathe, spread);
     }
 
     // 选中环脉冲
@@ -580,6 +607,53 @@ export class Unit {
     this.lastPos.copy(this.group.position);
   }
 
+
+  /**
+   * 车轮/履带差速驱动（每帧零分配）：
+   * - 前向速度带符号（倒车反转），左右侧线速度 v_side = v - side*ω*halfTrack
+   *   （side=+1 为模型 +X 侧；左转 ω>0 时该侧更慢，原地转向两侧反向）；
+   * - 轮角速度 = v_side / 轮半径，spinSign 换算枢轴空间符号（GLB 模板 -1）；
+   * - 履带纹理 offset 沿回路弧长滚动，上段向前、下段向后由 UV 弧长坐标保证；
+   * - 前轮转向角 δ=atan(ω*L/v)，低速/倒车自动反向，平滑趋近；
+   * - 断履带/爆胎侧（mobilityDamage 高）该侧转速拖滞。
+   */
+  private driveWheels(dt: number, turnRate: number) {
+    const wheels = this.parts.wheels;
+    const tracks = this.parts.tracksScroll;
+    if ((!wheels || !wheels.length) && (!tracks || !tracks.length)) return;
+    const vLocal = this.fwdSpeed / this.def.scale;
+    const half = this.parts.halfTrack ?? 1.6;
+    const brokenSide = this.mobilityDamage > 0.55 ? (this.id % 2 ? 1 : -1) : 0;
+    const drag = 1 - this.mobilityDamage * 0.65;
+    if (wheels) {
+      for (let i = 0; i < wheels.length; i++) {
+        const w = wheels[i];
+        let vSide = vLocal - w.side * turnRate * half;
+        if (w.side === brokenSide) vSide *= drag;
+        w.spin.rotation.x += w.spinSign * (vSide / w.radius) * dt;
+      }
+    }
+    if (tracks) {
+      for (let i = 0; i < tracks.length; i++) {
+        const t = tracks[i];
+        let vSide = vLocal - t.side * turnRate * half;
+        if (t.side === brokenSide) vSide *= drag;
+        const off = t.texture.offset;
+        off.y = (off.y - (vSide * dt) / t.pitch) % 1;
+      }
+    }
+    if (wheels && this.parts.wheelBase) {
+      let target = Math.abs(vLocal) > 0.25
+        ? THREE.MathUtils.clamp(Math.atan(turnRate * this.parts.wheelBase / vLocal), -0.55, 0.55)
+        : THREE.MathUtils.clamp(turnRate * 0.35, -0.4, 0.4);
+      target *= Math.min(1, Math.abs(vLocal) / 1.2 + Math.abs(turnRate) * 1.5);
+      this.steerAngle += (target - this.steerAngle) * Math.min(1, dt * 6);
+      for (let i = 0; i < wheels.length; i++) {
+        const w = wheels[i];
+        if (w.steer) w.steer.rotation.y = this.steerAngle;
+      }
+    }
+  }
 
   /** 微动态总驱动：悬挂/天线/排气/步态/气动/受损（每帧，dt 秒） */
   private updateMicro(dt: number, accel: number, turnRate: number) {
@@ -602,24 +676,34 @@ export class Unit {
       const fx = Math.sin(heading), fz = Math.cos(heading);
       const rx = fz, rz = -fx;
       const px = this.group.position.x, pz = this.group.position.z;
-      const c = (a: number, b: number) => this.groundH(px + fx * a + rx * b, pz + fz * a + rz * b);
-      const avg = (c(3.2, 1.7) + c(3.2, -1.7) + c(-3.2, 1.7) + c(-3.2, -1.7)) / 4;
+      const avg = (
+        this.groundH(px + fx * 3.2 + rx * 1.7, pz + fz * 3.2 + rz * 1.7)
+        + this.groundH(px + fx * 3.2 - rx * 1.7, pz + fz * 3.2 - rz * 1.7)
+        + this.groundH(px - fx * 3.2 + rx * 1.7, pz - fz * 3.2 + rz * 1.7)
+        + this.groundH(px - fx * 3.2 - rx * 1.7, pz - fz * 3.2 - rz * 1.7)
+      ) / 4;
       const base = this.groundH(px, pz);
       const heaveT = THREE.MathUtils.clamp((avg - base) * 0.55, -0.22, 0.22)
         - this.mobilityDamage * 0.14; // 断履带侧沉降
       this.heaveVel += ((heaveT - this.heave) * 30 - this.heaveVel * 6.5) * dt;
       this.heave += this.heaveVel * dt;
       if (this.state !== 'deploying') this.group.position.y = base + this.heave;
-      // 负重轮独立贴地（程序化轮组；GLB 轮已合并，靠车体四角悬挂近似）
-      if (this.parts.wheelSpin && this.parts.wheelBaseY) {
-        this.parts.wheelSpin.forEach((w, i) => {
-          const local = w.position;
-          const wx = px + fx * local.z + rx * local.x;
-          const wz = pz + fz * local.z + rz * local.x;
-          const lift = THREE.MathUtils.clamp((this.groundH(wx, wz) - base) * 0.7, -0.3, 0.34);
-          const targetY = this.parts.wheelBaseY![i] + lift;
-          w.position.y += (targetY - w.position.y) * Math.min(1, dt * 14);
-        });
+      // 负重轮/车轮独立贴地小幅起伏（GLB 与程序化通用；幅度收小，
+      // 车体四角悬挂承担主要起伏，轮不脱离履带回路/轮拱）
+      const rigWheels = this.parts.wheels;
+      if (rigWheels) {
+        const liftMax = this.parts.isGLB ? 0.14 : 0.3;
+        for (let i = 0; i < rigWheels.length; i++) {
+          const w = rigWheels[i];
+          if (w.kind === 'sprocket' || w.kind === 'roller') continue;
+          const wx = px + (rx * w.localX + fx * w.localZ) * this.def.scale;
+          const wz = pz + (rz * w.localX + fz * w.localZ) * this.def.scale;
+          const lift = THREE.MathUtils.clamp(
+            (this.groundH(wx, wz) - base) * 0.7, -liftMax, liftMax);
+          const node = w.steer ?? w.spin;
+          const targetY = w.baseY + lift * w.invScale / this.def.scale;
+          node.position.y += (targetY - node.position.y) * Math.min(1, dt * 14);
+        }
       }
       // 履带垂度：静止垂落、行进被张紧+颠簸抖动，断履带侧塌陷
       if (this.parts.trackSag) {
@@ -630,7 +714,8 @@ export class Unit {
           const broken = this.mobilityDamage > 0.55 && side === (this.id % 2 ? 1 : -1);
           const droop = broken ? 0.34 : (0.13 * (1 - tension * 0.72) * mid)
             + Math.sin(this.t * 13 + i * 2.1) * 0.02 * tension;
-          seg.position.y += ((1.18 - droop) - seg.position.y) * Math.min(1, dt * 10);
+          const baseY = (seg.userData.baseY as number) ?? 1.18;
+          seg.position.y += ((baseY - droop) - seg.position.y) * Math.min(1, dt * 10);
           seg.rotation.x = broken ? 0.16 * side : Math.sin(this.t * 11 + i) * 0.02 * tension;
         });
       }
@@ -661,14 +746,8 @@ export class Unit {
       const flutter = Math.sin(this.t * 23 + this.id) * 0.008 * Math.min(1, this.speedNow / 30);
       if (this.parts.wingL) this.parts.wingL.rotation.z = -(0.02 + gLoad + flutter);
       if (this.parts.wingR) this.parts.wingR.rotation.z = 0.02 + gLoad - flutter;
-      // 舵面随机动：副翼差动（压坡度）、升降舵（俯仰率）、方向舵（偏航率）
-      const ail = THREE.MathUtils.clamp(turnRate * 0.55, -0.5, 0.5);
-      if (this.parts.aileronL) this.parts.aileronL.rotation.x = ail;
-      if (this.parts.aileronR) this.parts.aileronR.rotation.x = -ail;
-      if (this.parts.elevator) this.parts.elevator.rotation.x =
-        THREE.MathUtils.clamp(-accel * 0.03 - this.hullPitch * 0.8, -0.45, 0.45);
-      if (this.parts.rudder) this.parts.rudder.rotation.y =
-        THREE.MathUtils.clamp(turnRate * 0.7, -0.5, 0.5);
+      // 假副翼/升降舵/方向舵面板已删除（叠在真翼面上且飞出翼展），
+      // 机动姿态由 hullPitch/hullRoll 整体表达，不再驱动不存在的舵面
       // 旋翼锥度：升力越大锥角越大（爬升/加速/转弯加载）
       if (this.parts.rotorBlades) {
         const cone = 0.035 + this.throttle * 0.05 + Math.abs(turnRate) * 0.03;
@@ -798,6 +877,11 @@ export class Unit {
   }
 }
 
+
+// 每帧复用临时量（零分配）
+const _tmpDir = new THREE.Vector3();
+const _tmpQuat = new THREE.Quaternion();
+const _fwdZ = new THREE.Vector3(0, 0, 1);
 
 // 微动态共享资源：烟雾/火焰精灵纹理、漏油贴片
 let _smokeTex: THREE.Texture | null = null;
