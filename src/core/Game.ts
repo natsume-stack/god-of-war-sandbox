@@ -19,7 +19,7 @@ import { SiegeSystem } from '../systems/Siege';
 import { trenchCoverAt } from '../world/Trenches';
 import { BREACH_RATIO } from '../systems/Siege';
 import { preloadModels, cloneModel, ModelName } from '../units/ModelLoader';
-import { QualityGovernor, QualityMode, QualityState } from './Quality';
+import { QualityGovernor, QualityMode, QualityState, perfTuning } from './Quality';
 
 export type GameMode = 'pve' | 'pvp' | 'sandbox';
 
@@ -33,6 +33,10 @@ export interface DeployPlanPoint { x: number; z: number; legal: boolean; afforda
 export interface QualityInfo {
   mode: string; fps: number; pixelRatio: number;
   width: number; height: number; postfx: string; shadows: boolean;
+  // perf 统计（renderer.info 全帧累计，PostFX 写入 perfTuning.stats）
+  frameMs: number; tier: number; gpuTier: number;
+  drawCalls: number; triangles: number; postfxPasses: number;
+  activeParticles: number; shadowHz: number; gtaoScale: number;
 }
 
 export interface SkillDef {
@@ -161,6 +165,11 @@ export class Game {
     { pixelRatio: 1, postfx: 'medium', shadows: true };
   private sunLight: THREE.DirectionalLight | null = null;
   private fpsEma = 60;
+  // 热循环缓存：战术 ctx（旧版每帧新建对象+10 个闭包）、蓝军列表、敌 HQ 引用
+  private tacticalCtxCache: any = null;
+  private blueCache: Unit[] = [];
+  private blueCacheAt = -10;
+  private enemyHqCache: Unit | null = null;
   private aimingSkill: SkillId | null = null;
   private aimingCommander: string | null = null;
   private followUnit: Unit | null = null;
@@ -219,9 +228,14 @@ export class Game {
     const container = cfg.container;
     const nativeDpr = window.devicePixelRatio || 1;
 
-    this.renderer = new THREE.WebGLRenderer({ antialias: !this.isMobile, powerPreference: 'high-performance', stencil: false });
-    // 起始 DPR 用原生值不封顶（旧版封顶 1.25 导致画面发糊）；流畅度由 QualityGovernor 自适应调度
-    this.renderer.setPixelRatio(nativeDpr);
+    // antialias:false —— 旧版桌面画布 MSAA + composer MSAA2 + SMAA 三重抗锯齿：
+    // composer 路径下画布 MSAA 只作用于最后的全屏 quad，纯付 resolve 带宽。
+    // 现 high=MSAA2+SMAA、medium=MSAA2、low 直渲无 MSAA（保命档取舍，DPR 下限仍≥1）。
+    // alpha:false 省合成器混合；powerPreference 引导双显卡机用独显。
+    this.renderer = new THREE.WebGLRenderer({ antialias: false, alpha: false, powerPreference: 'high-performance', stencil: false });
+    // 起始 DPR 先封顶 2（Governor 随即按 GPU 粗估+像素预算应用起始档并可上调），
+    // 避免 PostFX 在调度器接线前按原生 DPR（如 3）分配巨型渲染目标再重分配。
+    this.renderer.setPixelRatio(Math.min(nativeDpr, 2));
     this.renderer.setSize(container.clientWidth, container.clientHeight);
     this.renderer.shadowMap.enabled = true;
     this.renderer.shadowMap.type = this.isMobile ? THREE.PCFShadowMap : THREE.PCFSoftShadowMap;
@@ -253,9 +267,18 @@ export class Game {
       })
       .catch(() => { /* preloadModels 永不 reject，此处仅兜底 */ });
     // 画质调度器：按帧时间自适应像素比/后期/阴影，清晰与流畅自动平衡
+    // GPU 粗估起始档：读 debug renderer 字符串（核显不再顶档起步卡死，校准期快速纠正）
+    let gpuRenderer: string | null = null;
+    try {
+      const gl = this.renderer.getContext();
+      const ext = gl.getExtension('WEBGL_debug_renderer_info');
+      if (ext) gpuRenderer = String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) || '');
+    } catch { /* 隐私模式下拿不到，走未知档 */ }
     this.quality = new QualityGovernor({
       isMobile: this.isMobile,
       nativeDpr,
+      gpuRenderer,
+      viewportPixels: container.clientWidth * container.clientHeight,
       onChange: (s: any) => this.applyQualityState(s),
     });
     // 调度器自带模式持久化；同步当前模式并立即应用起始档（其异步通知重复应用幂等）
@@ -547,9 +570,10 @@ export class Game {
       this.fpsEma += (1000 / frameMs - this.fpsEma) * 0.05;
       this.quality.update(frameMs);
     }
-    // 允许更大的单帧步长，避免低帧率设备上游戏时间严重滞后；上限 0.1 秒防止物理爆炸
     const realDt = Math.min(frameMs / 1000, 0.1);
-    let dt = realDt * this.speedMult;
+    // 模拟步长封顶 1/15s：低帧时游戏时间变慢而非单帧跑 0.1s 模拟形成死亡螺旋
+    // （帧越卡→步长越大→Combat/寻敌单帧越重→更卡）。相机/UI 仍用 realDt。
+    let dt = Math.min(realDt, 1 / 15) * this.speedMult;
     this.lastTime = nowMs;
     if (this.paused || this.gameOver) dt = 0;
 
@@ -574,16 +598,30 @@ export class Game {
       this.tactical.update(dt, this.units, this.tacticalCtx());
       // 学说常驻令：全线进攻/重点突破/固守真正驱动部队推进（内部节流刷新，
       // 不覆盖玩家手动令与当前选中编队）
-      const enemyHq = this.units.find(u => u.def.id === 'hq' && u.team === 'red' && u.alive()) || null;
-      this.command.issueOrders(dt, this.elapsed, this.units.filter(u => u.team === 'blue'), enemyHq, 1);
+      if (!this.enemyHqCache || !this.enemyHqCache.alive()) {
+        this.enemyHqCache = this.units.find(u => u.def.id === 'hq' && u.team === 'red' && u.alive()) || null;
+      }
+      // 蓝军列表 2Hz 重建（issueOrders 内部本就 8s 节流，旧版却每帧 filter 分配新数组）
+      if (this.elapsed - this.blueCacheAt > 0.5) {
+        this.blueCacheAt = this.elapsed;
+        this.blueCache.length = 0;
+        for (const u of this.units) if (u.team === 'blue') this.blueCache.push(u);
+      }
+      this.command.issueOrders(dt, this.elapsed, this.blueCache, this.enemyHqCache, 1);
       this.combat.update(dt, this.elapsed, this.camera.quaternion);
       this.capture.update(dt, this.elapsed, this.units);
       this.command.animateFocus(this.elapsed);
       this.updateSkills(dt);
-      // 清理已阵亡的选中单位
-      if (this.selectedUnits.some(u => !u.alive())) {
-        this.selectedUnits = this.selectedUnits.filter(u => u.alive());
-        this.ui.setSelectedUnits(this.selectedUnits);
+      // 清理已阵亡的选中单位（原地压缩，零分配；旧版每帧 some+filter 两遍闭包）
+      {
+        let w = 0;
+        for (let i = 0; i < this.selectedUnits.length; i++) {
+          if (this.selectedUnits[i].alive()) this.selectedUnits[w++] = this.selectedUnits[i];
+        }
+        if (w !== this.selectedUnits.length) {
+          this.selectedUnits.length = w;
+          this.ui.setSelectedUnits(this.selectedUnits);
+        }
       }
       // 部署合法区随补给点归属变化刷新
       if (this.selectedCard) {
@@ -613,10 +651,12 @@ export class Game {
     this.ui.update(realDt);
     this.techUiTimer -= realDt;
     if (this.techUiTimer <= 0) { this.techUiTimer = 1; this.refreshTechUi();
-      const engaged = this.units.filter(u => u.alive() && u.target && u.def.id !== 'hq').length;
+      let engaged = 0;
+      for (const u of this.units) if (u.alive() && u.target && u.def.id !== 'hq') engaged++;
       const breached = this.siege.states.some(s => s.breached) ? 0.35 : 0;
       this.audio.setIntensity?.(this.gameOver ? 0.1 : Math.min(1, engaged / 26 + breached));
     }
+    perfTuning.stats.activeParticles = this.effects.activeCount;
     this.postfx.setHeatSources?.(this.effects.getHeatSources(this.camera));
     this.postfx.render(dt);
   };
@@ -735,7 +775,13 @@ export class Game {
 
   // ===== 画质调度接线 =====
   private tacticalCtx(): any {
-    return {
+    // 缓存复用：闭包捕获 this 恒有效，仅 supplyRadiusMul 是值字段需每帧刷新。
+    // 旧版每帧新建 ctx 对象 + 约 10 个闭包，是稳态 GC 压力源之一。
+    if (this.tacticalCtxCache) {
+      this.tacticalCtxCache.supplyRadiusMul = this.command.supplyRadiusFactor();
+      return this.tacticalCtxCache;
+    }
+    const ctx = {
       doctrine: this.command.doctrine,
       focus: this.command.focus,
       fieldHalf: FIELD_SIZE / 2,
@@ -779,6 +825,8 @@ export class Game {
         return n;
       },
     };
+    this.tacticalCtxCache = ctx;
+    return ctx;
   }
 
   private refreshTechUi() {
@@ -843,6 +891,7 @@ export class Game {
   getQualityInfo(): QualityInfo {
     const el = this.renderer.domElement.parentElement;
     const pr = this.renderer.getPixelRatio();
+    const st = perfTuning.stats;
     return {
       mode: this.qualityMode,
       fps: Math.round(this.fpsEma),
@@ -851,6 +900,15 @@ export class Game {
       height: Math.round((el?.clientHeight || 0) * pr),
       postfx: this.qualityState.postfx,
       shadows: this.qualityState.shadows,
+      frameMs: Math.round(st.frameMs * 10) / 10,
+      tier: st.tier,
+      gpuTier: this.quality?.gpuTierEstimate ?? 1,
+      drawCalls: st.drawCalls,
+      triangles: st.triangles,
+      postfxPasses: st.postfxPasses,
+      activeParticles: st.activeParticles,
+      shadowHz: perfTuning.shadowHz,
+      gtaoScale: perfTuning.gtaoScale,
     };
   }
 
@@ -2093,6 +2151,7 @@ export class Game {
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(el.clientWidth, el.clientHeight);
     this.postfx.setSize(el.clientWidth, el.clientHeight);
+    this.quality?.setViewport(el.clientWidth * el.clientHeight);
   }
 
   dispose() {

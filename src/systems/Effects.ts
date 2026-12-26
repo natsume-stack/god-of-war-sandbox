@@ -48,6 +48,7 @@ interface Particle {
   missile: boolean;
   proj: number; // 弹丸伴随件：0 无 / 1 弹体 / 2 激波锥（与主 tracer 同步 from/to/life/arc）
   trailTick: number;
+  skipDt: number; // 远景粒子隔帧更新时累计的跳过时长
   onHit?: () => void;
 }
 
@@ -212,7 +213,35 @@ class Pool {
   }
 
   private highWater = 0;
-  colDirty = false; // 颜色只在 spawn 时写，静止帧不重传整表
+  // 脏槽位区间：flush 时只上传 [dirtyMin,dirtyMax] 段（addUpdateRange），
+  // 旧版任一粒子活跃就整表上传（11 池 cap 合计 3460 槽 ×64B ≈ 221KB/帧）。
+  private dirtyMin = Infinity;
+  private dirtyMax = -1;
+  private colMin = Infinity;
+  private colMax = -1;
+  private mark(slot: number) {
+    if (slot < this.dirtyMin) this.dirtyMin = slot;
+    if (slot > this.dirtyMax) this.dirtyMax = slot;
+  }
+  /** 帧末上传脏区间；无脏槽位零上传。区间接近整表时 addUpdateRange 等价全量，无额外代价。 */
+  flush() {
+    // 不可见也须上传脏区间：最后一个粒子 release 使池不可见时若丢弃上传，
+    // 下次 spawn 使池可见后旧槽位 GPU 侧 alpha/矩阵仍是旧值 → 幽灵粒子。
+    // 脏区间为空时零上传，空闲池成本不变。
+    if (this.dirtyMax >= 0) {
+      const n = this.dirtyMax - this.dirtyMin + 1;
+      this.mesh.instanceMatrix.addUpdateRange(this.dirtyMin * 16, n * 16);
+      this.mesh.instanceMatrix.needsUpdate = true;
+      this.alphaAttr.addUpdateRange(this.dirtyMin, n);
+      this.alphaAttr.needsUpdate = true;
+      this.dirtyMin = Infinity; this.dirtyMax = -1;
+    }
+    if (this.colMax >= 0) {
+      this.colAttr.addUpdateRange(this.colMin * 3, (this.colMax - this.colMin + 1) * 3);
+      this.colAttr.needsUpdate = true;
+      this.colMin = Infinity; this.colMax = -1;
+    }
+  }
   spawn(p: Particle): boolean {
     const slot = this.free.pop();
     if (slot === undefined) return false;
@@ -225,7 +254,9 @@ class Pool {
     this.colArr[slot * 3] = c.r;
     this.colArr[slot * 3 + 1] = c.g;
     this.colArr[slot * 3 + 2] = c.b;
-    this.colDirty = true;
+    if (slot < this.colMin) this.colMin = slot;
+    if (slot > this.colMax) this.colMax = slot;
+    this.mark(slot);
     return true;
   }
 
@@ -240,6 +271,7 @@ class Pool {
     this.dummy.quaternion.identity();
     this.dummy.updateMatrix();
     this.mesh.setMatrixAt(s, this.dummy.matrix);
+    this.mark(s);
     p.active = false;
   }
 
@@ -254,6 +286,7 @@ class Pool {
     this.dummy.updateMatrix();
     this.mesh.setMatrixAt(s, this.dummy.matrix);
     this.alphaArr[s] = alpha;
+    this.mark(s);
   }
 }
 
@@ -269,6 +302,8 @@ const _fwd = new THREE.Vector3(0, 0, 1);
 const _dir = new THREE.Vector3();
 const _v = new THREE.Vector3();
 const _v2 = new THREE.Vector3();
+const _v3 = new THREE.Vector3();
+const _v4 = new THREE.Vector3();
 const rnd = (a: number, b: number) => a + Math.random() * (b - a);
 
 /** 屏幕空间热源（与 PostFX.HeatSourceScreen 结构兼容，父级直接传） */
@@ -281,6 +316,7 @@ interface HeatSource {
 export class Effects {
   private scene: THREE.Scene;
   private pools: Record<PKind, Pool>;
+  private poolList: Pool[] = [];
   private particles: Particle[] = [];
   private spare: Particle[] = [];
   private camQuat = new THREE.Quaternion();
@@ -313,7 +349,12 @@ export class Effects {
   }
   // ===== 空气热浪注册表：世界热源 → 每帧投影屏幕 → PostFX 热畸变 Pass =====
   private heatSources: HeatSource[] = [];
+  private heatSpare: HeatSource[] = [];
   private heatScreen: HeatSourceScreen[] = [];
+  // 投影结果预分配池（72 上限）：旧版每帧新建 scored 数组+每源对象+sort，GC 压力源
+  private heatPool: HeatSourceScreen[] = Array.from({ length: 72 }, () => ({ x: 0, y: 0, radius: 0, strength: 0 }));
+  private heatScores = new Float32Array(72);
+  private frameParity = 0;
   private groundHeatTick = 0;
   /** 注册热源。radius=热柱半宽(米)，strength≈0~1.5，life 秒，rise=柱心上升高度(米)。
    *  同 kind 近距离自动合并刷新（燃烧/尾气等持续源不堆叠）。父级也可直接调用
@@ -331,24 +372,29 @@ export class Effects {
       }
     }
     if (this.heatSources.length >= 72) {
-      // 满了淘汰最弱的（按强度×剩余寿命）
+      // 满了淘汰最弱的（按强度×剩余寿命），swap-remove + 对象回池零分配
       let wi = 0, wv = Infinity;
       for (let i = 0; i < this.heatSources.length; i++) {
         const v = this.heatSources[i].strength * this.heatSources[i].life;
         if (v < wv) { wv = v; wi = i; }
       }
-      this.heatSources.splice(wi, 1);
+      this.heatSpare.push(this.heatSources[wi]);
+      this.heatSources[wi] = this.heatSources[this.heatSources.length - 1];
+      this.heatSources.pop();
     }
-    this.heatSources.push({ pos: pos.clone(), radius, strength, life, maxLife: life, rise, kind });
+    const h = this.heatSpare.pop() ?? { pos: new THREE.Vector3(), radius: 0, strength: 0, life: 0, maxLife: 1, rise: 0, kind: '' };
+    h.pos.copy(pos); h.radius = radius; h.strength = strength;
+    h.life = life; h.maxLife = life; h.rise = rise; h.kind = kind;
+    this.heatSources.push(h);
   }
   /** 每帧投影：距离衰减（近大口径明显、远处不可见）、剔除屏外/过小，按影响排序截断。
    *  父级接线：postfx.setHeatSources(effects.getHeatSources(camera)); */
-  getHeatSources(camera: THREE.PerspectiveCamera, max = 24): HeatSourceScreen[] {
+  getHeatSources(camera: THREE.PerspectiveCamera, max = 16): HeatSourceScreen[] {
     this.heatScreen.length = 0;
     if (!this.heatSources.length) return this.heatScreen;
     camera.updateMatrixWorld();
     const tanHalf = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2);
-    const scored: { s: HeatSourceScreen; score: number }[] = [];
+    let n = 0;
     for (const h of this.heatSources) {
       const t = 1 - h.life / h.maxLife; // 0→1
       // 强度包络：快速升起 → 缓慢消散（热柱真实节奏）
@@ -367,26 +413,36 @@ export class Effects {
       const radius = h.radius / (2 * dist * tanHalf);
       if (radius < 0.004) continue;
       if (x < -radius * 2 || x > 1 + radius * 2 || y < -radius * 3 || y > 1 + radius) continue;
-      scored.push({ s: { x, y, radius: Math.min(radius, 0.35), strength }, score: strength * Math.min(radius, 0.2) });
+      const o = this.heatPool[n];
+      o.x = x; o.y = y; o.radius = Math.min(radius, 0.35); o.strength = strength;
+      this.heatScores[n] = strength * Math.min(radius, 0.2);
+      n++;
     }
-    scored.sort((a, b) => b.score - a.score);
-    for (let i = 0; i < Math.min(max, scored.length); i++) this.heatScreen.push(scored[i].s);
+    // 部分选择排序取 top-max（零分配；结果对象为池内复用，调用方须立即拷贝数值，
+    // PostFX.setHeatSources 正是逐项拷贝进 uniform，安全）
+    const take = Math.min(max, n);
+    for (let i = 0; i < take; i++) {
+      let best = i;
+      for (let j = i + 1; j < n; j++) if (this.heatScores[j] > this.heatScores[best]) best = j;
+      if (best !== i) {
+        const to = this.heatPool[i]; this.heatPool[i] = this.heatPool[best]; this.heatPool[best] = to;
+        const ts = this.heatScores[i]; this.heatScores[i] = this.heatScores[best]; this.heatScores[best] = ts;
+      }
+      this.heatScreen.push(this.heatPool[i]);
+    }
     return this.heatScreen;
   }
   private n(count: number): number { return Math.max(1, Math.round(count * this.fxScale * this.particleScale)); }
   private flashLight(pos: THREE.Vector3, color: number, peak: number, distance: number, life: number) {
     if (this.coarse || peak <= 0) return;
-    let slot = this.lights.find(l => l.life <= 0);
+    // 灯池构造时预建 4 盏（见 constructor）：点光源数量变化会触发全材质 program
+    // 重编译，旧版首爆时新建灯 = 一次编译卡顿；预建后数量恒定、零重编译。
+    // 4 盏（旧上限 6）也降低所有 StandardMaterial 的逐像素光源循环成本。
+    let slot: { light: THREE.PointLight; life: number; maxLife: number; peak: number } | undefined;
+    for (const l of this.lights) if (l.life <= 0) { slot = l; break; }
     if (!slot) {
-      if (this.lights.length < 6) {
-        const light = new THREE.PointLight(color, 0, distance, 1.8);
-        light.castShadow = false;
-        this.scene.add(light);
-        slot = { light, life: 0, maxLife: life, peak };
-        this.lights.push(slot);
-      } else {
-        slot = this.lights[this.lightCursor++ % this.lights.length];
-      }
+      if (peak < 30) return; // 小火光不抢占大爆炸的灯
+      slot = this.lights[this.lightCursor++ % this.lights.length];
     }
     slot.light.position.copy(pos);
     slot.light.color.setHex(color);
@@ -453,11 +509,28 @@ export class Effects {
       }), CAPS.shockCone, 12),
     };
     this.pools.decal.mesh.receiveShadow = true;
+    this.poolList = Object.values(this.pools);
+    if (!this.coarse) {
+      for (let i = 0; i < 4; i++) {
+        const light = new THREE.PointLight(0xffa64e, 0, 40, 1.8);
+        light.castShadow = false;
+        scene.add(light);
+        this.lights.push({ light, life: 0, maxLife: 1, peak: 0 });
+      }
+    }
   }
+
+  /** 活跃粒子数（perf 统计） */
+  get activeCount(): number { return this.particles.length; }
 
   setCameraQuaternion(q: THREE.Quaternion) { this.camQuat.copy(q); }
 
   private make(kind: PKind, o: SpawnOpts): Particle | null {
+    // 活跃总量预算：密集交火时先丢低优先级粒子（烟/辉光/火花/碎屑），
+    // 曳光/火球/冲击环/弹坑永远放行。预算随 particleScale 缩放，
+    // 防止粒子数顶满 3460 池上限后每帧全量更新+上传。
+    if (this.particles.length > 2300 * this.particleScale * (this.coarse ? 0.65 : 1)
+        && (kind === 'smoke' || kind === 'glow' || kind === 'spark' || kind === 'debris')) return null;
     let p = this.spare.pop();
     if (!p) {
       p = {
@@ -467,7 +540,7 @@ export class Effects {
         life: 0.5, maxLife: 0.5, size: 1, sizeEnd: 0, stretch: 0,
         color: new THREE.Color(0xffffff), gravity: 0, drag: 0, spin: 0,
         rot: 0, rotVel: 0, alphaMul: 1, floorY: -Infinity,
-        arc: 0, missile: false, proj: 0, trailTick: 0, onHit: undefined,
+        arc: 0, missile: false, proj: 0, trailTick: 0, skipDt: 0, onHit: undefined,
       };
     }
     p.kind = kind;
@@ -491,6 +564,7 @@ export class Effects {
     p.missile = o.missile ?? false;
     p.proj = o.proj ?? 0;
     p.trailTick = 0;
+    p.skipDt = 0;
     p.onHit = o.onHit;
     if (!this.pools[kind].spawn(p)) { this.spare.push(p); return null; }
     this.particles.push(p);
@@ -526,7 +600,9 @@ export class Effects {
         _v.copy(from).addScaledVector(d, flashSize * 1.1)
           .addScaledVector(_v2, Math.cos(ang) * flashSize * 0.55);
         _v.y += Math.sin(ang) * flashSize * 0.55;
-        this.puff(_v, _v2.clone().multiplyScalar(Math.cos(ang) * 2.2).add(_dir.clone().multiplyScalar(3)).setY(Math.sin(ang) * 2.2),
+        _v3.copy(_v2).multiplyScalar(Math.cos(ang) * 2.2).addScaledVector(_dir, 3);
+        _v3.y = Math.sin(ang) * 2.2;
+        this.puff(_v, _v3,
           rnd(0.7, 1.2), flashSize * 0.34, flashSize * 1.15, 0xb8b2a2, 0.36, 0.1);
       }
       this.addShakeAt(from, big ? 0.34 : 0.1);
@@ -539,9 +615,10 @@ export class Effects {
       _v2.set(-d.z, 0, d.x).normalize();
       for (const s of [-1, 1]) {
         _v.copy(from).addScaledVector(_v2, s * flashSize * 0.8);
-        this.make('fire', { pos: _v, vel: _v2.clone().multiplyScalar(s * 11).add(_dir.clone().multiplyScalar(2)),
+        this.make('fire', { pos: _v, vel: _v3.copy(_v2).multiplyScalar(s * 11).addScaledVector(_dir, 2),
           life: 0.18, size: flashSize * 0.7, sizeEnd: flashSize * 0.15, color: 0xffab4e, drag: 2.6, rotVel: rnd(-4, 4) });
-        this.puff(_v, _v2.clone().multiplyScalar(s * 5).setY(rnd(0.5, 1.6)),
+        _v3.copy(_v2).multiplyScalar(s * 5); _v3.y = rnd(0.5, 1.6);
+        this.puff(_v, _v3,
           rnd(1.1, 1.7), flashSize * 0.55, flashSize * 2.3, 0x9c8a6c, 0.34, 0.15);
       }
       // 炮口冲击扬尘环（贴地棕尘向外翻卷）
@@ -851,8 +928,9 @@ export class Effects {
       // 新剖面坑深 0.16、翻土环低矮断续；深度只取半径的 0.62，避免隆起成甜甜圈
       _v.set(pos.x, groundY + 0.16 * craterR * 0.62 + 0.015, pos.z);
       const grey = rnd(0.82, 1.02);
+      const gr = Math.min(255, Math.round(grey * 255)), gg = Math.min(255, Math.round(grey * 0.97 * 255)), gb = Math.min(255, Math.round(grey * 0.94 * 255));
       this.make('decal', { pos: _v, from: _v, life: 42 + caliber * 30, size: craterR, sizeEnd: craterR,
-        color: new THREE.Color(grey, grey * 0.97, grey * 0.94).getHex(), alphaMul: 1 });
+        color: (gr << 16) | (gg << 8) | gb, alphaMul: 1 });
       _v.y = groundY + 0.04;
       // 焦痕只做很淡的中心晕染，不再叠出一圈深色环
       this.make('scorch', { pos: _v, life: 30 + caliber * 20, size: craterR * 0.52, sizeEnd: craterR * 0.78,
@@ -998,7 +1076,7 @@ export class Effects {
       stretch: rnd(2.2, 3.6), color: 0xffe0ae, gravity: 15, drag: 0.25 });
     // 反射段残影点 + 末端二次折转小火花（弹丸翻滚改向）
     if (!this.coarse) {
-      const rv = _v2.clone().normalize();
+      const rv = _v3.copy(_v2).normalize();
       for (let i = 1; i <= 4; i++) {
         _v.copy(pos).addScaledVector(rv, i * 2.1); _v.y -= i * i * 0.16;
         this.make('glow', { pos: _v, life: 0.2, size: 0.4, sizeEnd: 0.1,
@@ -1034,11 +1112,16 @@ export class Effects {
   }
 
   update(dt: number) {
+    this.frameParity++;
     this.shake *= Math.exp(-dt * 7);
-    // 热源老化
+    // 热源老化（swap-remove + 回池，零分配）
     for (let i = this.heatSources.length - 1; i >= 0; i--) {
       this.heatSources[i].life -= dt;
-      if (this.heatSources[i].life <= 0) this.heatSources.splice(i, 1);
+      if (this.heatSources[i].life <= 0) {
+        this.heatSpare.push(this.heatSources[i]);
+        this.heatSources[i] = this.heatSources[this.heatSources.length - 1];
+        this.heatSources.pop();
+      }
     }
     // 地面受热弱热浪：晴天相机前方地面宽幅微热浪（午后焦土/道路海市蜃楼感，极弱）
     this.groundHeatTick -= dt;
@@ -1086,10 +1169,21 @@ export class Effects {
       if (p.life <= 0) {
         if (p.onHit) { const cb = p.onHit; p.onHit = undefined; cb(); }
         pool.release(p);
-        this.particles.splice(i, 1);
+        // swap-remove（旧 splice 每死一个粒子 memmove 整个尾部，密集交火 O(n²)）
+        this.particles[i] = this.particles[this.particles.length - 1];
+        this.particles.pop();
         this.spare.push(p);
         continue;
       }
+      // 远景烟/火/辉光隔帧更新（>180m 屏幕上只是几个像素，30Hz 更新无感）：
+      // 跳过帧累计 skipDt，下一帧以 dtEff 积分，轨迹/寿命不变。
+      if ((p.kind === 'smoke' || p.kind === 'glow' || p.kind === 'fire')
+          && ((p.slot + this.frameParity) & 1) === 0) {
+        const dx = p.pos.x - this.camPos.x, dy = p.pos.y - this.camPos.y, dz = p.pos.z - this.camPos.z;
+        if (dx * dx + dy * dy + dz * dz > 32400) { p.skipDt += dt; continue; }
+      }
+      const dtEff = dt + p.skipDt;
+      p.skipDt = 0;
 
       // 扩张先快后慢（爆炸/烟团的真实节奏）
       const ease = p.kind === 'tracer' || p.kind === 'spark' ? t : 1 - Math.pow(1 - t, 1.7);
@@ -1136,12 +1230,12 @@ export class Effects {
         p.trailTick -= dt;
         if (p.trailTick <= 0 && !p.missile && p.arc <= 0 && !this.coarse) {
           // 曳光辉光拖尾：黄昏下每发曳光都拖一条短暂光痕
-          p.trailTick = 0.028;
+          p.trailTick = 0.04; // 曳光拖尾辉光生成率（旧 0.028：百发同屏=3500 次 spawn/s）
           _v.copy(p.pos).addScaledVector(_dir, -p.stretch * 0.55);
           this.make('glow', { pos: _v, life: 0.13, size: p.size * 4.2, sizeEnd: p.size * 1.4,
             color: p.color.getHex(), alphaMul: 0.36 });
         } else if (p.trailTick <= 0 && (p.missile || p.arc > 0)) {
-          p.trailTick = p.missile ? 0.022 : 0.06;
+          p.trailTick = p.missile ? 0.03 : 0.06;
           if (p.missile) {
             // 导弹尾焰热柱：沿飞行路径残留强热浪
             this.registerHeatSource(p.pos, 1.7, 0.55, 0.9, 2.2, 'missiletrail');
@@ -1191,21 +1285,27 @@ export class Effects {
         const r = p.size * (0.42 + 0.58 * grow) * (1 - sink * 0.25);
         const depthY = p.size * 0.62 * grow * (1 - sink * 0.92);
         p.pos.y = p.from.y - sink * p.size * 0.10;
-        _q.setFromAxisAngle(_up, p.rot);
-        pool.write(p, p.alphaMul, r, _q, 0, Math.max(0.001, depthY));
+        // 成型后（0.6s）到沉降前完全静止：跳过矩阵重算与上传。
+        // 弹坑寿命 42~72s、池 240 个，旧版每帧为静止弹坑全量 write+upload。
+        if (age <= 0.6 || t >= 0.82) {
+          _q.setFromAxisAngle(_up, p.rot);
+          pool.write(p, p.alphaMul, r, _q, 0, Math.max(0.001, depthY));
+        }
       } else if (p.kind === 'scorch') {
         const fade = t < 0.82 ? 1 : k / 0.18;
-        if (p.stretch > 0) { _q.setFromAxisAngle(_up, p.rot); pool.write(p, Math.min(1, t * 9) * fade * p.alphaMul, scale, _q, p.stretch); }
+        // 焦痕中段只缓慢扩张：8 帧写一次（按槽位错峰），淡入/淡出段每帧写
+        if (t > 0.12 && t < 0.82 && ((p.slot + this.frameParity) & 7) !== 0) { /* 跳过本帧 write */ }
+        else if (p.stretch > 0) { _q.setFromAxisAngle(_up, p.rot); pool.write(p, Math.min(1, t * 9) * fade * p.alphaMul, scale, _q, p.stretch); }
         else pool.write(p, Math.min(1, t * 9) * fade * p.alphaMul, scale, null);
       } else {
-        p.vel.y -= p.gravity * dt;
-        if (p.drag) p.vel.multiplyScalar(Math.max(0, 1 - p.drag * dt));
-        p.pos.addScaledVector(p.vel, dt);
+        p.vel.y -= p.gravity * dtEff;
+        if (p.drag) p.vel.multiplyScalar(Math.max(0, 1 - p.drag * dtEff));
+        p.pos.addScaledVector(p.vel, dtEff);
         // 碎片/火花落地：弹跳一次后沉降贴地
         if (p.floorY > -Infinity && p.pos.y < p.floorY + scale * 0.4 && p.vel.y < 0) {
           p.pos.y = p.floorY + scale * 0.4;
           if (p.vel.y < -4) { p.vel.y *= -0.28; p.vel.x *= 0.55; p.vel.z *= 0.55; p.spin *= 0.5; }
-          else { p.vel.y = 0; p.vel.x *= Math.max(0, 1 - 6 * dt); p.vel.z *= Math.max(0, 1 - 6 * dt); p.spin *= Math.max(0, 1 - 5 * dt); }
+          else { p.vel.y = 0; p.vel.x *= Math.max(0, 1 - 6 * dtEff); p.vel.z *= Math.max(0, 1 - 6 * dtEff); p.spin *= Math.max(0, 1 - 5 * dtEff); }
         }
         // 碎片拖尾：高速碎片拖出短暂尘痕
         if (p.kind === 'debris' && !this.coarse && p.vel.lengthSq() > 90) {
@@ -1215,7 +1315,7 @@ export class Effects {
             this.puff(p.pos, _v2.set(0, 0.25, 0), 0.5, 0.22, 0.75, 0xa8946e, 0.26, 0.15);
           }
         }
-        p.rot += p.rotVel * dt;
+        p.rot += p.rotVel * dtEff;
         let alpha: number;
         if (p.kind === 'smoke') {
           // 烟：淡入 → 保持 → 淡出
@@ -1242,18 +1342,13 @@ export class Effects {
         pool.write(p, alpha, scale, quat, p.kind === 'spark' ? p.stretch : 0);
       }
     }
-    for (const key in this.pools) {
-      const pool = this.pools[key as PKind];
-      if (!pool.mesh.visible) continue; // 空闲池零上传零绘制
-      pool.mesh.instanceMatrix.needsUpdate = true;
-      pool.alphaAttr.needsUpdate = true;
-      if (pool.colDirty) { pool.colAttr.needsUpdate = true; pool.colDirty = false; }
-    }
+    for (const pool of this.poolList) pool.flush(); // 只上传脏区间，空闲池零上传
   }
 
   clear() {
     for (const p of this.particles) { this.pools[p.kind].release(p); this.spare.push(p); }
     this.particles.length = 0;
+    for (const h of this.heatSources) this.heatSpare.push(h);
     this.heatSources.length = 0;
     for (const slot of this.lights) { slot.life = 0; slot.light.intensity = 0; }
   }
